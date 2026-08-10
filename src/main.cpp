@@ -1029,13 +1029,22 @@ int main(int argc, char** argv) {
                 // the next prompt, no reprint on a fresh line (which duplicated the
                 // command). The recolor belongs on the failing command's own line or
                 // nowhere; it never migrates elsewhere.
-                // execRow < rows-1 proves no scroll (output never hit the bottom
-                // margin). execRow == promptRow+1 also proves it: the cursor sits
-                // exactly one line below the prompt, so the command produced no
-                // output to scroll -- true even when the prompt is on the bottom
-                // row itself (a failed `false`/`cd` there still recolors).
-                bool rowStillValid = execRowOk && execRow > promptRow &&
-                                     (execRow < rows - 1 || execRow == promptRow + 1);
+                //
+                // NO ESCAPE HATCH. An earlier version also allowed the repaint when
+                // `execRow == promptRow + 1`, reasoning "cursor one below the prompt
+                // => no output => nothing scrolled". But near the bottom margin a
+                // SINGLE-row scroll makes promptRow stale by exactly one, so
+                // execRow lands one below the *stale* promptRow too -- indistinguish-
+                // able from the no-output case. That painted the badge onto the row
+                // the prompt had scrolled to, i.e. the NEXT prompt (the "❯  ❯"
+                // doubled-prompt bug), but ONLY when the failing command sat at the
+                // bottom. The two cases can't be told apart from promptRow alone, so
+                // we drop the hatch: the live badge shows only when the cursor ended
+                // STRICTLY above the bottom margin (provably no scroll). A failure
+                // whose output reached the bottom still gets its badge via the ring
+                // (scroll-back) and the exit code on the next prompt -- just not a
+                // retro-repaint that could land on the wrong line.
+                bool rowStillValid = execRowOk && execRow > promptRow && execRow < rows - 1;
                 if (width < cols && rowStillValid) {
                     // Re-query the CURRENT cursor (the chrome reassert moved it) so we
                     // can restore it after painting over the prompt line.

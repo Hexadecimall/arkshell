@@ -241,11 +241,14 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
     };
     int plen = dispWidth(prompt);       // prompt is fixed for this readLine call
     int lastRows = 1;                    // rows the previous refresh occupied (incl. ghost)
-    int lastCurCol = 0;                  // cursor's DISPLAY column at the previous refresh.
-                                         // This used to be a BYTE offset, which over-counted
-                                         // any non-ASCII input (é=2 bytes, emoji=4) and put
-                                         // the erase loop on the wrong row -- wiping lines
-                                         // above the prompt and leaving stale text below.
+    int lastCurRow = 0;                  // cursor's 0-indexed ROW within the previous
+                                         // refresh -- needed to clear a MULTILINE
+                                         // render (recalled `while/do/done`) upward
+                                         // without leaving orphaned continuation rows.
+                                         // Display widths (dispWidth) are used
+                                         // throughout, never byte offsets, so non-ASCII
+                                         // input (é=2 bytes, emoji=4) counts as its true
+                                         // on-screen width.
 
     // Multi-line-aware refresh (linenoise-style). The old naive "\r\x1b[K" only
     // cleared ONE row, so a line + ghost that WRAPPED past the terminal width
@@ -258,60 +261,104 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         bool highlight = !(hl && std::string(hl) == "0");
         const char* vv = getenv("ARK_VALIDATE");
         bool validate = isValidCommand && !(vv && std::string(vv) == "0");
-        std::string rendered = !highlight ? buf
-                             : validate   ? highlightLineValidated(buf, isValidCommand)
-                                          : highlightLine(buf);
-        // Ghost only at end of line; capped so it can't push the line onto extra
-        // wrapped rows (a huge history match with trailing spaces used to balloon
-        // the redraw). It fills at most to the end of the current visual row.
+        if (cols < 1) cols = 80;
+        // Split the buffer on embedded '\n'. Normal input has NONE -- one segment,
+        // and every formula below reduces to the original single-line geometry. A
+        // multiline construct recalled from history ("while true\ndo\ndone")
+        // arrives as one buffer WITH newlines; each logical line then wraps on its
+        // own (prompt only on the first, ghost only on the last). Treating the
+        // whole thing as one wrapped line undercounted the rows, so the
+        // continuation lines were never cleared and every keystroke stacked a
+        // fresh copy of the block down the screen.
+        std::vector<std::string> segs;
+        { size_t st = 0; for (size_t i = 0; i <= buf.size(); ++i)
+            if (i == buf.size() || buf[i] == '\n') { segs.push_back(buf.substr(st, i - st)); st = i + 1; } }
+        int nseg = (int)segs.size();
+
+        // Ghost suggestion (dim inline completion), shown only when the cursor is
+        // at the very end of the buffer. It MAY be multiline -- a recalled
+        // `while true; do\necho ...\ndone`: its first line continues the cursor's
+        // line, the rest render as their OWN lines below. We display it in full,
+        // newline-aware, so it redraws in place; accepting it still inserts the
+        // whole command (the accept handlers re-read currentSuggestion()).
         std::string sug = (cursor == buf.size()) ? currentSuggestion() : "";
-        if (!tabHint.empty()) sug = tabHint;   // transient "Tab again to list"
-                                               // hint, drawn like the dim ghost so
-                                               // the next keystroke's redraw wipes it
-        int bw = dispWidth(buf);
-        if (!sug.empty()) {
-            int room = cols - ((plen + bw) % cols) - 1; // cols left on the cursor's row
-            if (room < 1) sug.clear();
-            else if ((int)sug.size() > room) sug = sug.substr(0, room);
+        if (!tabHint.empty()) sug = tabHint;   // transient "Tab again to list" hint
+        std::vector<std::string> gseg;
+        if (!sug.empty()) { size_t st = 0; for (size_t i = 0; i <= sug.size(); ++i)
+            if (i == sug.size() || sug[i] == '\n') { gseg.push_back(sug.substr(st, i - st)); st = i + 1; } }
+        int ng = (int)gseg.size();
+        int lastBufPrefix = (nseg == 1) ? plen : 0;
+        int lastBufW = dispWidth(segs.back());
+        // Anti-balloon: cap a SINGLE-line ghost so it can't wrap the cursor's row
+        // (a huge one-line history match with trailing spaces used to balloon the
+        // redraw). A MULTILINE ghost is shown in full -- the point is to preview
+        // the recalled block.
+        if (ng == 1) {
+            int room = cols - ((lastBufPrefix + lastBufW) % cols) - 1;
+            if (room < 1) { gseg.clear(); ng = 0; }
+            else if ((int)gseg[0].size() > room) gseg[0] = gseg[0].substr(0, room);
         }
-        int glen = dispWidth(sug);
-        int total = plen + bw + glen;                    // full display width incl ghost
-        // DEFERRED WRAP: writing the cell in the LAST column leaves the cursor in
-        // that cell with a pending-wrap flag -- it does NOT move to the next row.
-        // The old code guessed at this and the three geometry formulas disagreed
-        // (rows counted a full row as 2, endRow counted it as 1). Since step 3
-        // only issues RELATIVE moves, that error got baked into lastRows and
-        // corrupted every later redraw: the input line climbed one row at each
-        // width crossing and erased the output line above it -- the everyday
-        // "text clipping into the prompt" / "prompt duping" bug. Fix: force the
-        // wrap ourselves (step 2) so all three formulas describe reality.
-        bool wrapPending = cols > 0 && total > 0 && total % cols == 0;
-        int rows = cols > 0 ? (total + cols - 1) / cols : 1; if (rows < 1) rows = 1;
-        if (wrapPending) rows++;                         // the forced wrap adds a row
-        int curCol = plen + dispWidth(buf.substr(0, cursor)); // cursor's display column (absolute)
+        int glen0 = ng > 0 ? dispWidth(gseg[0]) : 0;     // ghost width ON the cursor's line
+
+        // Geometry: total rows + cursor (row,col). Each buf segment is a visual
+        // line (prompt on the first); the ghost's FIRST line rides the last buf
+        // segment's line, its remaining lines are extra visual lines below. The
+        // cursor is always within buf (the ghost only shows at buf end). DEFERRED
+        // WRAP is handled on the very LAST visual line: writing the final column
+        // leaves a pending-wrap cell that does not advance the row, so when that
+        // line's width is an exact multiple of cols we force the wrap ourselves
+        // (step 2) and count the extra row, keeping every relative move honest.
+        auto ceilRows = [&](int t){ int r = (t + cols - 1) / cols; return r < 1 ? 1 : r; };
+        int rows = 0, curRow = 0, curCol = 0;
+        size_t acc = 0;                                  // byte offset of segment start
+        for (int i = 0; i < nseg; i++) {
+            int prefix = (i == 0) ? plen : 0;
+            int extra = (i == nseg - 1) ? glen0 : 0;     // ghost first line joins here
+            int t = prefix + dispWidth(segs[i]) + extra;
+            if (cursor >= acc && cursor <= acc + segs[i].size()) {
+                int c = prefix + dispWidth(segs[i].substr(0, cursor - acc));
+                curRow = rows + c / cols;
+                curCol = c % cols;
+            }
+            rows += ceilRows(t);
+            acc += segs[i].size() + 1;                    // +1 for the consumed '\n'
+        }
+        int lastVisualTotal = lastBufPrefix + lastBufW + glen0; // last buf line + ghost head
+        for (int j = 1; j < ng; j++) { rows += ceilRows(dispWidth(gseg[j])); lastVisualTotal = dispWidth(gseg[j]); }
+        bool wrapPending = lastVisualTotal > 0 && lastVisualTotal % cols == 0;
+        if (wrapPending) rows++;
 
         std::string out;
         // 1. Go to the last row of the OLD render, then clear each row upward.
-        int oldCursorRow = cols > 0 ? lastCurCol / cols + 1 : 1;
-        if (lastRows - oldCursorRow > 0) out += "\x1b[" + std::to_string(lastRows - oldCursorRow) + "B";
+        int down = lastRows - 1 - lastCurRow;
+        if (down > 0) out += "\x1b[" + std::to_string(down) + "B";
         for (int j = 0; j < lastRows - 1; j++) out += "\r\x1b[K\x1b[1A";
         out += "\r\x1b[K";
-        // 2. Reprint prompt + buffer + ghost.
+        // 2. Reprint prompt + each buf segment (continuation lines at col 0 via
+        //    \r\n) + the ghost (dim; first line inline, rest on their own lines).
         out += prompt;
-        out += rendered;
-        if (!sug.empty()) out += std::string("\x1b[38;2;86;95;137m") + sug + "\x1b[0m";
+        for (int i = 0; i < nseg; i++) {
+            if (i > 0) out += "\r\n";
+            out += !highlight ? segs[i]
+                 : (i == 0 && validate) ? highlightLineValidated(segs[i], isValidCommand)
+                                        : highlightLine(segs[i]);
+        }
+        if (ng > 0) {
+            out += "\x1b[38;2;86;95;137m";
+            out += gseg[0];
+            for (int j = 1; j < ng; j++) out += "\r\n" + gseg[j];
+            out += "\x1b[0m";
+        }
         if (wrapPending) out += "\n\r";                  // resolve the pending wrap NOW
-        // 3. Reposition the cursor (which is now at the end) back to its spot.
-        int endRow = cols > 0 ? total / cols : 0;
-        int curRow = cols > 0 ? curCol / cols : 0;
+        // 3. Reposition the cursor (now at the end of the render) back to its spot.
+        int endRow = rows - 1; if (endRow < 0) endRow = 0;
         if (endRow - curRow > 0) out += "\x1b[" + std::to_string(endRow - curRow) + "A";
-        int col = cols > 0 ? curCol % cols : curCol;
         out += "\r";
-        if (col > 0) out += "\x1b[" + std::to_string(col) + "C";
+        if (curCol > 0) out += "\x1b[" + std::to_string(curCol) + "C";
 
         std::cout << out << std::flush;
         lastRows = rows;
-        lastCurCol = curCol;
+        lastCurRow = curRow;
     };
 
     // Finalize the visible line before returning/cancelling: move the cursor
@@ -769,8 +816,8 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 // "<btn;col;row" -- button 64 = wheel up, 65 = wheel down.
                 if (scrollback::enabled()) {
                     int btn = atoi(params.c_str() + 1);   // skip the '<'
-                    if (btn == 64) { scrollback::scrollBy(+3); if (scrollback::atLive()) { lastRows = 1; lastCurCol = 0; redraw(); } continue; }
-                    if (btn == 65) { scrollback::scrollBy(-3); if (scrollback::atLive()) { lastRows = 1; lastCurCol = 0; redraw(); } continue; }
+                    if (btn == 64) { scrollback::scrollBy(+3); if (scrollback::atLive()) { lastRows = 1; lastCurRow = 0; redraw(); } continue; }
+                    if (btn == 65) { scrollback::scrollBy(-3); if (scrollback::atLive()) { lastRows = 1; lastCurRow = 0; redraw(); } continue; }
                 }
                 continue;                              // otherwise discard the report
             }
@@ -779,8 +826,8 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 // Page up/down through scrollback -- plain PageUp/PageDown ("5"/"6")
                 // AND the Shift variants ("5;2"/"6;2"), so it works whichever the
                 // terminal sends.
-                if (final == '~' && (params == "5" || params == "5;2")) { scrollback::scrollBy(scrollback::pageRows()); if (scrollback::atLive()) { lastRows = 1; lastCurCol = 0; redraw(); } continue; }
-                if (final == '~' && (params == "6" || params == "6;2")) { scrollback::scrollBy(-scrollback::pageRows()); if (scrollback::atLive()) { lastRows = 1; lastCurCol = 0; redraw(); } continue; }
+                if (final == '~' && (params == "5" || params == "5;2")) { scrollback::scrollBy(scrollback::pageRows()); if (scrollback::atLive()) { lastRows = 1; lastCurRow = 0; redraw(); } continue; }
+                if (final == '~' && (params == "6" || params == "6;2")) { scrollback::scrollBy(-scrollback::pageRows()); if (scrollback::atLive()) { lastRows = 1; lastCurRow = 0; redraw(); } continue; }
             }
             if (final == 'M' && params.empty()) {      // X10 form: 3 raw bytes follow
                 char ignore;
@@ -870,7 +917,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         // embedded as a raw control char into the command that then runs.
         if ((unsigned char)c >= 0x20 && (unsigned char)c != 0x7f) {
             // Typing while scrolled back in the session mux snaps to live first.
-            if (scrollback::enabled() && !scrollback::atLive()) { scrollback::snapToLive(); lastRows = 1; lastCurCol = 0; redraw(); }
+            if (scrollback::enabled() && !scrollback::atLive()) { scrollback::snapToLive(); lastRows = 1; lastCurRow = 0; redraw(); }
             buf.insert(cursor, 1, c);
             cursor++;
             redraw();
