@@ -389,7 +389,19 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         cursor = buf.size();
     };
 
+    bool scrollPending = false;   // a wheel burst updated the scroll offset but
+                                  // hasn't been painted yet -- see the drain below
     for (;;) {
+        // Coalesced-scroll drain: a fast wheel flick queues many notches; we
+        // apply each cheaply (scrollByNoPaint) and paint ONLY here, once the
+        // input has actually drained (no byte immediately waiting). Painting per
+        // notch instead lagged behind the flick, so ark kept scrolling after the
+        // fingers stopped. One repaint for the whole burst keeps it snappy.
+        if (scrollPending && !byteAvailableSoon(0)) {
+            scrollPending = false;
+            scrollback::paintCurrent();
+            if (scrollback::atLive()) { lastRows = 1; lastCurRow = 0; redraw(); }
+        }
         // Checked once per full keystroke/action (not just on a select()
         // timeout) so a continuous typing burst or a terminal paste -- where
         // read() keeps returning data immediately and never actually blocks
@@ -816,8 +828,13 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 // "<btn;col;row" -- button 64 = wheel up, 65 = wheel down.
                 if (scrollback::enabled()) {
                     int btn = atoi(params.c_str() + 1);   // skip the '<'
-                    if (btn == 64) { scrollback::scrollBy(+3); if (scrollback::atLive()) { lastRows = 1; lastCurRow = 0; redraw(); } continue; }
-                    if (btn == 65) { scrollback::scrollBy(-3); if (scrollback::atLive()) { lastRows = 1; lastCurRow = 0; redraw(); } continue; }
+                    // Lines per wheel notch (ARK_SCROLL_STEP, default 3, min 1).
+                    int step = 3;
+                    if (const char* s = getenv("ARK_SCROLL_STEP")) { int v = atoi(s); if (v >= 1) step = v; }
+                    // Update the offset now, paint at the drain point above so a
+                    // fast burst = one repaint. atLive redraw is deferred too.
+                    if (btn == 64) { if (scrollback::scrollByNoPaint(+step)) scrollPending = true; continue; }
+                    if (btn == 65) { if (scrollback::scrollByNoPaint(-step)) scrollPending = true; continue; }
                 }
                 continue;                              // otherwise discard the report
             }
@@ -854,13 +871,24 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 else {
                     std::string s = currentSuggestion();
                     if (!s.empty()) {
-                        // Accept just the next word (fish-style): skip leading
-                        // spaces, take the word, include one trailing space.
-                        // Ctrl-F / Tab still accept the whole suggestion.
                         size_t adv = 0;
-                        while (adv < s.size() && s[adv] == ' ') adv++;
-                        while (adv < s.size() && s[adv] != ' ') adv++;
-                        if (adv < s.size() && s[adv] == ' ') adv++;
+                        if (s.find('/') != std::string::npos) {
+                            // PATH suggestion: accept just the next path SEGMENT,
+                            // stopping at the next '/', so `cd ~/Test/F` -> `Folder`
+                            // -> `Folder/Poo` walks the tree one dir per press. A
+                            // leading '/' (the boundary from the previous accept) is
+                            // taken with this segment so it advances instead of
+                            // stalling. Ctrl-F / Tab still accept the whole path.
+                            size_t start = (s[0] == '/') ? 1 : 0;
+                            size_t slash = s.find('/', start);
+                            adv = (slash == std::string::npos) ? s.size() : slash;
+                        } else {
+                            // Non-path: accept just the next word (fish-style): skip
+                            // leading spaces, take the word, include one trailing space.
+                            while (adv < s.size() && s[adv] == ' ') adv++;
+                            while (adv < s.size() && s[adv] != ' ') adv++;
+                            if (adv < s.size() && s[adv] == ' ') adv++;
+                        }
                         buf += s.substr(0, adv);
                         cursor = buf.size();
                         redraw();
@@ -899,8 +927,13 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         // confident single-edit fix; the space is added by the insert below and
         // sets up the one-backspace undo.
         if (c == ' ' && cursor == buf.size() && !buf.empty() && buf.find(' ') == std::string::npos) {
+            // `isValidCommand` (when provided) knows aliases + functions + builtins
+            // + $PATH, so a word defined ONLY as a config alias/function (e.g.
+            // `teee`) is NOT treated as a typo and left alone. commandExists() alone
+            // sees just $PATH, which made live-autocorrect "fix" your own aliases.
+            bool typedIsValid = isValidCommand ? isValidCommand(buf) : commandExists(buf);
             if (const char* on = getenv("ARK_LIVE_AUTOCORRECT");
-                on && std::string(on) == "1" && buf != acSuppressed && !commandExists(buf)) {
+                on && std::string(on) == "1" && buf != acSuppressed && !typedIsValid) {
                 std::string fix = suggestCommand(buf);
                 if (!fix.empty() && fix != buf && levenshtein(buf, fix) == 1 && commandExists(fix)) {
                     acOriginal = buf;

@@ -39,15 +39,30 @@ void setCapturing(bool on);
 // mux is disabled / nothing was recorded.
 long record(const std::string& text);
 
+// Drop all owned-scrollback history (the `clear` builtin). After this, scrolling
+// back reveals nothing -- matching a real `clear` that also wipes scrollback.
+void clearRing();
+
 // Recolor an already-recorded line in place (e.g. redraw a failed command's
 // prompt line with a red arrow + exit code). `seq` is a value returned by
-// record(). Repaints the live tail if currently at live so the change shows
-// immediately. No-op if disabled or the line has scrolled out of the ring.
-void recolorLine(long seq, const std::string& text);
+// record(). The ring is always updated (so scroll-back shows the change). When
+// at live, the line is ALSO repainted on screen at its true current row, which
+// is derived from `execRow` (the cursor's real row just after the command, from
+// DSR) plus the ring's physical geometry -- so it lands correctly no matter how
+// far the band auto-scrolled, including when the failed command sat at the very
+// bottom. Pass execRowOk=false if the DSR query failed (then ring-only). No-op
+// if disabled or the line has scrolled out of the ring/band.
+void recolorLine(long seq, const std::string& text, int execRow, int execCol, bool execRowOk, int promptRow);
 
 // Scroll the viewport by `delta` physical rows (delta<0 = older). Enters scroll
 // mode and repaints the region from the ring. No-op when disabled.
 void scrollBy(int delta);
+
+// Scroll WITHOUT repainting; returns true if the view moved. Pair with
+// paintCurrent() to coalesce a fast wheel burst into a single repaint (apply
+// every notch, paint once when input drains) so scrolling can't lag behind.
+bool scrollByNoPaint(int delta);
+void paintCurrent();
 
 // True when the viewport is pinned to the live bottom (not scrolled up).
 bool atLive();

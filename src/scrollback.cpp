@@ -3,7 +3,9 @@
 namespace scrollback {
 
 void Scrollback::setViewport(int width, int height) {
-    width_ = width < 1 ? 1 : width;
+    int w = width < 1 ? 1 : width;
+    if (w != width_) physDirty_ = true;   // a width change reflows every line
+    width_ = w;
     height_ = height < 1 ? 1 : height;
     scrollLines(0);   // re-clamp against the new geometry
 }
@@ -17,8 +19,18 @@ std::vector<std::string> Scrollback::allPhysical() const {
     return phys;
 }
 
+int Scrollback::totalPhysical() const {
+    if (physDirty_) {
+        int n = 0;
+        for (const auto& l : lines_) n += (int)wrapLine(l.bytes, width_).size();
+        physCache_ = n;
+        physDirty_ = false;
+    }
+    return physCache_;
+}
+
 int Scrollback::maxOffset() const {
-    int phys = (int)allPhysical().size();
+    int phys = totalPhysical();
     return phys > height_ ? phys - height_ : 0;
 }
 
@@ -26,7 +38,11 @@ void Scrollback::push(const LogicalLine& l) {
     int added = (int)wrapLine(l.bytes, width_).size();
     lines_.push_back(l);
     pushed_++;
-    while (lines_.size() > cap_) lines_.pop_front();
+    if (!physDirty_) physCache_ += added;                 // keep the count current
+    while (lines_.size() > cap_) {
+        if (!physDirty_) physCache_ -= (int)wrapLine(lines_.front().bytes, width_).size();
+        lines_.pop_front();
+    }
     if (offset_ > 0) offset_ += added;   // keep viewing the same rows as new output arrives
     scrollLines(0);                       // re-clamp to valid range
 }
@@ -36,7 +52,8 @@ bool Scrollback::replaceSeq(size_t seq, const LogicalLine& l) {
     size_t first = pushed_ - lines_.size();
     if (seq < first || seq >= pushed_) return false;   // evicted or never existed
     lines_[seq - first] = l;
-    scrollLines(0);   // re-clamp: the replacement may wrap to a different height
+    physDirty_ = true;   // the replacement may wrap to a different row count
+    scrollLines(0);      // re-clamp against the new geometry
     return true;
 }
 

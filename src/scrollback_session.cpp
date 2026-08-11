@@ -70,6 +70,9 @@ void paintRegion() {
     for (int i = 0; i < contentH; i++) {
         out += "\x1b[" + std::to_string(g_top + i) + ";1H\x1b[2K";
         out += rows[(size_t)i];
+        out += "\x1b[0m";   // reset SGR at row end so a line's colour can't bleed
+                            // into the next (the ring drops trailing resets, so
+                            // e.g. a blue `tree` dir tinted the file lines below it)
     }
     if (scrolled) {
         out += "\x1b[" + std::to_string(g_bottom) + ";1H\x1b[2K";   // clear the reserved row
@@ -106,6 +109,11 @@ long record(const std::string& text) {
     if (!enabled() || !g_ring) return -1;
     g_ring->push(scrollback::LogicalLine{text});
     return (long)g_ring->pushed() - 1;
+}
+
+void clearRing() {
+    if (!g_ring) return;
+    g_ring->clear();
 }
 
 namespace {
@@ -148,7 +156,7 @@ void paintLiveTail() {
         g_ring->setViewport(g_cols, contentRows);
         auto rows = g_ring->visibleRows();
         for (int i = 0; i < contentRows; i++)
-            out += "\x1b[" + std::to_string(g_top + i) + ";1H\x1b[2K" + rows[(size_t)i];
+            out += "\x1b[" + std::to_string(g_top + i) + ";1H\x1b[2K" + rows[(size_t)i] + "\x1b[0m";
         g_ring->setViewport(g_cols, g_height);     // restore full viewport
     }
     int promptRow = g_top + contentRows;           // right after the last content line
@@ -158,45 +166,93 @@ void paintLiveTail() {
     (void)!write(STDOUT_FILENO, out.data(), out.size());
 }
 
-void recolorLine(long seq, const std::string& text) {
+void recolorLine(long seq, const std::string& text, int execRow, int execCol, bool execRowOk, int promptRow) {
     if (!enabled() || !g_ring || seq < 0) return;
     if (!g_ring->replaceSeq((size_t)seq, scrollback::LogicalLine{text})) return;
     if (!g_ring->atLive()) { paintRegion(); return; }   // scrolled away: repaint the history window
 
-    // AT LIVE: update the RING ONLY -- do NOT touch the live screen.
-    //
-    // The failing prompt line is already on screen exactly as the REPL drew it;
-    // the red `❯N` badge is cosmetic. Every attempt to repaint it live has
-    // collided with the terminal, because the ring's physical layout does NOT
-    // track the DECSTBM band's own auto-scrolling: after the command's output,
-    // the next prompt, and (for a typo) the command-not-found text have scrolled
-    // the band, any row we COMPUTE from the ring is stale. Writing the badge at
-    // that stale row lands in the middle of the previous command's output --
-    // e.g. the `badsa` badge/error smeared across the columns of a prior
-    // `ls /usr/bin/` (the interleaving bug). And the older full-tail repaint
-    // re-dumped the whole screen out of order.
-    //
-    // So we leave the live screen untouched. `replaceSeq` above has already put
-    // the badge into the ring, so scrolling back shows the failed line in red --
-    // which is the only place the recolor was ever reliably correct.
+    int firstRow = 0, count = 0;
+    if (!g_ring->physicalRangeOfSeq((size_t)seq, firstRow, count)) return;
+    int phys = g_ring->physicalRows();
+
+    // Find the failed line's TRUE current screen row. Two cases:
+    int screenRow;
+    if (firstRow < phys - 1) {
+        // (a) OUTPUT FOLLOWED this line INTO THE RING -- a captured external
+        // command, or an ark-printed error like command-not-found (std::cerr is
+        // teed into the ring). execRow (the cursor's real post-command row, from
+        // DSR) maps to the ring's live BOTTOM, and the failed line sits a fixed
+        // number of physical rows above it:
+        //     screenRow = execRow - physicalRows() + firstRowOfSeq
+        // The right-hand terms are absolute ring indices, so lines scrolled off
+        // the top cancel -- correct at ANY scroll position, including the bottom.
+        if (!execRowOk) return;
+        screenRow = execRow - phys + firstRow;
+        // execRow anchors on the cursor being one row BELOW the last output (the
+        // normal case: output ended with a newline). When the command's last byte
+        // was NOT a newline (e.g. `std::cerr << "Error"` with no '\n'), the cursor
+        // sits ON the last output row instead -- one higher -- so the ring is one
+        // shorter relative to the cursor and screenRow must shift down by one.
+        // execCol > 1 means the cursor is mid-line => no trailing newline.
+        if (execCol > 1) screenRow += 1;
+    } else {
+        // (b) This line is the ring's LAST line -- the command's output went
+        // straight to the tty and was NOT captured (an interactive/pager command
+        // like `man`). We can't measure how far its output scrolled the band, so
+        // trust the saved promptRow, and ONLY when nothing scrolled (the cursor
+        // stayed above the bottom margin). If it scrolled off at the very bottom,
+        // leave the screen alone -- the ring still carries the badge for
+        // scroll-back. This is the one residual case; fixing it fully would need
+        // capturing pager output.
+        if (!execRowOk || promptRow < g_top || execRow >= g_bottom) return;
+        screenRow = promptRow;
+    }
+    if (screenRow < g_top || screenRow > g_bottom) return;
+
+    auto wrapped = scrollback::wrapLine(text, g_cols);   // the line's own physical rows
+    std::string out = "\x1b[?2026h\0337";                // sync update + save cursor (DECSC)
+    bool any = false;
+    for (int k = 0; k < count && k < (int)wrapped.size(); k++) {
+        int r = screenRow + k;
+        if (r < g_top || r > g_bottom) continue;         // that row is off the band
+        out += "\x1b[" + std::to_string(r) + ";1H\x1b[2K" + wrapped[(size_t)k];
+        any = true;
+    }
+    out += "\0338\x1b[?2026l";                           // restore cursor (DECRC) + end sync
+    if (any) (void)!write(STDOUT_FILENO, out.data(), out.size());
 }
 
-void scrollBy(int delta) {
-    if (!enabled() || !g_ring) return;
+// Update the scroll offset WITHOUT painting. Returns true if the view actually
+// moved. Lets the caller coalesce a fast wheel BURST into one repaint: apply
+// every queued notch cheaply, then paintCurrent() once when input drains --
+// otherwise a full band repaint per notch lags behind a fast flick and ark
+// keeps scrolling after the fingers stop.
+bool scrollByNoPaint(int delta) {
+    if (!enabled() || !g_ring) return false;
     // Inert only when EVERYTHING fits in the live tail (which reserves the bottom
     // row for the prompt, so it shows g_height-1 ring rows). As soon as content
     // exceeds that -- even by one line, e.g. a couple of short commands -- the
     // wheel scrolls. (canScroll() alone compares against the full height and so
     // stayed inert for the one row hidden behind the prompt reservation.)
     int liveVisible = g_height > 1 ? g_height - 1 : 1;
-    if (g_ring->atLive() && g_ring->physicalRows() <= liveVisible) return;
+    if (g_ring->atLive() && g_ring->physicalRows() <= liveVisible) return false;
     // delta > 0 means "scroll toward older" (wheel up); Scrollback::scrollLines
     // uses the opposite sign convention, so negate.
     g_ring->scrollLines(-delta);
     g_scrolled = !g_ring->atLive();
+    return true;
+}
+
+// Paint whatever the current scroll state is (live tail, or the history window).
+void paintCurrent() {
+    if (!enabled() || !g_ring) return;
     if (g_ring->atLive()) paintLiveTail();  // back at live: preserve the recent
                                             // output, caller redraws prompt at bottom
     else paintRegion();
+}
+
+void scrollBy(int delta) {
+    if (scrollByNoPaint(delta)) paintCurrent();
 }
 
 bool atLive() {
@@ -361,18 +417,13 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
             ssize_t n = read(master, buf, sizeof buf);
             if (n <= 0) { waitpid(pid, &wst, 0); status = WIFEXITED(wst) ? WEXITSTATUS(wst) : 128 + WTERMSIG(wst); break; }
             scrollback::VtEvent ev = vt.feed(buf, (size_t)n);
-            if (ev == scrollback::VtEvent::EnterAltScreen && !alt) {
+            bool entering = (ev == scrollback::VtEvent::EnterAltScreen && !alt);
+            if (entering) {
                 alt = true;
-                // The child is taking the alt screen (a pager/editor): hand it the
-                // full screen and drop any half-parsed DECSTBM rewrite state.
+                // The child is taking the alt screen (a pager/editor): drop any
+                // half-parsed DECSTBM rewrite state; the alt buffer is its own.
                 escCarry.clear();
                 arkScrollDebug("relay: ENTER alt-screen -> region dropped to full");
-                // Hand the FULL screen AND the mouse to the TUI: turn OFF ark's own
-                // mouse reporting so its click/wheel reports (SGR) don't collide
-                // with the child's -- otherwise a full-screen app (vim, htop,
-                // less) sees a stream of "<b;x;yM" garbage and ark's reports leak
-                // as text. Re-enabled on leave.
-                (void)!write(STDOUT_FILENO, "\x1b[r\x1b[?1000l\x1b[?1006l", 19);
             }
             if (alt) {
                 // Alt-screen apps own the whole display; pass their bytes through
@@ -388,6 +439,22 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
                 std::string outChunk = clampScrollRegion(buf, (size_t)n, escCarry, g_top, g_bottom);
                 if (!outChunk.empty()) (void)!write(STDOUT_FILENO, outChunk.data(), outChunk.size());
                 for (auto& l : vt.takeCompleted()) g_ring->push(l);
+            }
+            if (entering) {
+                // Configure the alt screen NOW -- AFTER the child's ?1049h has been
+                // forwarded above. ?1049h saves the MAIN screen's cursor+margins;
+                // if we reset the region (\x1b[r, which HOMES the cursor on Ghostty)
+                // BEFORE that save, the home is what gets saved, and the child's
+                // ?1049l on quit restores the cursor to (1,1) -- the next prompt
+                // then redraws from the top of the screen (the "jumped to the
+                // startup banner" bug). Doing it here resets the region + homes on
+                // the ALT buffer (harmless -- the pager repaints it) and leaves the
+                // saved main-screen cursor pristine.
+                // Also hand the mouse to the TUI: turn OFF ark's own SGR mouse
+                // reporting so its click/wheel reports don't collide with the
+                // child's (otherwise vim/htop/less see "<b;x;yM" garbage and ark's
+                // reports leak as text). Re-enabled on leave.
+                (void)!write(STDOUT_FILENO, "\x1b[r\x1b[?1000l\x1b[?1006l", 19);
             }
             if (ev == scrollback::VtEvent::LeaveAltScreen && alt) {
                 alt = false;

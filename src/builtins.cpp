@@ -312,6 +312,17 @@ static int b_ls(const std::vector<std::string>& argv, ShellState& state) {
     return runProgramForBuiltin(lsArgv, state, /*interactive=*/false);
 }
 
+static int b_clear(const std::vector<std::string>&, ShellState&) {
+    // Clear the screen AND ark's owned-scrollback ring. `\x1b[3J` additionally
+    // tells the terminal to drop its OWN scrollback. Without clearing the ring,
+    // ark's scroll-back would still reveal the "cleared" content (the reported
+    // bug). The next prompt's reassertChrome() repaints the pinned bars. Runs as
+    // a builtin (not the external /usr/bin/clear) so it can reach the ring.
+    std::cout << "\x1b[H\x1b[2J\x1b[3J" << std::flush;
+    scrollback::clearRing();
+    return 0;
+}
+
 static int b_cd(const std::vector<std::string>& argv, ShellState& state) {
     std::string target = argv.size() > 1 ? argv[1] : (getenv("HOME") ? getenv("HOME") : "/");
     // `cd -` returns to the previous directory (OLDPWD) and echoes it, like
@@ -1102,7 +1113,7 @@ const std::unordered_map<std::string, BuiltinFn>& builtinRegistry() {
         {"source", b_source}, {".", b_source},
         {"return", b_return}, {"local", b_local},
         {"break", b_break}, {"continue", b_continue},
-        {"ls", b_ls}, {"test", b_test}, {"[", b_test},
+        {"ls", b_ls}, {"clear", b_clear}, {"test", b_test}, {"[", b_test},
         {"private", b_private}, {"uvar", b_uvar}, {"history", b_history},
         {"from", b_from}, {"to", b_to},
         {"ark-py", arkPyMain}, {"arky", arkPyMain}, {"let", builtinLet},

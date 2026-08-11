@@ -17,9 +17,13 @@ public:
     void setViewport(int width, int height);
     void scrollLines(int delta);          // delta<0 => older, delta>0 => newer
     void snapToLive() { offset_ = 0; }
+    // Drop all resident history (e.g. `clear`). Keeps the monotonic pushed_
+    // counter so any outstanding sequence numbers stay unique; nothing is
+    // resident afterward so scrolling back reveals nothing.
+    void clear() { lines_.clear(); offset_ = 0; physDirty_ = true; }
     bool atLive() const { return offset_ == 0; }
     bool canScroll() const { return maxOffset() > 0; }   // content overflows the region
-    int physicalRows() const { return (int)allPhysical().size(); }   // total wrapped rows
+    int physicalRows() const { return totalPhysical(); } // total wrapped rows (cached)
     int pendingBelow() const { return offset_; }   // physical rows below the window
     std::vector<std::string> visibleRows() const;  // exactly `height` rows
     size_t size() const { return lines_.size(); }
@@ -40,6 +44,14 @@ private:
     std::deque<LogicalLine> lines_;
     int width_ = 80, height_ = 24;
     int offset_ = 0;                       // physical rows scrolled up from live bottom
+    // Cached total wrapped-row count. Rebuilding it (allPhysical().size()) is
+    // O(ring size), and scrollLines() -> maxOffset() runs on EVERY wheel notch --
+    // a fast flick over a big ring did that hundreds of times and stuttered. The
+    // count only changes when lines or the width change, so we cache it and
+    // recompute lazily; scrolling is then O(1) per notch.
+    mutable bool physDirty_ = true;
+    mutable int  physCache_ = 0;
+    int totalPhysical() const;
     std::vector<std::string> allPhysical() const;
     int maxOffset() const;
 };

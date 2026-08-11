@@ -58,7 +58,11 @@ bool isInteractiveCommand(const std::string& name) {
     // path (real tty + working Ctrl-Z), and would never emit a JSON doc anyway.
     static const std::set<std::string> kInteractive = {
         "vim","vi","nvim","view","nano","pico","emacs","ne","micro","kak","helix","hx",
-        "less","more","most","man","info","bat",
+        // NOTE: pagers (less/more/most/man/info/bat) are deliberately NOT here.
+        // They go through the captured relay path so (a) a FAILING pager's plain
+        // error line (e.g. "No manual entry for ...") gets recorded into the ring
+        // and the failed-command badge lands correctly, and (b) a SUCCEEDING
+        // pager's alt-screen open/quit is handled by relay's alt-screen handoff.
         "top","htop","btop","btop++","glances","watch","tail","journalctl",
         "ssh","tmux","screen","mosh","telnet","nc","ncat",
         "lazygit","tig","gitui","ranger","vifm","nnn","lf","ncdu","fzf","sk","yazi",

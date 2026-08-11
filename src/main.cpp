@@ -905,9 +905,15 @@ int main(int argc, char** argv) {
                             [&jobTable] { jobspanel::show(jobTable); });
         if (!got) break; // Ctrl-D / EOF
         // Session mux (ARK_SCROLLBACK=1): record the completed prompt+command
-        // line into the scrollback ring so it survives scroll-back. (Phase 1:
-        // command output isn't captured yet -- see the session-mux spec.)
-        if (scrollback::enabled() && !got->empty()) promptSeq = scrollback::record(prompt + *got);
+        // line into the scrollback ring so it survives scroll-back. Store the
+        // command SYNTAX-HIGHLIGHTED (exactly as readLine drew it live), so
+        // scrolling back doesn't strip the colour off the command -- recording the
+        // raw text made every scrolled-back command render plain.
+        if (scrollback::enabled() && !got->empty()) {
+            const char* hlOff = getenv("ARK_SYNTAX_HIGHLIGHT");
+            std::string cmdShown = (hlOff && std::string(hlOff) == "0") ? *got : highlightLine(*got);
+            promptSeq = scrollback::record(prompt + cmdShown);
+        }
         if (!continuing) {
             if (got->empty()) continue;
             pending = *got;
@@ -993,71 +999,32 @@ int main(int argc, char** argv) {
                                         ? pending
                                         : highlightLine(pending);
 
-                // Under scrollback, update the ring so scrolling back into
-                // history shows the red badge on the failing line.
-                if (scrollback::enabled())
-                    scrollback::recolorLine(promptSeq, line + shown);
-
-                // Live-screen recolor -- runs in BOTH the scrollback and plain
-                // paths. It's the scroll-safe DSR repaint below: it paints the
-                // badge onto the prompt's REAL row only when execRow proves the
-                // command's output did not scroll that line away, and draws
-                // NOTHING otherwise. That gating is what makes it collision-free
-                // even under scrollback -- earlier attempts computed the row from
-                // the ring's physical layout, which does not track the DECSTBM
-                // band's own auto-scroll, so the badge landed mid-output and
-                // smeared across the previous command (the `badsa` badge painted
-                // over the `ls /usr/bin/` columns). When the line HAS scrolled,
-                // the ring update above still carries the badge for scroll-back.
-                {
-
+                if (scrollback::enabled()) {
+                    // Owned-scrollback path: recolorLine updates the ring AND
+                    // repaints the failed line on screen at its TRUE current row,
+                    // derived from execRow + the ring's physical geometry -- correct
+                    // no matter how far the band scrolled, INCLUDING at the very
+                    // bottom (where the old absolute-promptRow repaint had to give
+                    // up to avoid the stale-row `❯  ❯` doubling). The badge now
+                    // always lands on the failing command's own line.
+                    scrollback::recolorLine(promptSeq, line + shown, execRow, execCol, execRowOk, promptRow);
+                } else {
+                // NON-scrollback path: there's no ring to anchor on, so fall back to
+                // the saved absolute promptRow, repainting only when execRow proves
+                // the command's output did NOT scroll that line away (execRow > the
+                // prompt row, and strictly above the bottom margin). If it scrolled,
+                // draw nothing rather than risk a mispaint -- there's no ring copy
+                // to fall back on here, but a wrong badge is worse than none.
                 RawMode guard; // required for queryCursorPos below
-
-                // SCROLL SAFETY, done right. `execRow` was captured the instant the
-                // command finished -- BEFORE the chrome reassert parks the cursor at
-                // the scroll-region bottom -- so it honestly reflects where the
-                // command's own output left off. The command line at promptRow is
-                // still valid iff the output did NOT reach the scroll region's bottom
-                // margin (rows-1 with a pinned bottom bar), because that margin is the
-                // only place a scroll can be triggered:
-                //   execRow > promptRow  -- cursor moved strictly DOWN from the prompt
-                //                           (nothing homed it above, e.g. `clear`).
-                //   execRow < rows - 1   -- output never hit the bottom margin, so
-                //                           nothing scrolled and promptRow still points
-                //                           at the command's line.
-                // When it DID scroll (or DSR failed), we draw NOTHING -- no badge on
-                // the next prompt, no reprint on a fresh line (which duplicated the
-                // command). The recolor belongs on the failing command's own line or
-                // nowhere; it never migrates elsewhere.
-                //
-                // NO ESCAPE HATCH. An earlier version also allowed the repaint when
-                // `execRow == promptRow + 1`, reasoning "cursor one below the prompt
-                // => no output => nothing scrolled". But near the bottom margin a
-                // SINGLE-row scroll makes promptRow stale by exactly one, so
-                // execRow lands one below the *stale* promptRow too -- indistinguish-
-                // able from the no-output case. That painted the badge onto the row
-                // the prompt had scrolled to, i.e. the NEXT prompt (the "❯  ❯"
-                // doubled-prompt bug), but ONLY when the failing command sat at the
-                // bottom. The two cases can't be told apart from promptRow alone, so
-                // we drop the hatch: the live badge shows only when the cursor ended
-                // STRICTLY above the bottom margin (provably no scroll). A failure
-                // whose output reached the bottom still gets its badge via the ring
-                // (scroll-back) and the exit code on the next prompt -- just not a
-                // retro-repaint that could land on the wrong line.
                 bool rowStillValid = execRowOk && execRow > promptRow && execRow < rows - 1;
                 if (width < cols && rowStillValid) {
-                    // Re-query the CURRENT cursor (the chrome reassert moved it) so we
-                    // can restore it after painting over the prompt line.
                     int r1 = 0, c1 = 0;
                     if (!queryCursorPos(r1, c1)) { r1 = execRow; c1 = 1; }
                     std::cout << "\x1b[" << promptRow << ";1H\x1b[K"
                               << line << shown
                               << "\x1b[" << r1 << ";" << c1 << "H" << std::flush;
                 }
-                // else: the command scrolled off its own prompt line -- leave the
-                // screen untouched. No badge, no duplicate (the ring still has it
-                // under scrollback).
-                } // end live scroll-safe absolute-row repaint
+                } // end non-scrollback absolute-row repaint
             }
             // Private Mode: while on, write NOTHING to history/disk. Otherwise
             // record the command tagged with the cwd it ran in (context-aware
