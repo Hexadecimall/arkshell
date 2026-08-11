@@ -1,25 +1,56 @@
-build/
-build-asan/
-ark
-pistin
-.DS_Store
-*.swp
-backups/
-docs/superpowers/
-.config/
-ark-asan
-ark-asan.dSYM/
+# ── Build outputs ────────────────────────────────────────────────────────────
+# Binaries produced by `make` (never commit build artifacts; the Homebrew
+# formula and CI build these from source).
+/ark
+/ark-asan
+/arky
+/assh
+/pistin
+/pistin.d
+/build/
+/build-asan/
+*.o
+*.d
+*.dSYM/
 
-# Python bytecode from tests/ (embeds absolute build paths)
+# ── Scratch / local-only ─────────────────────────────────────────────────────
+/backups/
+/demo/
+.fiddleaudit
+*.log
+*.tmp
+
+# ── macOS junk (this repo lives on an external volume that spawns these) ──────
+# AppleDouble resource-fork sidecars and Finder metadata must NEVER be tracked
+# or shipped -- they can carry local paths/xattrs and just bloat the tarball.
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+.AppleDouble
+
+# ── Editor / OS ──────────────────────────────────────────────────────────────
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# ── Personal / never-ship ────────────────────────────────────────────────────
+# Anything that could carry the author's identity or local machine details.
+# The release script (scripts/arkbrewbuild) also scans for personal tokens, but
+# keep these out of git entirely as a first line of defense.
+*.local
+*.secret
+.env
+# Personal multi-machine build helper: contains REMOTE_HOSTS with private
+# hostnames/usernames. Local only, must never be tracked or shipped.
+/ark-build.sh
+# Superpowers spec-driven-dev artifacts: internal design docs / plans that embed
+# absolute /Users/<name>/ paths. Dev-only, never part of the public product.
+/.superpowers/
+/docs/superpowers/
+# Python test-driver bytecode cache.
 __pycache__/
 *.pyc
-arky
-
-# macOS AppleDouble sidecars (exFAT), SDD scratch, personal build script
-._*
-.DS_Store
-.superpowers/
-/ark-build.sh
-
-# pistin editor build artifacts
-/pistin.d
