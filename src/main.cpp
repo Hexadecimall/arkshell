@@ -157,6 +157,26 @@ static std::string buildPrompt(const ShellState& state, const std::string& home,
     // chrome.cpp) and carry the cwd, so the prompt itself is just a bare $ / #.
     if (const char* p = getenv("ARK_PLAIN_CHROME"); p && std::string(p) == "1")
         return geteuid() == 0 ? "# " : "$ ";
+    // Chrome OFF (ARK_CHROME=0): the pinned bars are gone, so the info they
+    // carried -- user@host, cwd, git branch -- would be lost. Fold it into the
+    // prompt so a no-chrome ark still tells you where and who you are, while
+    // keeping the familiar ❯. Inline like a normal shell.
+    if (const char* c = getenv("ARK_CHROME"); c && std::string(c) == "0") {
+        const char* user = getenv("USER");
+        char host[256] = {0};
+        gethostname(host, sizeof(host) - 1);
+        std::string cwd = state.cwd;
+        if (!home.empty() && cwd.compare(0, home.size(), home) == 0)
+            cwd = "~" + cwd.substr(home.size());
+        std::string branch = findGitBranch(state.cwd);
+        std::string out;
+        out += "\x1b[2m" + std::string(user ? user : "") + "@" + host + "\x1b[0m ";   // dim user@host
+        out += "\x1b[38;2;122;162;247m" + cwd + "\x1b[0m";                            // blue cwd
+        if (!branch.empty()) out += " \x1b[38;2;158;206;106m" + branch + "\x1b[0m";   // green branch
+        out += " ";
+        out += chromePrompt(clock.empty() ? currentClock() : clock, tn::GREEN, -1);   // time + ❯
+        return out;
+    }
     // cwd now lives in the pinned top bar (chrome.h's paintChrome), so the
     // per-command prompt simplifies to just the time and the ❯ arrow. The arrow
     // is drawn NEUTRAL (green) here regardless of the last status -- a failure is
@@ -564,6 +584,55 @@ int main(int argc, char** argv) {
     if (ai < argc && (std::string(argv[ai]) == "--version" || std::string(argv[ai]) == "-v")) {
         std::cout << "ark " ARK_VERSION "\n";
         return 0;
+    }
+
+    // `ark --help` / `-h`: usage summary and exit.
+    if (ai < argc && (std::string(argv[ai]) == "--help" || std::string(argv[ai]) == "-h")) {
+        std::cout <<
+            "ark " ARK_VERSION " -- an interactive shell blending bash, zsh, fish & nushell ideas\n\n"
+            "Usage:\n"
+            "  ark [options]                 start an interactive shell\n"
+            "  ark -c \"commands\" [name arg…] run the string, then exit\n"
+            "  ark [-] script [arg…]         run a script file\n\n"
+            "Options:\n"
+            "  -c <string>        run <string> as commands and exit\n"
+            "  -l, --login        login shell (accepted; config sourcing covers setup)\n"
+            "  -i, --interactive  interactive (no-op; ark is interactive on a TTY)\n"
+            "  -v, --version      print version and exit\n"
+            "  -h, --help         show this help and exit\n"
+            "  --setup, --init    create ~/.config/ark and exit\n"
+            "  --<setting>=<val>  set any ARK_ setting for this run, e.g.\n"
+            "                       --chrome=0        (= ARK_CHROME=0, no pinned bars)\n"
+            "                       --scrollback=0    --banner=0    --scroll-step=1\n\n"
+            "Config: ~/.config/ark/ark.config  (run `ark-settings` inside ark to edit)\n"
+            "More:   every knob is an ARK_* env var; the config file lists them all.\n";
+        return 0;
+    }
+
+    // `--<name>=<value>` flags map to the ARK_<NAME> env setting for THIS run
+    // (dashes -> underscores, upper-cased): `--chrome=0` == `ARK_CHROME=0`,
+    // `--scroll-step=1` == `ARK_SCROLL_STEP=1`, etc. Only recognised settings are
+    // accepted; anything else is a clear error rather than a silent no-op.
+    while (ai < argc) {
+        std::string a = argv[ai];
+        if (a.rfind("--", 0) != 0 || a.find('=') == std::string::npos) break;
+        std::string body = a.substr(2);
+        size_t eq = body.find('=');
+        std::string env = "ARK_";
+        for (char ch : body.substr(0, eq)) env += (ch == '-') ? '_' : (char)std::toupper((unsigned char)ch);
+        bool known = false;
+        for (const auto& k : arkcfg::knownSettings()) if (k == env) { known = true; break; }
+        if (!known) {
+            // WARN but do NOT abort -- ark is often a login shell, and a typo in
+            // the terminal's launch command must never leave the user with no
+            // shell at all. Skip the bad flag and keep starting.
+            std::cerr << "ark: ignoring unknown flag '" << a << "' (no setting " << env
+                      << ") -- see `ark --help`\n";
+            ai++;
+            continue;
+        }
+        setenv(env.c_str(), body.substr(eq + 1).c_str(), 1);
+        ai++;
     }
 
     // `ark --setup` / `ark --init`: provision ~/.config/ark and exit (install scripts).

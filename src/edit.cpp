@@ -932,8 +932,14 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             // `teee`) is NOT treated as a typo and left alone. commandExists() alone
             // sees just $PATH, which made live-autocorrect "fix" your own aliases.
             bool typedIsValid = isValidCommand ? isValidCommand(buf) : commandExists(buf);
+            // Only ever autocorrect something that LOOKS like a command name (starts
+            // with a letter/digit/_/.//~). Otherwise a bare special char -- `$`, `#`
+            // (a comment!), `[`, `!` -- got "corrected" to the nearest edit-distance-1
+            // command (`[`), which is nonsense.
+            unsigned char b0 = (unsigned char)buf[0];
+            bool looksLikeCmd = std::isalnum(b0) || b0 == '_' || b0 == '.' || b0 == '/' || b0 == '~';
             if (const char* on = getenv("ARK_LIVE_AUTOCORRECT");
-                on && std::string(on) == "1" && buf != acSuppressed && !typedIsValid) {
+                on && std::string(on) == "1" && looksLikeCmd && buf != acSuppressed && !typedIsValid) {
                 std::string fix = suggestCommand(buf);
                 if (!fix.empty() && fix != buf && levenshtein(buf, fix) == 1 && commandExists(fix)) {
                     acOriginal = buf;

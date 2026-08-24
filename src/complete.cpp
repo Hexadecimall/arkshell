@@ -300,6 +300,16 @@ std::string findIndexedExecutable(const std::string& name) {
         if (!found.empty() && found != p) return ""; // ambiguous -> refuse to guess
         found = p;
     }
+    if (found.empty()) return "";
+    // Verify it's a RUNNABLE regular file right now. The index's exec flag can be
+    // stale or wrong, so a same-named NON-executable data file (e.g. a colorscheme's
+    // `extras/fzf`) would otherwise be auto-run and fail with "Permission denied"
+    // instead of letting `fzf` fall through to command-not-found + the install
+    // offer. A live stat+access is the source of truth; a directory (searchable,
+    // so it passes X_OK) is excluded by the S_ISREG check.
+    struct stat st;
+    if (stat(found.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || access(found.c_str(), X_OK) != 0)
+        return "";
     return found;
 }
 

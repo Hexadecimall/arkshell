@@ -77,7 +77,17 @@ Token Lexer::lexWord() {
             advance();
             if (!atEnd()) {
                 if (peek() == '\n') advance(); // line continuation: drop backslash+newline
-                else out += advance();
+                else {
+                    // A backslash escapes the next char, making it fully LITERAL --
+                    // no field-splitting, no globbing, no expansion -- exactly like
+                    // single-quoting that one char. Wrap it in the single-quote
+                    // sentinel (\x02) so every later stage skips it; without this the
+                    // backslash was just dropped and an escaped space still split the
+                    // word, so `/path\ with\ spaces` broke into three arguments.
+                    out += '\x02';
+                    out += advance();
+                    out += '\x02';
+                }
             }
             continue;
         }

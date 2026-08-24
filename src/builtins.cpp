@@ -393,7 +393,19 @@ static int b_set(const std::vector<std::string>& argv, ShellState& state) {
     bool sawDashDash = false;
     while (i < argv.size()) {
         if (argv[i] == "--") { sawDashDash = true; i++; break; }
-        if (!argv[i].empty() && (argv[i][0] == '-' || argv[i][0] == '+')) { i++; continue; } // ignore options
+        // `set -o <name>` / `set +o <name>`: -o enables, +o disables. Only
+        // `pipefail` is implemented; other option names are accepted-but-ignored
+        // for compatibility. `set -o` with no name is a no-op (no options listing).
+        if (argv[i] == "-o" || argv[i] == "+o") {
+            bool enable = (argv[i] == "-o");
+            i++;
+            if (i < argv.size()) {
+                if (argv[i] == "pipefail") state.pipefail = enable;
+                i++;
+            }
+            continue;
+        }
+        if (!argv[i].empty() && (argv[i][0] == '-' || argv[i][0] == '+')) { i++; continue; } // ignore other flags
         break; // first operand
     }
     if (sawDashDash || i < argv.size()) {

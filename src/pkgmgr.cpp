@@ -211,6 +211,8 @@ std::vector<std::string> installArgv(const PackageManager& pm, const std::string
         a.push_back("install"); a.push_back("-y");
     } else { // brew, port, pip, winget, scoop, and the generic default
         a.push_back("install");
+        // brew casks (GUI apps, wine, ...) install with `--cask`.
+        if (n == "brew" && brewIsCask(pkg)) a.push_back("--cask");
     }
     a.push_back(pkg);
     return a;
@@ -257,12 +259,15 @@ bool offerInstall(const std::string& cmd, bool allowPrompt) {
     if (pkg.empty()) return false;
     std::string how = installCmdline(pm, pkg);
 
+    // From here on `cmd` IS a known installable package, so every path returns
+    // true -- the caller uses that to prefer this offer over a spelling
+    // suggestion. (The return no longer means "was installed".)
     bool interactive = allowPrompt && isatty(STDIN_FILENO) && isatty(STDERR_FILENO);
     if (!interactive) {
         // A passive hint, but never noise in a script (stderr not a TTY).
         if (isatty(STDERR_FILENO))
             std::cerr << "ark: '" << cmd << "' isn't installed — install it with:  " << how << "\n";
-        return false;
+        return true;
     }
 
     g_lastOfferDisplay = packageManagerDisplayName(pm.name);
@@ -275,5 +280,5 @@ bool offerInstall(const std::string& cmd, bool allowPrompt) {
         return true;
     }
     std::cerr << (c == 'n' || c == 'N' ? "n" : "") << "\n" << std::flush;
-    return false;
+    return true;
 }

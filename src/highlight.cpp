@@ -31,6 +31,15 @@ std::vector<Span> classify(const std::string& raw) {
             continue;
         }
 
+        // A '#' at a word boundary starts a COMMENT to end of line. A mid-word
+        // '#' (a#b) is consumed into the preceding word, so any '#' reaching the
+        // top of this loop is a real comment start. Quoted '#' is inside a String
+        // span (handled below) and never gets here.
+        if (c == '#') {
+            spans.push_back(Span{i, raw.size(), SpanKind::Comment});
+            break;
+        }
+
         if (c == '\'') {
             size_t start = i;
             i++;
@@ -131,6 +140,7 @@ const char* colorFor(SpanKind kind) {
         case SpanKind::Operator: return "\x1b[38;2;86;95;137m";
         case SpanKind::Flag:     return "\x1b[38;2;224;175;104m";
         case SpanKind::Argument: return "\x1b[38;2;192;202;245m";
+        case SpanKind::Comment:  return "\x1b[38;2;84;140;96m";  // dim, a bit more green
         case SpanKind::Plain:    return nullptr;
     }
     return nullptr;

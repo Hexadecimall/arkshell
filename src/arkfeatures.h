@@ -54,6 +54,8 @@ bool commandExists(const std::string& name);
 // `cmd` against the full formula-name list. Returns "" if brew is absent or
 // nothing provides it. Cached per command. ARK_BREW_SUGGEST=0 short-circuits it.
 std::string brewFormulaFor(const std::string& cmd);
+// True if `token` is an available Homebrew cask (installs with `--cask`).
+bool brewIsCask(const std::string& token);
 
 // ── Dynamic Man-Page Completions ────────────────────────────────────────────
 // Option flags (-x / --long) parsed out of `man <cmd>`, cached per command so

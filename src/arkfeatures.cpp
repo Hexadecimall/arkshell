@@ -348,12 +348,6 @@ std::string brewPath() {
         if (access(p, X_OK) == 0) return p;
     return "";
 }
-std::string firstToken(const std::string& s) {
-    size_t a = s.find_first_not_of(" \t\r\n");
-    if (a == std::string::npos) return "";
-    size_t b = s.find_first_of(" \t\r\n", a);
-    return s.substr(a, b == std::string::npos ? std::string::npos : b - a);
-}
 // The full set of Homebrew formula names. `brew formulae` takes several SECONDS
 // (Ruby startup + listing), so the result is cached to disk
 // (~/.config/ark/brew_formulae.cache) and reused across sessions -- only the
@@ -389,9 +383,54 @@ const std::unordered_set<std::string>& brewFormulaeSet(const std::string& brew) 
     if (!line.empty()) set.insert(line);
     return set;
 }
+
+// Same as brewFormulaeSet but for CASK tokens (`brew casks`) -- GUI apps and
+// tools like wine that are NOT formulae. Cached to disk for 7 days.
+const std::unordered_set<std::string>& brewCasksSet(const std::string& brew) {
+    static std::unordered_set<std::string> set;
+    static bool loaded = false;
+    if (loaded) return set;
+    loaded = true;
+    std::string cachePath = configDir() + "/brew_casks.cache";
+    struct stat st;
+    bool fresh = stat(cachePath.c_str(), &st) == 0 &&
+                 (long long)(time(nullptr) - st.st_mtime) < 7 * 86400 && st.st_size > 0;
+    std::string out;
+    if (fresh) {
+        std::ifstream in(cachePath);
+        out.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    } else {
+        // `brew casks` is empty on current Homebrew; `brew search --cask ''`
+        // lists every cask token (~7700).
+        out = captureCommand({brew, "search", "--cask", ""}, 20000);
+        if (!out.empty()) {
+            std::string tmp = cachePath + ".tmp";
+            { std::ofstream o(tmp); o << out; }
+            rename(tmp.c_str(), cachePath.c_str());
+        }
+    }
+    std::string line;
+    auto add = [&](std::string s) {
+        // skip `==> Casks` section headers that brew prints
+        if (!s.empty() && s.rfind("==>", 0) != 0) set.insert(std::move(s));
+    };
+    for (char c : out) {
+        if (c == '\n') { add(line); line.clear(); }
+        else line += c;
+    }
+    add(line);
+    return set;
+}
 std::mutex g_brewMu;
 std::unordered_map<std::string, std::string> g_brewCache;
 } // namespace
+
+// True if `token` is an available Homebrew CASK (so it installs with --cask).
+bool brewIsCask(const std::string& token) {
+    if (token.empty()) return false;
+    std::string brew = brewPath();
+    return !brew.empty() && brewCasksSet(brew).count(token) > 0;
+}
 
 std::string brewFormulaFor(const std::string& cmd) {
     if (cmd.empty()) return "";
@@ -405,19 +444,34 @@ std::string brewFormulaFor(const std::string& cmd) {
         auto it = g_brewCache.find(cmd);
         if (it != g_brewCache.end()) return it->second;
     }
+    // Well-known command -> FORMULA mismatches, where the command name differs
+    // from the formula that provides it. Kept as a tiny in-memory map so `rg` &co
+    // resolve INSTANTLY -- replacing the slow per-command `brew which-formula`
+    // fork (~1.4s of Ruby startup) that used to lag every command-not-found,
+    // typos included. Extend as needed.
+    static const std::unordered_map<std::string, std::string> kCmdToFormula = {
+        {"rg", "ripgrep"}, {"http", "httpie"}, {"convert", "imagemagick"},
+        {"magick", "imagemagick"}, {"gsed", "gnu-sed"}, {"gtar", "gnu-tar"},
+        {"grealpath", "coreutils"}, {"exa", "exa"}, {"pygmentize", "pygments"},
+    };
+
     std::string brew = brewPath();
     std::string result;
     if (!brew.empty()) {
-        // FAST path first: a formula literally named `cmd` -- the common case
-        // (git, curl, htop, jq, wget...) -- is an instant in-memory set lookup.
-        if (brewFormulaeSet(brew).count(cmd)) {
-            result = cmd;
-        } else {
-            // Only on a miss do we pay the slow `brew which-formula` subprocess
-            // (handles cmd != formula, e.g. rg -> ripgrep). This is what made a
-            // not-found line feel laggy before the next prompt.
-            std::string wf = firstToken(captureCommand({brew, "which-formula", cmd}, 3000));
-            if (!wf.empty()) result = wf;
+        // Known mismatch first (rg -> ripgrep), confirmed against the formula set.
+        if (auto m = kCmdToFormula.find(cmd);
+            m != kCmdToFormula.end() && brewFormulaeSet(brew).count(m->second))
+            result = m->second;
+        // A formula literally named `cmd` -- the common case (git, curl, htop, jq,
+        // wget, bat, fzf...) -- is an instant in-memory set lookup.
+        if (result.empty() && brewFormulaeSet(brew).count(cmd)) result = cmd;
+        // Not a formula? Try CASKS -- GUI apps and tools like wine that brew only
+        // ships as casks. Exact token first, then the common versioned forms so a
+        // plain command name still resolves (`wine` -> `wine-stable`).
+        if (result.empty()) {
+            const auto& casks = brewCasksSet(brew);
+            for (const std::string& cand : {cmd, cmd + "-stable", cmd + "@stable", cmd + "-lts"})
+                if (casks.count(cand)) { result = cand; break; }
         }
     }
     std::lock_guard<std::mutex> lk(g_brewMu);

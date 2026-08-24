@@ -47,15 +47,18 @@ static void reportCommandNotFound(const std::string& name, int err, bool allowPr
         return;
     }
     std::cerr << name << ": command not found\n";
+    // Install offer takes priority when `name` is a REAL installable package
+    // (bat, wine, fzf...): otherwise a coincidental close spelling ("bat" -> "at",
+    // "wine" -> "wish") would hide the offer. offerInstall returns true iff `name`
+    // was a known package (offer/hint shown).
+    if (offerInstall(name, allowPrompt)) return;
+    // Not a package -> a spelling suggestion for a plain typo (gti -> git).
     const char* spellOff = getenv("ARK_SPELLCHECK");
     if (!(spellOff && std::string(spellOff) == "0")) {
         std::string guess = suggestCommand(name);
-        if (!guess.empty() && guess != name) {
+        if (!guess.empty() && guess != name)
             std::cerr << "ark: did you mean '" << guess << "'?\n";
-            return;
-        }
     }
-    offerInstall(name, allowPrompt); // "install with brew/apt/…? [y/N]" (or a passive hint)
 }
 
 // Autocorrect (ARK_AUTOCORRECT=1): if the command word is an unrunnable typo
@@ -253,6 +256,7 @@ static void applyRedirectsInChild(const std::vector<Redirect>& redirects, ShellS
 // redirects -- used where redirects were already applied by the caller
 // (a pipeline stage's forked child).
 static int execNodeNoRedir(Node* node, ShellState& state);
+static int callFunction(Node* body, const std::vector<std::string>& argv, ShellState& state);
 
 // Which fd does a redirect target in the current process? (mirrors the
 // target choices in applyRedirectsInChild.)
@@ -334,8 +338,54 @@ static int runPipelineStage(Node* cmd, ShellState& state, int inFd, int outFd, i
         pidOut = pid;
         return 0;
     }
-    auto argv = expandWords(cmd->words, state);
+    // Resolve config aliases just like runCommand, so an aliased command works as
+    // a pipeline stage too (`tree | pbcopy`) instead of being treated as an
+    // unknown external. Same word-splice loop + "only pure-word alias values"
+    // limitation as the standalone path.
+    std::vector<std::string> tempWords = cmd->words;
+    {
+        std::set<std::string> visited;
+        while (!tempWords.empty()) {
+            std::string first = tempWords[0];
+            auto ait = state.aliases.find(first);
+            if (ait == state.aliases.end() || visited.count(first)) break;
+            visited.insert(first);
+            Lexer alex(ait->second);
+            auto toks = alex.tokenize();
+            std::vector<std::string> aliasWords;
+            bool onlyWords = true;
+            for (auto& t : toks) {
+                if (t.kind == TokKind::End) break;
+                if (t.kind == TokKind::Word) aliasWords.push_back(t.text);
+                else { onlyWords = false; break; }
+            }
+            if (!onlyWords || aliasWords.empty()) break;
+            tempWords.erase(tempWords.begin());
+            tempWords.insert(tempWords.begin(), aliasWords.begin(), aliasWords.end());
+        }
+    }
+    auto argv = expandWords(tempWords, state);
     if (argv.empty()) { pidOut = -1; return 0; }
+
+    // A shell FUNCTION as a pipeline stage: fork, wire the pipe fds + redirects,
+    // and run the function body in the child (same as the compound-stage path).
+    auto fnIt = state.functions.find(argv[0]);
+    if (fnIt != state.functions.end()) {
+        std::cout.flush();
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (inFd != -1) { dup2(inFd, STDIN_FILENO); close(inFd); }
+            if (outFd != -1) { dup2(outFd, STDOUT_FILENO); close(outFd); }
+            if (siblingReadFd != -1) close(siblingReadFd); // don't be our own reader
+            applyRedirectsInChild(cmd->redirects, state);
+            int rc = callFunction(fnIt->second, argv, state);
+            std::cout.flush();
+            _exit(rc & 0xff);
+        }
+        pidOut = pid;
+        return 0;
+    }
 
     auto& reg = builtinRegistry();
     auto it = reg.find(argv[0]);
@@ -499,7 +549,12 @@ static int runPipeline(Node* pipeline, ShellState& state) {
             status = 128 + WSTOPSIG(st);
             break;
         }
-        status = WIFEXITED(st) ? WEXITSTATUS(st) : 1; // pipeline status = last stage's
+        int stStatus = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+        // Default: pipeline status = the LAST stage's. With `set -o pipefail`,
+        // it's the RIGHTMOST non-zero stage's status (stages are waited in order,
+        // so a later non-zero overwrites an earlier one), or 0 if all succeeded.
+        if (state.pipefail) { if (stStatus != 0) status = stStatus; }
+        else status = stStatus;
     }
 
     if (!pipeline->background) tcsetpgrp(STDIN_FILENO, shellPgid);

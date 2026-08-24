@@ -461,8 +461,13 @@ std::string expandWord(const std::string& word, const ShellState& state) {
     std::string out;
     out.reserve(word.size());
     size_t i = 0;
+    bool inSq = false;   // inside a \x02 single-quote span (also used for a single
+                         // backslash-escaped char): NO $ expansion there, so `\$` /
+                         // '$x' stay literal. \x01 (double-quote) still expands $.
     while (i < word.size()) {
-        if (word[i] == '$' && i + 1 < word.size()) {
+        char c = word[i];
+        if (c == '\x02') { inSq = !inSq; out += c; i++; continue; } // keep the marker
+        if (c == '$' && !inSq && i + 1 < word.size()) {
             out += expandOne(word, i, state);
         } else {
             out += word[i++];

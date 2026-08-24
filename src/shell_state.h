@@ -20,6 +20,10 @@ struct ShellState {
     bool returnFlag = false;
     int returnStatus = 0;
 
+    // `set -o pipefail`: a pipeline's status becomes the rightmost non-zero
+    // stage's exit code (instead of just the last stage's). Off by default.
+    bool pipefail = false;
+
     // `break` / `continue` loop control: the builtins set this; runList stops
     // the current statement list when it's non-None, and the while/for
     // executors consume it (Break exits the loop, Continue skips to the next

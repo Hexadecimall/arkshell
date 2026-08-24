@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-enum class SpanKind { Command, Keyword, String, Variable, Operator, Flag, Argument, Plain };
+enum class SpanKind { Command, Keyword, String, Variable, Operator, Flag, Argument, Comment, Plain };
 
 struct Span {
     size_t start, end;
