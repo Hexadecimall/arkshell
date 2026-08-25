@@ -96,6 +96,11 @@ struct ArithEval {
             pos += 2;
             long e = parseUnary();
             if (e < 0) return 0;
+            // Cap the exponent: an uncapped loop (`2 ** 9999999999`) spins
+            // billions of iterations and hangs the shell. Any real result past a
+            // 64-bit long has already overflowed long before this bound, so a
+            // modest cap loses nothing a shell caller could use.
+            if (e > 1024) e = 1024;
             long r = 1;
             for (long k = 0; k < e; k++) r *= base;
             return r;
@@ -443,7 +448,10 @@ static std::string expandOne(const std::string& src, size_t& i, const ShellState
     if (i < src.size() && std::isdigit((unsigned char)src[i])) {
         size_t j = i;
         while (j < src.size() && std::isdigit((unsigned char)src[j])) j++;
-        int idx = std::stoi(src.substr(i, j - i));
+        // strtol, not stoi: a long digit run (`$99999999999999999999`) makes
+        // stoi throw std::out_of_range, which nothing here catches -> the whole
+        // shell crashes on benign input. strtol saturates to LONG_MAX instead.
+        long idx = std::strtol(src.substr(i, j - i).c_str(), nullptr, 10);
         i = j;
         if (!state.argStack.empty() && idx >= 1 && (size_t)idx <= state.argStack.back().size()) {
             return state.argStack.back()[idx - 1];
