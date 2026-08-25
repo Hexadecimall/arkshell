@@ -8,6 +8,7 @@
 #include <cstring>
 #include <csignal>
 #include <cerrno>
+#include <atomic>
 #include <memory>
 #include <vector>
 #include <unistd.h>
@@ -28,6 +29,14 @@ namespace {
 std::unique_ptr<scrollback::Scrollback> g_ring;
 bool g_scrolled = false;   // true while viewing history (offset > 0)
 int g_top = 2, g_bottom = 23, g_height = 22, g_cols = 80;
+
+// True for the entire lifetime of a captured foreground child (see relay()).
+// While a child owns the terminal, ark must NOT (re-)enable its OWN SGR mouse
+// reporting or fire DSR queries into the child's stream -- doing so leaks
+// "<b;x;yM" mouse reports / cursor-position replies as literal text into a
+// full-screen/alt-screen child (visible as garbage on resize). The next prompt's
+// init() re-enables ark's mouse. Read by onResize()/init() below.
+std::atomic<bool> g_captureActive{false};
 
 bool measure() {
     struct winsize ws{};
@@ -102,7 +111,10 @@ void init() {
     // (Re)enable SGR mouse reporting so the wheel drives scroll-back -- re-asserted
     // every init because chrome's per-command cleanup would otherwise clear it.
     // Shift+drag still does native copy (terminal honors the Shift override).
-    (void)!write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h", 16);
+    // NEVER while a captured child owns the terminal: its own mouse reporting is
+    // in charge and ark's reports would leak into it as text.
+    if (!g_captureActive.load(std::memory_order_relaxed))
+        (void)!write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h", 16);
 }
 
 long record(const std::string& text) {
@@ -277,8 +289,11 @@ void onResize() {
     if (!measure()) return;
     g_ring->setViewport(g_cols, g_height);
     // Re-assert mouse reporting (a resize repaint may have reset terminal state)
-    // and restore whatever the user was looking at.
-    (void)!write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h", 16);
+    // and restore whatever the user was looking at. NOT while a captured child
+    // owns the terminal -- re-enabling ark's mouse under a full-screen/alt-screen
+    // child leaks "<b;x;yM" reports into it as text on resize.
+    if (!g_captureActive.load(std::memory_order_relaxed))
+        (void)!write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h", 16);
     if (g_ring->atLive()) paintLiveTail();
     else paintRegion();
 }
@@ -371,6 +386,43 @@ std::string clampScrollRegion(const char* data, size_t n, std::string& carry,
     return out;
 }
 
+// Propagate a terminal resize to a running captured child. Called from the relay
+// loop whenever the real terminal's size MIGHT have changed (on EINTR -- the
+// line-editor's SIGWINCH handler runs WITHOUT SA_RESTART, so select()/read()
+// return EINTR on resize -- and once per idle poll as a cheap backstop). Compares
+// the live TIOCGWINSZ against the last-applied size; on a real change it:
+//   1. re-measures ark's own band geometry (g_top/g_bottom/g_height/g_cols),
+//   2. resizes the child's PTY to the new band and pokes it with SIGWINCH so it
+//      re-renders at the new size (the child is a session/group leader via
+//      setsid(), so kill(-pid, ...) reaches it), and
+//   3. for a NON-alt child, re-asserts the pinned-bar scroll region to the new
+//      band (bracketed in DECSC/DECRC because \x1b[...r homes the cursor on some
+//      terminals). Alt-screen children own the display; their region was dropped
+//      on entry, so it is left alone.
+// It deliberately does NOT touch ark's own SGR mouse reporting -- a captured
+// child owns the mouse for its whole lifetime (see g_captureActive).
+bool propagateResize(int master, pid_t pid, bool alt, struct winsize& last) {
+    struct winsize cur{};
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &cur) < 0 || cur.ws_row == 0) return false;
+    if (cur.ws_row == last.ws_row && cur.ws_col == last.ws_col) return false;
+    last = cur;
+    measure();
+    if (g_ring) g_ring->setViewport(g_cols, g_height);
+    struct winsize cws{};
+    cws.ws_col = (unsigned short)g_cols;
+    cws.ws_row = (unsigned short)g_height;   // child runs inside ark's pinned band
+    ioctl(master, TIOCSWINSZ, &cws);
+    kill(-pid, SIGWINCH);
+    if (!alt) {
+        std::string re = "\0337\x1b[" + std::to_string(g_top) + ";" +
+                         std::to_string(g_bottom) + "r\0338";
+        (void)!write(STDOUT_FILENO, re.data(), re.size());
+    }
+    arkScrollDebug("relay: RESIZE -> child pty %dx%d, band=%d;%d, alt=%d",
+                   g_cols, g_height, g_top, g_bottom, (int)alt);
+    return true;
+}
+
 // Drive the PTY relay for an already-running child. jobId < 0 = a fresh command;
 // >= 0 = resuming an existing job. Displays output live + records it, forwards
 // stdin. Returns the exit status, or STOPPED (128+SIGTSTP) if the child was
@@ -393,13 +445,21 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
     // the line). The next prompt's init() re-enables it. Alt-screen children get
     // the same treatment via the EnterAltScreen path below.
     (void)!write(STDOUT_FILENO, "\x1b[?1000l\x1b[?1006l", 16);
+    // A captured child owns the terminal (and the mouse) for its whole lifetime:
+    // block ark from re-enabling its own mouse reporting or firing DSR under it.
+    g_captureActive.store(true, std::memory_order_relaxed);
     scrollback::VtModel vt(g_cols);
     bool alt = false, stopped = false;
     int status = 0;
     char buf[8192];
     std::string escCarry;   // partial escape sequence split across a read() (see clampScrollRegion)
+    // Last terminal size pushed to the child, so a SIGWINCH-driven EINTR can tell
+    // a real resize from a spurious wakeup (SIGALRM idle ticker also interrupts).
+    struct winsize lastWs{};
+    ioctl(STDOUT_FILENO, TIOCGWINSZ, &lastWs);
 
     for (;;) {
+        propagateResize(master, pid, alt, lastWs);
         int wst;
         pid_t wr = waitpid(pid, &wst, WNOHANG | WUNTRACED);
         if (wr == pid && WIFSTOPPED(wst)) { stopped = true; break; }
@@ -466,7 +526,10 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
                 // because \x1b[...r homes the cursor on Ghostty.
                 std::string re = "\0337\x1b[" + std::to_string(g_top) + ";" +
                                  std::to_string(g_bottom) + "r\0338";
-                re += "\x1b[?1000h\x1b[?1006h";   // re-enable ark's mouse reporting
+                // Do NOT re-enable ark's own mouse reporting here: the child is
+                // still running and owns the terminal (and the mouse). Turning
+                // ark's SGR mouse back on now leaks "<b;x;yM" reports into the
+                // child as text. The next prompt's init() restores ark's mouse.
                 (void)!write(STDOUT_FILENO, re.data(), re.size());
                 arkScrollDebug("relay: LEAVE alt-screen -> region re-asserted to %d;%d", g_top, g_bottom);
             }
@@ -495,6 +558,9 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
     std::string tail = vt.partial();
     if (!alt && !tail.empty()) g_ring->push(scrollback::LogicalLine{tail});
     tcsetattr(STDIN_FILENO, TCSANOW, &orig);
+    // The child no longer owns the terminal; ark may reassert its own mouse again
+    // (the next prompt's init() does so).
+    g_captureActive.store(false, std::memory_order_relaxed);
 
     if (stopped) {
         // Register (fresh) or keep (resumed) a Stopped job; keep the PTY open.

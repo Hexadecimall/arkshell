@@ -36,6 +36,23 @@ void writeAll(int fd, const char* p, size_t n) {
     }
 }
 
+// Propagate a terminal resize to the captured child. The 1Hz idle ticker
+// (SIGALRM) and SIGWINCH both interrupt this loop's select()/read() with EINTR
+// (both handlers run without SA_RESTART); on any such wakeup we compare the live
+// terminal size against the last size pushed to the child and, on a real change,
+// resize the child's PTY and poke it with SIGWINCH so it re-renders. The child is
+// a session/group leader (setsid), so kill(-pid, ...) reaches it. Returns true if
+// a resize was actually applied.
+bool propagateResize(int master, pid_t pid, struct winsize& last) {
+    struct winsize cur{};
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &cur) != 0 || cur.ws_row == 0) return false;
+    if (cur.ws_row == last.ws_row && cur.ws_col == last.ws_col) return false;
+    last = cur;
+    ioctl(master, TIOCSWINSZ, &cur);
+    kill(-pid, SIGWINCH);
+    return true;
+}
+
 // First non-whitespace byte of s, or 0 if s is empty/all whitespace so far.
 char firstNonWs(const std::string& s) {
     for (char c : s) { if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue; return c; }
@@ -140,8 +157,12 @@ int run(const std::vector<std::string>& argv, char** env) {
     bool altSeen = false;
     const size_t kCap = 16u * 1024u * 1024u; // give up buffering past this
     char rb[65536];
+    struct winsize lastWs{};
+    lastWs.ws_row = (unsigned short)rows;
+    lastWs.ws_col = (unsigned short)cols;
 
     for (;;) {
+        propagateResize(master, pid, lastWs);
         fd_set fds;
         FD_ZERO(&fds);
         FD_SET(STDIN_FILENO, &fds);
