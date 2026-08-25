@@ -12,6 +12,7 @@
 #include "lexer.h"
 #include "parser.h"
 #include <cctype>
+#include <climits>
 #include <cstdlib>
 #include <cerrno>
 #include <csignal>
@@ -1231,14 +1232,14 @@ struct ArithMut {
     long parsePower() {
         long b = parsePrimary();
         skipSpace();
-        if (pos + 1 < s.size() && s[pos] == '*' && s[pos+1] == '*') { pos += 2; long e = parseUnary(); long r = 1; for (long k = 0; k < e; k++) r *= b; return r; }
+        if (pos + 1 < s.size() && s[pos] == '*' && s[pos+1] == '*') { pos += 2; long e = parseUnary(); if (e > 1024) e = 1024; long r = 1; for (long k = 0; k < e; k++) r *= b; return r; }
         return b;
     }
     bool eat(const char* op) { skipSpace(); size_t n = std::strlen(op); if (s.compare(pos, n, op) == 0) { pos += n; return true; } return false; }
     long parseMul() { long v = parseUnary(); for (;;) { skipSpace();
         if (pos<s.size() && s[pos]=='*' && !(pos+1<s.size()&&s[pos+1]=='*')) { pos++; v = v * parseUnary(); }
-        else if (pos<s.size() && s[pos]=='/') { pos++; long d = parseUnary(); v = d ? v / d : 0; }
-        else if (pos<s.size() && s[pos]=='%') { pos++; long d = parseUnary(); v = d ? v % d : 0; }
+        else if (pos<s.size() && s[pos]=='/') { pos++; long d = parseUnary(); v = (d && !(v==LONG_MIN && d==-1)) ? v / d : (d==-1 ? v /*LONG_MIN/-1 overflows: SIGFPE*/ : 0); }
+        else if (pos<s.size() && s[pos]=='%') { pos++; long d = parseUnary(); v = (d && !(v==LONG_MIN && d==-1)) ? v % d : 0; }
         else break; } return v; }
     long parseAdd() { long v = parseMul(); for (;;) { skipSpace();
         if (pos<s.size() && s[pos]=='+' && !(pos+1<s.size()&&s[pos+1]=='+')) { pos++; v = v + parseMul(); }
@@ -1288,8 +1289,8 @@ struct ArithMut {
                     case '+': res = cur + rhs; break;
                     case '-': res = cur - rhs; break;
                     case '*': res = cur * rhs; break;
-                    case '/': res = rhs ? cur / rhs : 0; break;
-                    case '%': res = rhs ? cur % rhs : 0; break;
+                    case '/': res = (rhs && !(cur==LONG_MIN && rhs==-1)) ? cur / rhs : (rhs==-1 ? cur : 0); break;
+                    case '%': res = (rhs && !(cur==LONG_MIN && rhs==-1)) ? cur % rhs : 0; break;
                     case '&': res = cur & rhs; break;
                     case '|': res = cur | rhs; break;
                     case '^': res = cur ^ rhs; break;
