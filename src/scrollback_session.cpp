@@ -475,7 +475,21 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
         if (rv == 0) continue;
         if (FD_ISSET(master, &fds)) {
             ssize_t n = read(master, buf, sizeof buf);
-            if (n <= 0) { waitpid(pid, &wst, 0); status = WIFEXITED(wst) ? WEXITSTATUS(wst) : 128 + WTERMSIG(wst); break; }
+            // ark's 1Hz idle ticker (SIGALRM) and SIGWINCH are installed WITHOUT
+            // SA_RESTART, so either interrupts this read mid-command. Treating that
+            // EINTR as EOF abandons a LIVE child and then blocks forever in the
+            // waitpid() below while the child blocks writing to a PTY nobody
+            // drains -- an unkillable hang. On Linux the idle ticker reliably
+            // interrupts here, so EVERY longer command hung; retry instead.
+            if (n < 0 && errno == EINTR) continue;
+            // End-of-child: read()==0 is the normal EOF (macOS); on Linux a master
+            // read returns -1/EIO once every slave fd is gone. Either way the child
+            // has closed the PTY and is exiting -- reap it (EINTR-retry so a signal
+            // can't wedge the final wait) and stop.
+            if (n <= 0) {
+                while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
+                status = WIFEXITED(wst) ? WEXITSTATUS(wst) : 128 + WTERMSIG(wst); break;
+            }
             scrollback::VtEvent ev = vt.feed(buf, (size_t)n);
             bool entering = (ev == scrollback::VtEvent::EnterAltScreen && !alt);
             if (entering) {

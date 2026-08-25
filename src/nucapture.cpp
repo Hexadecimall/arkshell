@@ -148,6 +148,15 @@ int run(const std::vector<std::string>& argv, char** env) {
         tcsetattr(STDIN_FILENO, TCSANOW, &raw);
     }
 
+    // Turn OFF ark's own SGR mouse reporting for the WHOLE lifetime of the child
+    // (mirrors the captured relay path). ark enables ?1000h/?1006h at the prompt
+    // to drive scroll-back; while a foreground child runs, ark isn't reading its
+    // input, so any wheel/move/click emits "<b;x;yM" reports that leak into the
+    // child -- an Ink-style MAIN-screen TUI (which never emits ?1049h, so the
+    // alt-screen handoff below never fires) sees them as garbage. Re-enabled on
+    // exit so the wheel still scrolls ark's scroll-back at the next prompt.
+    (void)!write(STDOUT_FILENO, "\x1b[?1000l\x1b[?1006l", 16);
+
     // Output policy: DECIDING until we see the first non-whitespace byte; if it
     // is '{' or '[' we buffer the whole stream as a JSON candidate, otherwise we
     // flush what we have and stream the rest verbatim (PASS). An alt-screen TUI
@@ -222,6 +231,9 @@ int run(const std::vector<std::string>& argv, char** env) {
     }
 
     if (haveSaved) tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+    // Child is gone; restore ark's own SGR mouse reporting so the wheel drives
+    // scroll-back again (idempotent with the next prompt's own re-enable).
+    (void)!write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h", 16);
 
     // Flush whatever we were holding.
     if (mode == JSON) {
