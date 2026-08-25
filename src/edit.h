@@ -3,17 +3,20 @@
 #include <functional>
 #include <optional>
 #include <string>
-#include <termios.h>
 
 // RAII raw-mode guard: disables ICANON/ECHO/ISIG for its lifetime, restoring
-// whatever termios was in effect on destruction. Exposed (not local to
+// whatever mode was in effect on destruction. Exposed (not local to
 // edit.cpp) so callers outside readLine() -- e.g. main.cpp's chrome
 // repaints -- can also suppress kernel echo for the moment they're writing
 // their own cursor-positioning escape sequences, closing the race where a
 // keystroke typed during that window gets echoed by the tty driver right in
 // the middle of our own output stream.
+//
+// The actual mode switching is delegated to platform::enterRawMode /
+// leaveRawMode so the guard is OS-agnostic; `saved` is an opaque handle owned
+// by the platform layer (a termios on POSIX, a console-mode record on Windows).
 struct RawMode {
-    termios orig;
+    void* saved = nullptr;
     RawMode();
     ~RawMode();
 };

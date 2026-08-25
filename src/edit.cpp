@@ -1,4 +1,5 @@
 #include "edit.h"
+#include "platform.h"
 #include "scrollback_session.h"
 #include "chrome.h"
 #include "complete.h"
@@ -21,31 +22,17 @@
 #include <unistd.h>
 
 // Current terminal width in columns (fallback 80 if unknown). Read fresh each
-// redraw so a resize is handled without restarting the line.
+// redraw so a resize is handled without restarting the line. Routed through the
+// platform layer (POSIX ioctl / Windows GetConsoleScreenBufferInfo).
 static int terminalCols() {
-    struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return ws.ws_col;
-    return 80;
+    return platform::terminalWidth(80);
 }
 
-RawMode::RawMode() {
-    tcgetattr(STDIN_FILENO, &orig);
-    termios raw = orig;
-    // IEXTEN matters as much as ICANON here: on BSD/macOS it enables
-    // "extended input processing", which intercepts several control bytes
-    // BEFORE they're delivered to read() -- notably VREPRINT (Ctrl-R, 0x12)
-    // and VLNEXT (Ctrl-V), plus VDSUSP (Ctrl-Y) as delayed-suspend. Leaving
-    // it on meant Ctrl-R never reached the reverse-search handler at all (the
-    // byte was swallowed by the tty driver). Clearing IXON likewise lets
-    // Ctrl-S/Ctrl-Q through as ordinary bytes instead of XON/XOFF output
-    // flow control -- a real shell owns those keys, not the terminal driver.
-    raw.c_lflag &= ~(ICANON | ECHO | ISIG | IEXTEN);
-    raw.c_iflag &= ~(IXON);
-    raw.c_cc[VMIN] = 1;
-    raw.c_cc[VTIME] = 0;
-    tcsetattr(STDIN_FILENO, TCSANOW, &raw);
-}
-RawMode::~RawMode() { tcsetattr(STDIN_FILENO, TCSANOW, &orig); }
+// The termios/console-mode mechanics now live in platform::enterRawMode /
+// leaveRawMode (see platform.h). The IEXTEN/IXON reasoning that used to be here
+// is preserved in the POSIX backend's enterRawMode().
+RawMode::RawMode() { saved = platform::enterRawMode(); }
+RawMode::~RawMode() { platform::leaveRawMode(saved); }
 
 static std::atomic<bool> g_tick{false};
 
