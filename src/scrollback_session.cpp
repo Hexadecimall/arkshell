@@ -98,7 +98,12 @@ bool enabled() {
     // (ARK_DEFAULT_TERMINAL / CI) and when either stream isn't a real terminal.
     const char* v = getenv("ARK_SCROLLBACK");
     if (v && std::strcmp(v, "0") == 0) return false;
-    if (getenv("ARK_DEFAULT_TERMINAL")) return false;
+    // Value check, not presence: main.cpp treats ARK_DEFAULT_TERMINAL as a
+    // boolean ("1" = stock-shell look) everywhere else. Testing mere presence
+    // meant an explicit `--default-terminal=0` -- set precisely to KEEP the
+    // chrome -- silently disabled the ring for every command instead.
+    const char* dt = getenv("ARK_DEFAULT_TERMINAL");
+    if (dt && std::strcmp(dt, "1") == 0) return false;
     if (getenv("CI")) return false;
     return isatty(STDOUT_FILENO) && isatty(STDIN_FILENO);
 }
@@ -555,8 +560,18 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
             // stop signal (Ctrl-Z) is discarded by the kernel -- true suspend
             // needs a per-command supervisor process (a follow-up). For now
             // Ctrl-Z cancels the command instead of silently doing nothing.
-            bool ctrlZ = false;
-            for (ssize_t i = 0; i < n; i++) if (buf[i] == 0x1a) ctrlZ = true;
+            bool ctrlZ = false, ctrlC = false;
+            for (ssize_t i = 0; i < n; i++) {
+                if (buf[i] == 0x1a) ctrlZ = true;
+                if (buf[i] == 0x03) ctrlC = true;
+            }
+            // Ctrl-C: send SIGINT straight to the child's process GROUP, don't just
+            // forward the 0x03 byte. If the child put its pty into raw mode (ISIG
+            // off -- .NET/dotnet does this) or is wedged not reading stdin, the raw
+            // byte does nothing and the command can't be interrupted ("dotnet
+            // freezes, can't Ctrl-C"). A group SIGINT always reaches it. The byte is
+            // still forwarded so apps that convert it themselves also see it.
+            if (ctrlC) kill(-pid, SIGINT);
             if (ctrlZ) {
                 kill(-pid, SIGTERM);
                 (void)!write(STDOUT_FILENO, "\r\n\x1b[2m[cancelled -- suspend not supported yet]\x1b[0m\r\n", 49);
@@ -596,7 +611,10 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
 
 } // namespace
 
-int runForeground(const std::vector<std::string>& argv, JobTable& jobs) {
+// Shared core of runForeground / runForegroundBody: fork a session-leader child
+// that owns a fresh PTY (slave as its stdio), run `child` inside it, and relay
+// the master into the ring. `child` must never return -- it execs or _exits.
+static int spawnCaptured(const std::function<void()>& child, const std::string& cmdline, JobTable& jobs) {
     if (!enabled() || !g_ring) return -1;
     if (!measure()) return -1;
 
@@ -624,17 +642,33 @@ int runForeground(const std::vector<std::string>& argv, JobTable& jobs) {
         close(master);
         signal(SIGINT, SIG_DFL); signal(SIGQUIT, SIG_DFL); signal(SIGTSTP, SIG_DFL);
         signal(SIGTTIN, SIG_DFL); signal(SIGTTOU, SIG_DFL);
+        // This child IS the captured PTY. Anything it runs (a pipeline's stages,
+        // a function body, a nested command) must write straight to the slave so
+        // it reaches the ring through the relay above exactly once. Turning the
+        // mux off here stops runCommand/runPipeline inside the child from
+        // opening a second PTY and relaying through a nested layer.
+        setenv("ARK_SCROLLBACK", "0", 1);
+        child();
+        _exit(127);
+    }
+    close(slave);
+    return relay(pid, master, jobs, /*jobId=*/-1, cmdline);
+}
+
+int runForeground(const std::vector<std::string>& argv, JobTable& jobs) {
+    std::string cmdline;
+    for (size_t i = 0; i < argv.size(); i++) { if (i) cmdline += ' '; cmdline += argv[i]; }
+    return spawnCaptured([&argv] {
         std::vector<char*> cargv;
         for (auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
         cargv.push_back(nullptr);
         execvp(cargv[0], cargv.data());
-        _exit(127);
-    }
-    close(slave);
+    }, cmdline, jobs);
+}
 
-    std::string cmdline;
-    for (size_t i = 0; i < argv.size(); i++) { if (i) cmdline += ' '; cmdline += argv[i]; }
-    return relay(pid, master, jobs, /*jobId=*/-1, cmdline);
+int runForegroundBody(const std::function<int()>& body, const std::string& cmdline, JobTable& jobs) {
+    // The child's status word is one byte; 128+sig values (e.g. 130) still fit.
+    return spawnCaptured([&body] { _exit(body() & 0xff); }, cmdline, jobs);
 }
 
 bool isSuspendedJob(int jobId) {

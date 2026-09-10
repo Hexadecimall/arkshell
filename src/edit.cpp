@@ -776,35 +776,51 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             // isn't something ark controls.
             if (first == 'b') { moveWordBackward(buf, cursor); redraw(); continue; }
             if (first == 'f') { moveWordForward(buf, cursor); redraw(); continue; }
-            if (first != '[') continue; // unrecognized 2-byte escape, discard
 
-            // CSI sequence: ESC [ <params...> <final-letter>. The previous
-            // version assumed every sequence was exactly 3 bytes total (ESC
-            // [ X) -- true for a plain arrow key, but NOT for anything with
-            // modifier parameters like Alt+Right's xterm form ESC[1;3C. That
-            // fixed-length assumption meant reading a byte too few for a
-            // longer sequence, treating whatever came next (unrelated,
-            // possibly the user's very next real keystroke) as if it were
-            // part of this one. Read until a letter (or ~) terminates it.
             std::string params;
             char final = 0;
             bool sgrMouse = false;
-            for (;;) {
+
+            // SS3 (application cursor keys, DECCKM): ESC O <final>. When a TUI
+            // child (a pager, dotnet, vim...) enables application-cursor-keys mode
+            // with ESC[?1h and exits without restoring it, the terminal sends
+            // arrows as ESC O A/B/C/D instead of the normal CSI ESC [ A. Without
+            // handling this, ESC O was discarded and the trailing letter was typed
+            // into the line as literal text -- pressing arrows printed "ACDBAABCC".
+            // There are no parameters in SS3, so read the single final byte and
+            // fall through to the same dispatch as the CSI arrows below.
+            if (first == 'O') {
                 char b;
-                if (readByte(b) <= 0) break;
-                // SGR mouse report: ESC [ < btn ; col ; row (M|m). The '<' can only
-                // appear as the FIRST parameter byte, and only for a mouse report.
-                // It has to be recognized here because such a report easily exceeds
-                // the 8-byte sanity guard below ("<35;70;15" is 9) -- which is the
-                // bug that produced garbage input: the guard aborted mid-sequence,
-                // leaving the tail (digits and the terminating 'M') unconsumed, so
-                // it fell through and got typed into the line as literal text. Runs
-                // of "M3M5M7M..." in the history file are exactly that.
-                if (params.empty() && b == '<') { sgrMouse = true; params += b; continue; }
-                if ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '~') { final = b; break; }
-                params += b;
-                // Mouse reports are legitimately longer than any key sequence.
-                if (params.size() > (sgrMouse ? 32u : 8u)) break; // guard vs a malformed/runaway sequence
+                if (readByte(b) <= 0) continue;
+                final = b;
+            } else if (first == '[') {
+                // CSI sequence: ESC [ <params...> <final-letter>. The previous
+                // version assumed every sequence was exactly 3 bytes total (ESC
+                // [ X) -- true for a plain arrow key, but NOT for anything with
+                // modifier parameters like Alt+Right's xterm form ESC[1;3C. That
+                // fixed-length assumption meant reading a byte too few for a
+                // longer sequence, treating whatever came next (unrelated,
+                // possibly the user's very next real keystroke) as if it were
+                // part of this one. Read until a letter (or ~) terminates it.
+                for (;;) {
+                    char b;
+                    if (readByte(b) <= 0) break;
+                    // SGR mouse report: ESC [ < btn ; col ; row (M|m). The '<' can only
+                    // appear as the FIRST parameter byte, and only for a mouse report.
+                    // It has to be recognized here because such a report easily exceeds
+                    // the 8-byte sanity guard below ("<35;70;15" is 9) -- which is the
+                    // bug that produced garbage input: the guard aborted mid-sequence,
+                    // leaving the tail (digits and the terminating 'M') unconsumed, so
+                    // it fell through and got typed into the line as literal text. Runs
+                    // of "M3M5M7M..." in the history file are exactly that.
+                    if (params.empty() && b == '<') { sgrMouse = true; params += b; continue; }
+                    if ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '~') { final = b; break; }
+                    params += b;
+                    // Mouse reports are legitimately longer than any key sequence.
+                    if (params.size() > (sgrMouse ? 32u : 8u)) break; // guard vs a malformed/runaway sequence
+                }
+            } else {
+                continue; // unrecognized 2-byte escape, discard
             }
 
             // ark never enables mouse reporting, so any report we see is fallout

@@ -858,6 +858,19 @@ static int runCommand(Node* cmd, ShellState& state) {
     // ark doesn't own the tty, for missing commands (so command-not-found
     // suggestions still fire), and for interactive/TUI programs (real job
     // control / Ctrl-Z). Falls through to the normal spawn on PTY failure.
+    // Log every gate condition by value. When a command's output "disappears on
+    // scroll" it is because it skipped this captured path and never entered the
+    // ring -- and this readout says exactly WHICH condition sent it down the
+    // normal path, so nobody has to bisect the five clauses by hand again.
+    {
+        bool gEnabled  = scrollback::enabled();
+        bool gNoRedir  = cmd->redirects.empty();
+        bool gOwnTty   = tcgetpgrp(STDIN_FILENO) == getpgrp();
+        bool gExists   = commandExists(argv[0]);
+        bool gInteract = nucapture::isInteractiveCommand(argv[0]);
+        arkScrollDebug("CAPTURE GATE  cmd='%s'  enabled=%d noredir=%d owntty=%d exists=%d interactive=%d",
+                       argv[0].c_str(), (int)gEnabled, (int)gNoRedir, (int)gOwnTty, (int)gExists, (int)gInteract);
+    }
     if (scrollback::enabled() && cmd->redirects.empty()
         && tcgetpgrp(STDIN_FILENO) == getpgrp()
         && commandExists(argv[0])
@@ -1511,8 +1524,44 @@ static int execNodeDispatch(Node* node, ShellState& state) {
             return runList(node, state);
         case NodeKind::Command:
             return runCommand(node, state);
-        case NodeKind::Pipeline:
+        case NodeKind::Pipeline: {
+            // Capture a foreground pipeline into the scrollback ring the same way
+            // runCommand() captures a single command: run the WHOLE pipeline in a
+            // session-owned PTY child whose body is plain runPipeline, so builtin
+            // stages, functions, aliases and pipefail all behave exactly as before.
+            // Pipelines were the one path that never touched the ring -- `du -sh *
+            // | sort -h`, `ls | grep x`, anything piped vanished the moment you
+            // scrolled, because the scroll repaint had nothing to paint. General by
+            // construction: no per-command knowledge. Background pipelines and
+            // non-owned ttys keep the direct path; a PTY failure (-1) falls back.
+            // The gate is logged by value so a "disappears on scroll" report reads
+            // straight off the debug log instead of being bisected by hand.
+            bool gEnabled = scrollback::enabled();
+            bool gFg      = !node->background;
+            bool gOwnTty  = tcgetpgrp(STDIN_FILENO) == getpgrp();
+            // Same class rule as runCommand(): a stage that is an interactive /
+            // TUI program (the kInteractive set -- fzf, vim, top, python...) keeps
+            // the direct tty and real job control, so `ls | fzf` and `x | vim -`
+            // behave exactly like their single-command forms. Checked on each
+            // stage's raw leading word with the lexer's quoting sentinels removed.
+            bool gInteract = false;
+            for (auto& stage : node->children) {
+                if (stage->kind != NodeKind::Command || stage->words.empty()) continue;
+                std::string w;
+                for (char c : stage->words[0]) if (c != '\x01' && c != '\x02') w += c;
+                if (nucapture::isInteractiveCommand(w)) { gInteract = true; break; }
+            }
+            arkScrollDebug("CAPTURE GATE  pipeline  enabled=%d foreground=%d owntty=%d interactive=%d",
+                           (int)gEnabled, (int)gFg, (int)gOwnTty, (int)gInteract);
+            if (gEnabled && gFg && gOwnTty && !gInteract) {
+                std::cout.flush(); fflush(stdout);
+                int st = scrollback::runForegroundBody(
+                    [node, &state] { return runPipeline(node, state); }, "pipeline", *state.jobs);
+                if (st >= 0) return st;
+                arkScrollDebug("CAPTURE GATE  pipeline -> runForegroundBody FAILED (-1), falling through");
+            }
             return runPipeline(node, state);
+        }
         case NodeKind::Subshell:
             return runSubshell(node, state);
         case NodeKind::Group:

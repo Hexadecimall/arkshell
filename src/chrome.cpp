@@ -534,16 +534,27 @@ void paintChrome(const std::string& cwd, const std::string& gitBranch,
     snprintf(cpubuf, sizeof(cpubuf), "%3.0f%%", hw.cpuPercent);
     snprintf(membuf, sizeof(membuf), "  mem %.1f/%.1fG", hw.memUsedGB, hw.memTotalGB);
     // GPU segment (macOS only; -1 = unavailable): "  gpu N%", green under load,
-    // yellow past GPU_WARN, red past GPU_DANGER. The whole pill also flips to a
-    // brighter danger red when the GPU is pinned -- your at-a-glance "watch it".
+    // yellow past GPU_WARN. Past GPU_DANGER it turns into a loud, explicit
+    // "  ⚡ WARNING gpu N%" in BOLD red -- the ⚡ moved off the prompt (where a
+    // wide glyph desynced the cursor) and lives here, spelled out, so a cooking
+    // GPU is unmissable. The whole pill also flips to a brighter danger red.
+    // gpuPlain tracks the on-screen COLUMN width (⚡ is a 2-cell glyph) so the
+    // pill's right-alignment math stays correct.
     std::string gpuPlain, gpuColored;
     if (hw.gpuPercent >= 0) {
         char g[24]; snprintf(g, sizeof g, "gpu %.0f%%", hw.gpuPercent);
-        gpuPlain = std::string("  ") + g;
-        const char* col = hw.gpuPercent >= GPU_DANGER ? FG_RED
-                        : hw.gpuPercent >= GPU_WARN   ? "\x1b[38;2;224;175;104m"   // yellow
-                                                      : FG_GREEN;
-        gpuColored = std::string("  ") + col + g + FG_RED;
+        if (hw.gpuPercent >= GPU_DANGER) {
+            std::string body = std::string("\xe2\x9a\xa1 WARNING ") + g; // ⚡ WARNING gpu N%
+            gpuColored = std::string("  ") + "\x1b[1;38;2;255;70;70m" + body + "\x1b[22m" + FG_RED;
+            // width: 2 leading spaces + ⚡(2 cols) + rest of body (bytes after the
+            // 3-byte ⚡ are all single-column ASCII).
+            gpuPlain = std::string("  ") + "XX" + body.substr(3);
+        } else {
+            const char* col = hw.gpuPercent >= GPU_WARN ? "\x1b[38;2;224;175;104m" // yellow
+                                                        : FG_GREEN;
+            gpuPlain = std::string("  ") + g;
+            gpuColored = std::string("  ") + col + g + FG_RED;
+        }
     }
     // The bolt icon is colored blue specifically, then switches back to FG_RED
     // (makePill's base accent) for the stats -- a per-glyph color override.

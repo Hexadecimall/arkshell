@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -86,6 +87,18 @@ void onResize();
 // the mux couldn't start it (caller falls back to the normal spawn path). A
 // Ctrl-Z'd command becomes a Stopped JobTable job (returns 128+SIGTSTP).
 int runForeground(const std::vector<std::string>& argv, JobTable& jobs);
+
+// Same as runForeground, but the captured child runs `body` (in-process shell
+// logic -- e.g. a whole pipeline via runPipeline) instead of execvp'ing an argv.
+// `body`'s return value becomes the child's exit status. This is how anything
+// that isn't a single external command (pipelines, and by extension every
+// builtin/function/alias stage inside them) gets its output into the ring; it is
+// general by construction -- no per-command knowledge. Inside the child,
+// ARK_SCROLLBACK is forced to 0 so nested commands run straight on the PTY and
+// flow through THIS relay once, never a nested one. `cmdline` labels a Ctrl-Z'd
+// job. Returns -1 if the mux couldn't start (caller falls back to running `body`
+// directly).
+int runForegroundBody(const std::function<int()>& body, const std::string& cmdline, JobTable& jobs);
 
 // True if `jobId` is a suspended mux job (its PTY is held for resume()).
 bool isSuspendedJob(int jobId);

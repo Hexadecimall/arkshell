@@ -183,11 +183,10 @@ static std::string buildPrompt(const ShellState& state, const std::string& home,
     // shown by recoloring THIS command's own arrow red (with the exit code behind
     // it) once it finishes, not by reddening the NEXT prompt (see the transient
     // reprint in the REPL loop).
-    // GPU pinned: a red ⚡ arrow instead of the calm green ❯ -- a cool, obvious
-    // "the GPU is cooking" cue (the bottom bar's gpu% goes red to match).
-    if (chromeGpuDanger())
-        return chromePrompt(clock.empty() ? currentClock() : clock,
-                            "\x1b[38;2;255;70;70m", -1, "", "\xe2\x9a\xa1");
+    // GPU-cooking is NOT signalled in the prompt: a ⚡ glyph here is a wide
+    // character that desyncs the cursor column (leaving the block one cell
+    // behind) and steals the arrow. The bottom bar carries the warning instead
+    // -- the gpu% pill goes bold red and reads "⚡ WARNING" when it cooks.
     return chromePrompt(clock.empty() ? currentClock() : clock, tn::GREEN, -1);
 }
 
@@ -571,14 +570,42 @@ int main(int argc, char** argv) {
     //   ark [-] script [arg...]           run the file, args -> $1..
     // A leading '-' in argv[0] (login shell) or a lone "-l"/"--login" flag is
     // accepted and ignored -- ark's config sourcing already covers login setup.
+    // POSIX combined short flags: `ark -lc "cmd"` (how zsh/bash are invoked by
+    // terminals and tools) is `-l -c`. Split every single-dash cluster of two or
+    // more letters into individual flags so the parsing below sees them one at
+    // a time. This is GENERIC, not a special case for -lc: `-il`, `-lic`, and any
+    // future cluster expand the same way. A flag that takes an argument (-c)
+    // consumes the NEXT argv, exactly as if it had been written separately.
+    // Without this, `-lc` matched neither the "-l" nor the "-c" check, fell to
+    // the script-file branch (rejected: starts with '-'), and the command string
+    // was silently never run -- `ark -lc "cmd"` produced no output at all.
+    std::vector<std::string> expandedArgs;
+    for (int k = 0; k < argc; k++) {
+        std::string a = argv[k];
+        bool cluster = k >= 1 && a.size() > 2 && a[0] == '-' && a[1] != '-';
+        for (size_t j = 1; cluster && j < a.size(); j++)
+            if (!std::isalpha((unsigned char)a[j])) cluster = false;
+        if (cluster) { for (size_t j = 1; j < a.size(); j++) expandedArgs.push_back(std::string("-") + a[j]); }
+        else expandedArgs.push_back(a);
+    }
+    std::vector<char*> expandedArgv;
+    for (auto& s : expandedArgs) expandedArgv.push_back(const_cast<char*>(s.c_str()));
+    expandedArgv.push_back(nullptr);
+    argv = expandedArgv.data();
+    argc = (int)expandedArgs.size();
+
     int ai = 1;
-    if (ai < argc && (std::string(argv[ai]) == "-l" || std::string(argv[ai]) == "--login")) ai++;
-    // `-i` / `--interactive`: IntelliJ's terminal launches its shell this way. ark
-    // is interactive whenever stdin is a TTY regardless, so the flag is a no-op --
-    // but it MUST be consumed here, or it falls through to the "script file" branch
-    // below (argv[ai][0] != '-' is false, so actually it lands nowhere and the real
-    // bug was the emulator seeing an unhandled arg). Accept and skip, like -l.
-    if (ai < argc && (std::string(argv[ai]) == "-i" || std::string(argv[ai]) == "--interactive")) ai++;
+    // `-l`/`--login` and `-i`/`--interactive` are accepted and ignored in ANY
+    // order (a loop, so `-il` == `-li` == `-l -i`). ark's config sourcing already
+    // covers login setup, and ark is interactive whenever stdin is a TTY, so both
+    // are no-ops -- but they MUST be consumed, or they fall through to the
+    // "script file" branch below as an unhandled arg (IntelliJ's terminal launches
+    // its shell with -i; that was the original bug this consumption fixed).
+    while (ai < argc) {
+        std::string f = argv[ai];
+        if (f == "-l" || f == "--login" || f == "-i" || f == "--interactive") { ai++; continue; }
+        break;
+    }
 
     // `ark --version` / `-v`: print the version and exit.
     if (ai < argc && (std::string(argv[ai]) == "--version" || std::string(argv[ai]) == "-v")) {
