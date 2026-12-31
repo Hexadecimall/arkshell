@@ -42,9 +42,10 @@ build/%.o: src/%.cpp
 -include $(DEP)
 
 # ── Cross-compiling native Windows x86_64 binaries (`make windows`) ──────────
-# Auto-detects MinGW-w64 (`x86_64-w64-mingw32-g++`) or Zig (`zig c++ -target
+# Auto-detects LLVM CLI (`llvm c++ -target x86_64-windows-gnu` when C++ headers
+# are bundled), MinGW-w64 (`x86_64-w64-mingw32-g++`), or Zig (`zig c++ -target
 # x86_64-windows-gnu`). Override with `make windows WIN_CXX=...`.
-WIN_CXX ?= $(shell if command -v x86_64-w64-mingw32-g++ >/dev/null 2>&1; then echo x86_64-w64-mingw32-g++; else echo "zig c++ -target x86_64-windows-gnu"; fi)
+WIN_CXX ?= $(shell if command -v llvm >/dev/null 2>&1 && llvm c++ -target x86_64-windows-gnu -std=c++20 -include iostream -fsyntax-only -x c++ /dev/null >/dev/null 2>&1; then echo "llvm c++ -target x86_64-windows-gnu"; elif command -v x86_64-w64-mingw32-g++ >/dev/null 2>&1; then echo x86_64-w64-mingw32-g++; else echo "zig c++ -target x86_64-windows-gnu"; fi)
 WIN_CXXFLAGS := -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Isrc -MMD -MP
 WIN_LDFLAGS := -s
 WIN_LDLIBS := -lws2_32 -ladvapi32
@@ -55,7 +56,8 @@ WIN_DEP := $(WIN_OBJ:.o=.d)
 windows: ark.exe
 
 ark.exe: $(WIN_OBJ)
-	$(WIN_CXX) $(WIN_CXXFLAGS) $(WIN_LDFLAGS) -o $@ $^ $(WIN_LDLIBS)
+	@tmp="$${TMPDIR:-/tmp}/ark-win-$$$$.exe"; \
+	$(WIN_CXX) $(WIN_CXXFLAGS) $(WIN_LDFLAGS) -o "$$tmp" $^ $(WIN_LDLIBS) && mv -f "$$tmp" $@ || { rm -f "$$tmp"; exit 1; }
 
 build-win/%.o: src/%.cpp
 	@mkdir -p build-win
@@ -82,12 +84,15 @@ windows-sign: windows
 	fi
 
 # ── Cross-compiling native Linux binaries (`make linux`, `make linux-arm64`) ──
+# Auto-detects LLVM CLI (`llvm c++ -target $(LINUX_ARCH)-linux-musl` when C++
+# stdlib is bundled, producing a static musl binary), falling back to Zig
+# (`zig c++ -target $(LINUX_ARCH)-linux-gnu.$(LINUX_GLIBC)`).
 LINUX_ARCH ?= x86_64
 LINUX_GLIBC ?= 2.28
-LINUX_CXX ?= zig c++ -target $(LINUX_ARCH)-linux-gnu.$(LINUX_GLIBC)
+LINUX_CXX ?= $(shell if command -v llvm >/dev/null 2>&1 && llvm c++ -target $(LINUX_ARCH)-linux-musl -std=c++20 -include iostream -fsyntax-only -x c++ /dev/null >/dev/null 2>&1; then echo "llvm c++ -target $(LINUX_ARCH)-linux-musl"; else echo "zig c++ -target $(LINUX_ARCH)-linux-gnu.$(LINUX_GLIBC)"; fi)
 LINUX_CXXFLAGS := -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Isrc -MMD -MP
 LINUX_LDFLAGS := -s
-LINUX_LDLIBS := -lutil -lpthread
+LINUX_LDLIBS ?= $(if $(findstring musl,$(LINUX_CXX)),,-lutil -lpthread)
 LINUX_SRC := $(filter-out src/platform_windows.cpp,$(wildcard src/*.cpp))
 LINUX_OBJ := $(LINUX_SRC:src/%.cpp=build-linux-$(LINUX_ARCH)/%.o)
 LINUX_DEP := $(LINUX_OBJ:.o=.d)
@@ -98,7 +103,8 @@ linux-arm64:
 	$(MAKE) linux LINUX_ARCH=aarch64
 
 ark-linux-$(LINUX_ARCH): $(LINUX_OBJ)
-	$(LINUX_CXX) $(LINUX_CXXFLAGS) $(LINUX_LDFLAGS) -o $@ $^ $(LINUX_LDLIBS)
+	@tmp="$${TMPDIR:-/tmp}/ark-linux-$(LINUX_ARCH)-$$$$"; \
+	$(LINUX_CXX) $(LINUX_CXXFLAGS) $(LINUX_LDFLAGS) -o "$$tmp" $^ $(LINUX_LDLIBS) && mv -f "$$tmp" $@ || { rm -f "$$tmp"; exit 1; }
 
 build-linux-$(LINUX_ARCH)/%.o: src/%.cpp
 	@mkdir -p build-linux-$(LINUX_ARCH)

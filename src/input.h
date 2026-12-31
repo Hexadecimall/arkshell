@@ -42,4 +42,9 @@ namespace arkinput {
     // console burst during DSR) back into the shared FIFO in exact order so
     // pasted lines can never be stranded.
     void flushRawPending();
+
+    // True (once) if the terminal input layer observed an OS resize event
+    // (e.g. Windows WINDOW_BUFFER_SIZE_EVENT). Reading clears the flag so
+    // readLine() can repaint chrome/prompt with zero polling delay.
+    bool consumeResized();
 }

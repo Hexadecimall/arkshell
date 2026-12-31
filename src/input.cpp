@@ -1,5 +1,6 @@
 #include "input.h"
 #include "platform.h"
+#include <atomic>
 #include <cerrno>
 #include <deque>
 #ifdef _WIN32
@@ -23,6 +24,7 @@ namespace {
 // all interactive input is read from the main thread (the REPL / line editor and
 // the chrome reassert both run there), so no locking is needed.
 std::deque<unsigned char> g_fifo;
+std::atomic<bool> g_inputResized{false};
 #ifdef _WIN32
 std::deque<unsigned char> g_rawPending;
 #endif
@@ -63,6 +65,7 @@ int drainNonInputConsoleEvents(HANDLE hIn) {
         if (!PeekConsoleInputW(hIn, &rec, 1, &got) || got == 0) return 0;
         if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) {
             ReadConsoleInputW(hIn, &rec, 1, &got);
+            g_inputResized.store(true, std::memory_order_relaxed);
             return -2;
         }
         if (rec.EventType == KEY_EVENT) {
@@ -212,6 +215,10 @@ void flushRawPending() {
         g_rawPending.pop_front();
     }
 #endif
+}
+
+bool consumeResized() {
+    return g_inputResized.exchange(false, std::memory_order_relaxed);
 }
 
 long readByte(char& out, bool retryEINTR) {

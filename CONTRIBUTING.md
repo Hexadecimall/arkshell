@@ -10,8 +10,8 @@ git clone https://github.com/Hexadecimall/arkshell.git
 cd arkshell
 make            # -> ./ark   (needs a C++20 compiler: clang++ or g++)
 make check      # integration tests + settings/spawn guards + C++ unit tests
-make windows    # -> ./ark.exe (cross-compile via zig c++ or MinGW-w64)
-make linux      # -> ./ark-linux-x86_64 (cross-compile via zig c++)
+make windows    # -> ./ark.exe (cross-compile via llvm c++, MinGW-w64, or zig c++)
+make linux      # -> ./ark-linux-x86_64 (cross-compile via llvm c++ or zig c++)
 make linux-arm64 # -> ./ark-linux-aarch64
 ```
 

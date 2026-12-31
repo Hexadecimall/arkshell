@@ -85,21 +85,32 @@ bool isInteractiveCommand(const std::string& name) {
     // that owns the terminal or runs indefinitely. These keep the plain spawn
     // path (real tty + working Ctrl-Z), and would never emit a JSON doc anyway.
     static const std::set<std::string> kInteractive = {
-        "vim","vi","nvim","view","nano","pico","emacs","ne","micro","kak","helix","hx",
+        // Nested shells & sub-terminals: MUST own the full terminal directly so
+        // they never get trapped inside a (rows-2) scrollback PTY/ConPTY.
+        "ark","sh","bash","zsh","fish","dash","ash","ksh","mksh","csh","tcsh",
+        "pwsh","powershell","cmd","nu","nushell","elvish","xonsh","osh","ysh",
+        "wsl","busybox","git-bash","mintty",
+        // Editors
+        "vim","vi","nvim","view","nano","pico","emacs","ne","micro","kak","helix","hx","edit",
         // NOTE: pagers (less/more/most/man/info/bat) are deliberately NOT here
         // when owned scrollback is on: they go through relay() so a failing
         // pager's plain error line is captured, while a succeeding pager's
         // alt-screen entry immediately drops DECSTBM + resizes PTY to full rows.
         "top","htop","btop","btop++","btm","bottom","glances","nvtop","bandwhich",
+        "bpytop","bashtop","zenith","gotop","vtop","ctop","iftop","iotop","nethogs","mtr",
         "procs","trippy","watch","tail","journalctl",
-        "ssh","tmux","screen","zellij","mosh","telnet","nc","ncat",
-        "lazygit","lazydocker","lazykube","tig","gitui","ranger","vifm","nnn","lf",
-        "mc","ncdu","fzf","sk","yazi","broot","superfile","spf","k9s","kdash",
-        "oxker","atuin","aerc","atac","posting","harlequin","serpl","scooter",
-        "spotify_player","cmatrix","gum","glow","vhs",
+        "ssh","sftp","ftp","tmux","screen","byobu","zellij","mosh","telnet","nc","ncat",
+        "lazygit","lazydocker","lazykube","lazysql","tig","gitui","gitu","jjui",
+        "ranger","vifm","nnn","lf","mc","ncdu","fzf","sk","yazi","broot","superfile","spf",
+        "k9s","kdash","oxker","dive","atuin","aerc","atac","posting","harlequin","serpl","scooter",
+        "navi","television","tv","fx","jless","visidata","vd","sc-im","calcurse","vit",
+        "spotify_player","ncmpcpp","cmus","cava","cmatrix","gum","glow","vhs",
         "mutt","neomutt","w3m","lynx","links","irssi","weechat","newsboat",
-        "ping","python","python3","node","irb","ipython","psql","mysql","sqlite3",
-        "redis-cli","mongo","bc","gdb","lldb","R","julia","ghci","iex","clj",
+        "ping","python","python3","bpython","ptpython","node","deno","bun","irb","pry","ipython",
+        "lua","elixir","psql","pgcli","mysql","mycli","sqlite3","litecli","duckdb","usql",
+        "redis-cli","mongo","mongosh","bc","gdb","lldb","R","radian","julia","ghci","iex","clj",
+        // Interactive AI / terminal TUI tools
+        "opencode","aider",
         // Password / credential prompts: read stdin with echo off and expect the
         // real tty.
         "sudo","doas","su",

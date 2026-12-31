@@ -47,9 +47,26 @@ RawMode::RawMode() { saved = platform::enterRawMode(); }
 RawMode::~RawMode() { platform::leaveRawMode(saved); }
 
 static std::atomic<bool> g_tick{false};
+static std::atomic<bool> g_winch{false};
 static bool g_readLineCancelled = false;
 
 bool readLineWasCancelled() { return g_readLineCancelled; }
+
+static void installResizeHandlerOnce() {
+#ifndef _WIN32
+    static std::atomic<bool> installed{false};
+    if (installed.exchange(true)) return;
+    struct sigaction sw;
+    std::memset(&sw, 0, sizeof(sw));
+    sw.sa_handler = [](int) {
+        g_tick.store(true, std::memory_order_relaxed);
+        g_winch.store(true, std::memory_order_relaxed);
+    };
+    sigemptyset(&sw.sa_mask);
+    sw.sa_flags = 0;
+    sigaction(SIGWINCH, &sw, nullptr);
+#endif
+}
 
 void installIdleTicker() {
 #ifdef _WIN32
@@ -58,18 +75,19 @@ void installIdleTicker() {
     std::thread([]() {
         int lastR = 0, lastC = 0;
         platform::terminalSize(lastR, lastC);
-        int quarterTicks = 0;
+        int tenths = 0;
         for (;;) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
             int r = 0, c = 0;
             if (platform::terminalSize(r, c) && (r != lastR || c != lastC)) {
                 lastR = r; lastC = c;
                 g_tick.store(true, std::memory_order_relaxed);
-                quarterTicks = 0;
+                g_winch.store(true, std::memory_order_relaxed);
+                tenths = 0;
                 continue;
             }
-            if (++quarterTicks >= 4) {
-                quarterTicks = 0;
+            if (++tenths >= 10) {
+                tenths = 0;
                 g_tick.store(true, std::memory_order_relaxed);
             }
         }
@@ -85,19 +103,7 @@ void installIdleTicker() {
     sa.sa_flags = 0;
     sigaction(SIGALRM, &sa, nullptr);
 
-    // Route SIGWINCH (terminal resize) through the SAME flag as the tick, and
-    // WITHOUT SA_RESTART, so a resize interrupts readLine()'s blocking read()
-    // immediately -- the loop then calls onIdleTick() -> reassertChrome(),
-    // which detects the geometry change and does its full-clear repaint on the
-    // very next iteration instead of waiting up to a full second for the 1Hz
-    // ticker to come around. That 1s lag was the "takes a second before it
-    // refreshes into the clean version" artifact.
-    struct sigaction sw;
-    std::memset(&sw, 0, sizeof(sw));
-    sw.sa_handler = [](int) { g_tick.store(true, std::memory_order_relaxed); };
-    sigemptyset(&sw.sa_mask);
-    sw.sa_flags = 0;
-    sigaction(SIGWINCH, &sw, nullptr);
+    installResizeHandlerOnce();
 
     struct itimerval timer;
     timer.it_value.tv_sec = 1;
@@ -571,6 +577,10 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         }
     };
 
+    // Ensure terminal resize signals interrupt readLine() even when chrome is
+    // disabled (ARK_CHROME=0 or ARK_FULL_CUSTOM=1).
+    installResizeHandlerOnce();
+
     bool scrollPending = false;   // a wheel burst updated the scroll offset but
                                   // hasn't been painted yet -- see the drain below
     // Budget to prevent infinite recursion from self-referential Readline macros;
@@ -587,33 +597,37 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             scrollback::paintCurrent();
             if (scrollback::atLive()) { lastRows = 1; lastCurRow = 0; redraw(); }
         }
+        bool osResized = arkinput::consumeResized() || g_winch.exchange(false, std::memory_order_relaxed);
+        bool tickFired = g_tick.exchange(false, std::memory_order_relaxed) || osResized;
         // Checked once per full keystroke/action (not just on a select()
         // timeout) so a continuous typing burst or a terminal paste -- where
         // read() keeps returning data immediately and never actually blocks
         // -- can't starve the tick indefinitely; it fires within one
-        // keystroke of the SIGALRM that set it.
-        if (onIdleTick && g_tick.exchange(false, std::memory_order_relaxed)) {
+        // keystroke of the SIGALRM/SIGWINCH/WINDOW_BUFFER_SIZE_EVENT that set it.
+        if (onIdleTick && tickFired) {
             bool muxScrolled = scrollback::enabled() && !scrollback::atLive();
             onIdleTick();
             // If that tick's chrome repaint was a resize-driven full screen
-            // clear, our prompt+buffer got wiped along with everything else --
-            // reprint it (chrome left the cursor at row 2, col 1, ready for it)
-            // so the input line doesn't vanish until the next keystroke.
+            // clear, replay scrollback and reprint prompt+buffer cleanly.
             if (chromeConsumeResizeRepaint()) {
-                // A resize wiped the screen. Re-measure the scrollback region and
-                // repaint its view (live tail or scrolled window) so the output
-                // survives the resize, THEN redraw the prompt/buffer on top.
                 scrollback::onResize();
                 if (!promptLead.empty()) std::cout << promptLead << std::flush;
                 lastRows = 1;
                 lastCurRow = 0;
                 lastHadGhost = false;
                 redraw();
+            } else if (chromeConsumeResizeInPlace() || osResized) {
+                // Chrome repainted in-place (preserving visible output); redraw
+                // the active prompt/line for the new terminal width.
+                redraw();
             }
             // While scrolled back in the mux, the bars stay live ("come along for
             // the ride") but chrome just repainted over the history region --
             // restore the scrolled view underneath the fresh bars.
             else if (muxScrolled) scrollback::scrollBy(0);
+        } else if (osResized) {
+            // Chrome disabled / full-custom mode: still adapt the prompt/line on resize.
+            redraw();
         }
 
         // Poll live ZLE async FD watchers (`zle -F fd fn`) alongside stdin so

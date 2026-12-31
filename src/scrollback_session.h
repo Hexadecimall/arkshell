@@ -15,6 +15,10 @@ namespace scrollback {
 // True when the session mux is active (ARK_SCROLLBACK=1, interactive tty).
 bool enabled();
 
+// True when the session ring currently has recorded content that can be
+// repainted after a resize or full-screen child exit.
+bool hasContent();
+
 // Initialize / re-measure the session ring's viewport from the current terminal
 // size. Safe to call repeatedly (e.g. on SIGWINCH). No-op when disabled.
 void init();

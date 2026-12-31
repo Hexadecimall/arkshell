@@ -593,6 +593,16 @@ int main(int argc, char** argv) {
     // auto-updates for them if they've explicitly opted in.
     setenv("HOMEBREW_NO_AUTO_UPDATE", "1", 0);
     importEnvironment(state);  // $PATH/$HOME/$USER/... visible to ark's own expansion
+    // Standard POSIX/Bash/Zsh $SHLVL: increment shell nesting depth on startup.
+    {
+        int lvl = 0;
+        if (const char* s = getenv("SHLVL"); s && *s) lvl = std::atoi(s);
+        if (lvl < 0) lvl = 0;
+        std::string nextLvl = std::to_string(lvl + 1);
+        state.vars["SHLVL"] = nextLvl;
+        state.exportedVars.insert("SHLVL");
+        setenv("SHLVL", nextLvl.c_str(), 1);
+    }
     {
         std::string selfExe = platform::currentExecutablePath();
         if (selfExe.empty() && argc > 0 && argv[0]) selfExe = argv[0];
@@ -1079,13 +1089,24 @@ int main(int argc, char** argv) {
         RawMode guard;
         reassertChrome(state.cwd, findGitBranch(state.cwd), sessionSeconds(), getHwStats());
     };
+    auto doReassertChromePreExec = [&]() {
+        if (!chromeIsEnabled()) return;
+        RawMode guard;
+        reassertChrome(state.cwd, findGitBranch(state.cwd), sessionSeconds(), getHwStats());
+        if (chromeConsumeResizeRepaint() && scrollback::enabled()) {
+            scrollback::onResize();
+        }
+        (void)chromeConsumeResizeInPlace();
+    };
     auto doReassertChromeStartup = [&]() {
         if (!chromeIsEnabled()) return;
         RawMode guard;
         reassertChrome(state.cwd, findGitBranch(state.cwd), sessionSeconds(), getHwStats(),
                         CursorPolicy::ForceReseed);
+        (void)chromeConsumeResizeRepaint();
+        (void)chromeConsumeResizeInPlace();
     };
-    auto doReassertChromeAfterCommand = [&]() {
+    auto doReassertChromeAfterCommand = [&](bool restoreIfCleared = false) {
         // Always refresh the git branch cache so vcs_info / prompts stay current.
         invalidateGitBranchCache();
         // Restore cursor visibility (?25h), VT processing, clean input flags,
@@ -1099,10 +1120,27 @@ int main(int argc, char** argv) {
         if (scrollback::enabled()) scrollback::init(); else disableMouseReporting();
         reassertChrome(state.cwd, findGitBranch(state.cwd), sessionSeconds(), getHwStats(),
                         CursorPolicy::VerifyAndCorrect);
-        if (chromeConsumeResizeRepaint() && scrollback::enabled()) {
+        bool resizedFull = chromeConsumeResizeRepaint();
+        (void)chromeConsumeResizeInPlace();
+        if (resizedFull && scrollback::enabled()) {
             scrollback::onResize();
+        } else if (restoreIfCleared && scrollback::hasContent()) {
+            // A nested interactive shell (e.g. `ark` inside `ark`) cleared the
+            // screen on exit; immediately restore our own live scrollback view
+            // (banner + previous commands) instead of stranding an empty screen.
+            scrollback::paintCurrent();
         }
     };
+
+    // Detect nesting inside another interactive ark instance via an internal
+    // marker so nested `ark` neither destroys outer scrollback (\x1b[3J) nor
+    // leaves outer `ark` stranded on a blank screen when exiting.
+    int parentArkDepth = 0;
+    if (const char* nd = getenv("_ARK_INTERACTIVE_DEPTH"); nd && *nd) parentArkDepth = std::atoi(nd);
+    static bool g_nestedInArk = false;
+    g_nestedInArk = (parentArkDepth > 0);
+    std::string nextArkDepth = std::to_string(parentArkDepth + 1);
+    setenv("_ARK_INTERACTIVE_DEPTH", nextArkDepth.c_str(), 1);
 
     // Clear the screen when switching OUT of ark (Ctrl-D, `exit`, or return).
     // Registered only on the interactive path so a `-c`/script run never wipes
@@ -1113,9 +1151,24 @@ int main(int argc, char** argv) {
     atexit([] {
         if (getpid() != g_rootShellPid) return;
         if (arkcompat::fullCustomEnabled()) return;
-        if (getenv("ARK_CLEAR_ON_EXIT") && std::string(getenv("ARK_CLEAR_ON_EXIT")) == "0") return;
         if (isatty(STDOUT_FILENO)) {
-            const char* s = "\x1b[3J\x1b[2J\x1b[H";
+            if (g_nestedInArk) {
+                // Nested inside another ark: drop our DECSTBM + mouse reporting
+                // and clear our frame WITHOUT \x1b[3J (scrollback wipe), so the
+                // parent ark can immediately restore its own screen cleanly.
+                const char* c = getenv("ARK_CHROME");
+                bool hadChrome = !(c && std::string(c) == "0");
+                if (hadChrome) {
+                    const char* s = "\x1b[r\x1b[?1000l\x1b[?1006l\x1b[2J\x1b[H";
+                    (void)!write(STDOUT_FILENO, s, std::strlen(s));
+                } else {
+                    const char* s = "\x1b[?1000l\x1b[?1006l";
+                    (void)!write(STDOUT_FILENO, s, std::strlen(s));
+                }
+                return;
+            }
+            if (getenv("ARK_CLEAR_ON_EXIT") && std::string(getenv("ARK_CLEAR_ON_EXIT")) == "0") return;
+            const char* s = "\x1b[r\x1b[?1000l\x1b[?1006l\x1b[3J\x1b[2J\x1b[H";
             (void)!write(STDOUT_FILENO, s, std::strlen(s));
         }
     });
@@ -1188,11 +1241,11 @@ int main(int argc, char** argv) {
         if (!arkcompat::fullCustomEnabled()) printf("\x1b[?2004l");
         if (chromeIsEnabled()) {
             if (!(getenv("ARK_CLEAR_ON_ENTER") && std::string(getenv("ARK_CLEAR_ON_ENTER")) == "0"))
-                printf("\x1b[3J\x1b[2J\x1b[H");
+                printf("%s", g_nestedInArk ? "\x1b[2J\x1b[H" : "\x1b[3J\x1b[2J\x1b[H");
             doReassertChromeStartup();
         } else if (!arkcompat::fullCustomEnabled() &&
                    !(getenv("ARK_CLEAR_ON_ENTER") && std::string(getenv("ARK_CLEAR_ON_ENTER")) == "0")) {
-            printf("\x1b[3J\x1b[2J\x1b[H");
+            printf("%s", g_nestedInArk ? "\x1b[2J\x1b[H" : "\x1b[3J\x1b[2J\x1b[H");
         }
         fflush(stdout);
         scrollback::init();
@@ -1379,7 +1432,7 @@ int main(int argc, char** argv) {
                 continuing = true;
                 continue;
             }
-            doReassertChrome();
+            doReassertChromePreExec();
             clearLastOffer();
             scrollback::setCapturing(true);
             arkhooks::runPreexec(pending, state);
@@ -1405,7 +1458,7 @@ int main(int argc, char** argv) {
             auto ast = parser.parse();
             Node* root = ast.get();
             if (containsFunctionDef(root)) astRoots.push_back(std::move(ast));
-            doReassertChrome(); // preexec-equivalent: reassert before the
+            doReassertChromePreExec(); // preexec-equivalent: reassert before the
                                 // command runs -- readLine() already left
                                 // the cursor at a fresh, valid line after
                                 // Enter, so plain preserve is correct here
@@ -1442,11 +1495,45 @@ int main(int argc, char** argv) {
                 RawMode g;
                 execRowOk = queryCursorPos(execRow, execCol);
             }
-            doReassertChromeAfterCommand(); // precmd-equivalent: reassert
-                                // after, verifying+correcting the cursor in
-                                // case THIS command (clear/vim/etc) left it
-                                // somewhere invalid -- e.g. `clear`'s own
-                                // \x1b[H parks it at row 1, on the pinned bar
+            // Detect if this command invoked a nested interactive ark (which
+            // clears its own full screen on exit) so outer ark restores its
+            // live scrollback view right away.
+            bool cmdWasNestedArk = false;
+            {
+                std::string t = pending;
+                size_t p = 0;
+                std::string first;
+                while (p < t.size()) {
+                    p = t.find_first_not_of(" \t", p);
+                    if (p == std::string::npos) break;
+                    size_t e = t.find_first_of(" \t\r\n;|&", p);
+                    std::string tok = (e == std::string::npos) ? t.substr(p) : t.substr(p, e - p);
+                    // Skip leading VAR=val env prefixes (e.g. `ARK_BANNER=0 ark`).
+                    size_t eq = tok.find('=');
+                    if (eq != std::string::npos && eq > 0 && tok[0] != '-' && tok.find('/') == std::string::npos && tok.find('\\') == std::string::npos) {
+                        p = (e == std::string::npos) ? t.size() : e;
+                        continue;
+                    }
+                    first = tok;
+                    break;
+                }
+                if (!first.empty()) {
+                    auto sl = first.find_last_of("/\\");
+                    if (sl != std::string::npos) first = first.substr(sl + 1);
+                    for (char& ch : first) ch = (char)std::tolower((unsigned char)ch);
+                    if (first == "ark" || first == "ark.exe") {
+                        // Only interactive nested ark (not `ark -c ...` / `--help` / `--version`).
+                        if (t.find(" -c") == std::string::npos &&
+                            t.find(" -h") == std::string::npos &&
+                            t.find(" --help") == std::string::npos &&
+                            t.find(" -v") == std::string::npos &&
+                            t.find(" --version") == std::string::npos) {
+                            cmdWasNestedArk = true;
+                        }
+                    }
+                }
+            }
+            doReassertChromeAfterCommand(/*restoreIfCleared=*/cmdWasNestedArk);
             // TRANSIENT FAILED-COMMAND PROMPT. The exit code belongs to the command
             // you JUST RAN, not to the next prompt -- so on failure we go back and
             // repaint THAT command's own prompt line with a red ❯ and the code

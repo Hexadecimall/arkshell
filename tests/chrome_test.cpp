@@ -1,4 +1,5 @@
 #include "../src/chrome.h"
+#include "../src/nucapture.h"
 #include <cassert>
 #include <cstdlib>
 #include <fstream>
@@ -107,6 +108,20 @@ static void test_chrome_top_bar_reserves_jobs_width() {
     }
 }
 
+static void test_nested_shells_are_interactive() {
+    assert(nucapture::isInteractiveCommand("ark"));
+    assert(nucapture::isInteractiveCommand("/usr/local/bin/ark"));
+    assert(nucapture::isInteractiveCommand("bash"));
+    assert(nucapture::isInteractiveCommand("zsh"));
+    assert(nucapture::isInteractiveCommand("fish"));
+    assert(nucapture::isInteractiveCommand("pwsh"));
+    assert(nucapture::isInteractiveCommand("powershell"));
+    assert(nucapture::isInteractiveCommand("cmd"));
+    assert(nucapture::needsFullScreenDirectly("ark"));
+    assert(!nucapture::isInteractiveCommand("ls"));
+    assert(!nucapture::isInteractiveCommand("git"));
+}
+
 int main() {
     test_hwstats_plausible_ranges();
     test_cpu_percent_uses_delta_between_calls();
@@ -116,5 +131,6 @@ int main() {
     test_chrome_display_width_and_utf8();
     test_chrome_bottom_bar_exact_flush_scaling();
     test_chrome_top_bar_reserves_jobs_width();
+    test_nested_shells_are_interactive();
     std::cout << "all chrome hwstats + layout tests passed\n";
 }

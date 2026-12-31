@@ -121,6 +121,10 @@ bool enabled() {
     return platform::isTerminalFd(STDOUT_FILENO) && platform::isTerminalFd(STDIN_FILENO);
 }
 
+bool hasContent() {
+    return enabled() && g_ring && g_ring->physicalRows() > 0;
+}
+
 void init() {
     if (!enabled()) return;
     if (!measure()) return;
@@ -191,7 +195,9 @@ void paintLiveTail() {
     }
     int promptRow = g_top + contentRows;           // right after the last content line
     if (promptRow > g_bottom) promptRow = g_bottom;
-    out += "\x1b[" + std::to_string(promptRow) + ";1H\x1b[2K";   // clear + park cursor there
+    for (int r = promptRow; r <= g_bottom; r++)
+        out += "\x1b[" + std::to_string(r) + ";1H\x1b[2K";
+    out += "\x1b[" + std::to_string(promptRow) + ";1H";   // park cursor at prompt row
     out += "\x1b[?2026l";
     (void)!write(STDOUT_FILENO, out.data(), out.size());
 }

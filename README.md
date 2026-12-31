@@ -141,14 +141,14 @@ When a new ark release adds settings, they're **appended** to your existing conf
 
 ## Building
 
-Requires a C++20 compiler (`clang++` or `g++`); cross-compilation uses `zig c++`.
+Requires a C++20 compiler (`clang++` or `g++`); cross-compilation auto-detects `llvm c++`, MinGW-w64, or `zig c++`.
 
 ```sh
 make                # -> ./ark (native host binary)
 make check          # integration tests + settings/spawn guards + C++ unit tests
 make install        # -> /usr/local/bin/ark + assh  (PREFIX overridable)
 
-# Cross-compile targets (using zig c++)
+# Cross-compile targets (auto-detects llvm c++, MinGW-w64, or zig c++)
 make linux          # -> ./ark-linux-x86_64
 make linux-arm64    # -> ./ark-linux-aarch64
 make windows        # -> ./ark.exe

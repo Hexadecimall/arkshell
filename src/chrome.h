@@ -168,3 +168,8 @@ void printStartupBanner();
 // a resize mid-typing doesn't leave the input line blank until the next
 // keystroke. Reading it clears it (consume-once).
 bool chromeConsumeResizeRepaint();
+
+// True (once) if the most recent reassertChrome() handled a terminal resize
+// in-place (preserving visible output without a full screen clear) so readLine()
+// can redraw the active prompt/buffer for the new width without jumping to row 2.
+bool chromeConsumeResizeInPlace();

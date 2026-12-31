@@ -1542,6 +1542,7 @@ Pty* ptyOpen(const std::vector<std::string>& argv, int rows, int cols) {
 
     STARTUPINFOEXA si{};
     si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     SIZE_T attrSize = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
     si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, attrSize);

@@ -2,6 +2,7 @@
 #include "hooks.h"
 #include "input.h"
 #include "platform.h"
+#include "scrollback_session.h"
 #include "version.h"
 #include "win_compat.h"
 #include <chrono>
@@ -296,8 +297,24 @@ static std::string tildeAbbrev(const std::string& path) {
     const char* h = getenv("HOME");
     if (h && *h) {
         std::string hs(h);
+#ifdef _WIN32
+        auto normWin = [](std::string s) {
+            for (char& ch : s) {
+                if (ch == '\\') ch = '/';
+                else ch = (char)std::tolower((unsigned char)ch);
+            }
+            while (s.size() > 3 && s.back() == '/') s.pop_back();
+            return s;
+        };
+        std::string np = normWin(path);
+        std::string nh = normWin(hs);
+        if (!nh.empty() && np.compare(0, nh.size(), nh) == 0 &&
+            (np.size() == nh.size() || np[nh.size()] == '/'))
+            return "~" + path.substr(nh.size());
+#else
         if (path.compare(0, hs.size(), hs) == 0 && (path.size() == hs.size() || path[hs.size()] == '/'))
             return "~" + path.substr(hs.size());
+#endif
     }
     return path;
 }
@@ -1185,10 +1202,17 @@ void printStartupBanner() {
     // No tagline by default; set ARK_BANNER_SUBTITLE to add one under the logo.
     std::string subtitle = getenv("ARK_BANNER_SUBTITLE") ? getenv("ARK_BANNER_SUBTITLE") : "";
 
-    printf("\r\n");
-    for (const auto& line : art) printf("  %s%s%s\r\n", A.c_str(), line.c_str(), R);
-    if (!subtitle.empty()) printf("  %s%s%s\r\n", D, subtitle.c_str(), R);
-    if (!art.empty() || !subtitle.empty()) printf("\r\n");
+    auto emitBannerLine = [](const std::string& line) {
+        printf("%s\r\n", line.c_str());
+        if (scrollback::enabled()) scrollback::record(line);
+    };
+
+    emitBannerLine("");
+    for (const auto& line : art)
+        emitBannerLine("  " + A + line + R);
+    if (!subtitle.empty())
+        emitBannerLine(std::string("  ") + D + subtitle + R);
+    if (!art.empty() || !subtitle.empty()) emitBannerLine("");
 
     // ── Info fields (ARK_BANNER_INFO = comma list; default = all, in order) ──
     // Field keys: user, os, kernel, shell, host, cpu, mem, uptime.
@@ -1227,10 +1251,15 @@ void printStartupBanner() {
     };
     for (const auto& f : all) {
         if (!wants(f.key) || f.value.empty()) continue;
-        if (f.label.empty()) printf("  %s%s%s\r\n", G, f.value.c_str(), R);           // user@host
-        else printf("  %s%-7s%s %s%s%s\r\n", D, f.label.c_str(), R, I, f.value.c_str(), R);
+        if (f.label.empty()) {
+            emitBannerLine(std::string("  ") + G + f.value + R); // user@host
+        } else {
+            char padLabel[16];
+            snprintf(padLabel, sizeof(padLabel), "%-7s", f.label.c_str());
+            emitBannerLine(std::string("  ") + D + padLabel + R + " " + I + f.value + R);
+        }
     }
-    printf("\r\n");
+    emitBannerLine("");
     fflush(stdout);
 }
 
@@ -1329,12 +1358,18 @@ bool queryCursorPos(int& outRow, int& outCol) {
     }
 }
 
-// Set once by reassertChrome() when it does a resize-driven full repaint;
-// consumed (and cleared) by chromeConsumeResizeRepaint(). See the header.
+// Set once by reassertChrome() when it handles a terminal resize; consumed
+// (and cleared) by chromeConsumeResizeRepaint() / chromeConsumeResizeInPlace().
 static bool g_didResizeRepaint = false;
+static bool g_didResizeInPlace = false;
 bool chromeConsumeResizeRepaint() {
     bool v = g_didResizeRepaint;
     g_didResizeRepaint = false;
+    return v;
+}
+bool chromeConsumeResizeInPlace() {
+    bool v = g_didResizeInPlace;
+    g_didResizeInPlace = false;
     return v;
 }
 
@@ -1373,23 +1408,62 @@ void reassertChrome(const std::string& cwd, const std::string& gitBranch,
     int rows, cols;
     bool haveSize = getTerminalSize(rows, cols) && rows > 2;
     static int lastRows = 0, lastCols = 0;
+    int prevRows = lastRows;
     bool resized = haveSize && lastRows != 0 && (rows != lastRows || cols != lastCols);
     if (haveSize) { lastRows = rows; lastCols = cols; }
 
     if (resized) {
-        printf("\x1b[?2026h"); // begin synchronized update (no flicker)
-        printf("\x1b[r");      // drop the scroll region so 2J clears everything
-        printf("\x1b[2J");     // erase the whole visible screen -- ghosts and all
-        setScrollRegionForSize(rows, cols);     // re-establish the top/bottom margins
+        if (scrollback::hasContent()) {
+            // Owned scrollback holds the full session output (including startup
+            // banner), so a full clear + scrollback::onResize() cleanly reflows
+            // everything to the new geometry with zero ghost bars and zero lost output.
+            printf("\x1b[?2026h"); // begin synchronized update (no flicker)
+            printf("\x1b[r");      // drop the scroll region so 2J clears everything
+            printf("\x1b[2J");     // erase the whole visible screen -- ghosts and all
+            setScrollRegionForSize(rows, cols);     // re-establish the top/bottom margins
+            paintChromeForSize(rows, cols, cwd, gitBranch, sessionSeconds, hw);
+            printf("\x1b[%d;1H", chromeHomeRow()); // fresh cursor home
+            printf("\x1b[?2026l"); // end synchronized update
+            fflush(stdout);
+            g_didResizeRepaint = true;
+            g_didResizeInPlace = false;
+            return;
+        }
+        // Without owned scrollback content to replay (e.g. ARK_SCROLLBACK=0 or
+        // right after `clear`), NEVER wipe the whole screen blank with \x1b[2J]:
+        // erase only the old bottom bar row when the window grew taller, repaint
+        // top/bottom bars at the new geometry, and keep the user's cursor & screen intact.
+        printf("\x1b[?2026h");
+        if (policy != CursorPolicy::ForceReseed) printf("\x1b" "7");
+        printf("\x1b[r");
+        if (prevRows > 1 && prevRows < rows) {
+            printf("\x1b[%d;1H\x1b[2K", prevRows);
+        }
+        setScrollRegionForSize(rows, cols);
         paintChromeForSize(rows, cols, cwd, gitBranch, sessionSeconds, hw);
-        printf("\x1b[%d;1H", chromeHomeRow()); // fresh cursor home (row 2 if a
-                                               // pinned top bar owns row 1)
-        printf("\x1b[?2026l"); // end synchronized update
+        if (policy == CursorPolicy::ForceReseed) {
+            printf("\x1b[%d;1H\x1b[?25h", chromeHomeRow());
+        } else {
+            printf("\x1b" "8");
+            if (policy == CursorPolicy::VerifyAndCorrect) printf("\x1b[?25h");
+        }
+        printf("\x1b[?2026l");
         fflush(stdout);
-        g_didResizeRepaint = true;
-        return;                // skip DECSC/DECRC and VerifyAndCorrect -- there is
-                               // no meaningful prior cursor position to restore
-                               // after a full clear
+        if (policy != CursorPolicy::ForceReseed) {
+            int curRow = -1, curCol = -1;
+            if (queryCursorPos(curRow, curCol)) {
+                if (curRow >= rows) {
+                    printf("\x1b[%d;1H", rows - 1);
+                    fflush(stdout);
+                } else if (curRow < chromeHomeRow()) {
+                    printf("\x1b[%d;1H", chromeHomeRow());
+                    fflush(stdout);
+                }
+            }
+        }
+        g_didResizeRepaint = false;
+        g_didResizeInPlace = true;
+        return;
     }
 
     if (!haveSize) return;
