@@ -1090,7 +1090,7 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
     // block ark from re-enabling its own mouse reporting or firing DSR under it.
     g_captureActive.store(true, std::memory_order_relaxed);
     scrollback::VtModel vt(g_cols);
-    bool alt = false, stopped = false, childExited = false, stdinEof = false;
+    bool alt = false, stopped = false, childExited = false, stdinEof = false, sawCtrlC = false;
     int status = 0;
     char buf[8192];
     std::string escCarry;   // partial escape sequence split across a read() (see clampScrollRegion)
@@ -1192,7 +1192,10 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
                 if (buf[i] == 0x1a) ctrlZ = true;
                 if (buf[i] == 0x03) ctrlC = true;
             }
-            if (ctrlC) kill(-pid, SIGINT);
+            if (ctrlC && !alt) {
+                sawCtrlC = true;
+                kill(-pid, SIGINT);
+            }
             if (ctrlZ) {
                 kill(-pid, SIGTERM);
                 static const char kCancelMsg[] = "\r\n\x1b[2m[cancelled -- suspend not supported yet]\x1b[0m\r\n";
@@ -1207,7 +1210,10 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
     // (an unterminated escape is harmless; withholding it would drop bytes).
     if (!alt && !escCarry.empty()) (void)!write(STDOUT_FILENO, escCarry.data(), escCarry.size());
     std::string tail = vt.partial();
-    if (!alt && !tail.empty()) g_ring->push(scrollback::LogicalLine{tail});
+    if (!alt && !tail.empty()) {
+        g_ring->push(scrollback::LogicalLine{tail});
+        if (sawCtrlC || status == 130) (void)!write(STDOUT_FILENO, "\r\n", 2);
+    }
     tcsetattr(STDIN_FILENO, TCSANOW, &orig);
     // The child no longer owns the terminal; ark may reassert its own mouse again
     // (the next prompt's init() does so).
@@ -1283,6 +1289,7 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
     int lastR = fullRows, lastC = fullCols;
     int baseCtrlC = platform::ctrlCCount();
     int ctrlCPresses = 0;
+    auto firstCtrlCTime = std::chrono::steady_clock::now();
     bool killedByCtrlC = false;
     size_t chunkIndex = 0;
 
@@ -1369,9 +1376,10 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
             char ch = 0;
             if (arkinput::readRawTimed(ch, 0) == 1) {
                 if (ch == 0x03) {
+                    if (ctrlCPresses == 0) firstCtrlCTime = std::chrono::steady_clock::now();
                     ctrlCPresses++;
                     platform::ptyWrite(pty, &ch, 1);
-                    if (ctrlCPresses >= 2) {
+                    if (!alt && ctrlCPresses >= 2) {
                         platform::ptyTerminate(pty, 130);
                         status = 130;
                         killedByCtrlC = true;
@@ -1387,10 +1395,23 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
         if (killedByCtrlC) break;
         if (platform::ctrlCCount() != baseCtrlC) {
             baseCtrlC = platform::ctrlCCount();
+            if (ctrlCPresses == 0) firstCtrlCTime = std::chrono::steady_clock::now();
             ctrlCPresses++;
             char etx = 0x03;
             platform::ptyWrite(pty, &etx, 1);
-            if (ctrlCPresses >= 2) {
+            if (!alt && ctrlCPresses >= 2) {
+                platform::ptyTerminate(pty, 130);
+                status = 130;
+                killedByCtrlC = true;
+                break;
+            }
+        }
+        // Give non-TUI children a brief 350ms grace window after the first Ctrl-C
+        // to exit cleanly on CTRL_C_EVENT; force-kill the process tree if they hang.
+        if (!alt && ctrlCPresses >= 1) {
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - firstCtrlCTime).count();
+            if (elapsed >= 350) {
                 platform::ptyTerminate(pty, 130);
                 status = 130;
                 killedByCtrlC = true;
@@ -1410,7 +1431,13 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
 
     if (!alt && !escCarry.empty()) (void)!write(STDOUT_FILENO, escCarry.data(), escCarry.size());
     std::string tail = vt.partial();
-    if (!alt && !tail.empty()) g_ring->push(scrollback::LogicalLine{tail});
+    if (!alt && !tail.empty()) {
+        g_ring->push(scrollback::LogicalLine{tail});
+        if (killedByCtrlC || ctrlCPresses > 0) (void)!write(STDOUT_FILENO, "\r\n", 2);
+    } else if (!alt && killedByCtrlC) {
+        g_ring->push(scrollback::LogicalLine{"^C"});
+        (void)!write(STDOUT_FILENO, "^C\r\n", 4);
+    }
     platform::leaveRawMode(savedRaw);
     platform::restoreTerminal();
     g_captureActive.store(false, std::memory_order_relaxed);

@@ -60,7 +60,7 @@ bool isPureModifierVk(WORD vk) {
 //   1  if real readable input is ready for ReadFile
 //   0  if no readable input is ready yet
 //  -2  if a WINDOW_BUFFER_SIZE_EVENT arrived (caller should treat as EINTR)
-int drainNonInputConsoleEvents(HANDLE hIn) {
+int drainNonInputConsoleEvents(HANDLE hIn, bool translateMouse) {
     static bool s_winLeftDown = false;
     static bool s_winRightDown = false;
     DWORD cmode = 0;
@@ -83,6 +83,7 @@ int drainNonInputConsoleEvents(HANDLE hIn) {
         }
         if (rec.EventType == MOUSE_EVENT) {
             ReadConsoleInputW(hIn, &rec, 1, &got);
+            if (!translateMouse) continue;
             const MOUSE_EVENT_RECORD& me = rec.Event.MouseEvent;
             int col = (int)me.dwMousePosition.X + 1;
             int row = (int)me.dwMousePosition.Y + 1;
@@ -146,7 +147,7 @@ int drainNonInputConsoleEvents(HANDLE hIn) {
 //   0  timeout
 //  -1  EOF / broken pipe / error
 //  -2  console resize wakeup (EINTR equivalent)
-int waitWinStdin(int timeoutMs) {
+int waitWinStdin(int timeoutMs, bool translateMouse = true) {
     HANDLE hIn = (HANDLE)_get_osfhandle(0);
     if (hIn == INVALID_HANDLE_VALUE) hIn = GetStdHandle(STD_INPUT_HANDLE);
     if (!hIn || hIn == INVALID_HANDLE_VALUE) return -1;
@@ -154,7 +155,7 @@ int waitWinStdin(int timeoutMs) {
     if (isConsoleHandle(hIn)) {
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs < 0 ? 0 : timeoutMs);
         for (;;) {
-            int st = drainNonInputConsoleEvents(hIn);
+            int st = drainNonInputConsoleEvents(hIn, translateMouse);
             if (st != 0) return st;
             DWORD waitMs = 0;
             if (timeoutMs < 0) {
@@ -342,7 +343,20 @@ int readRawTimed(char& out, int timeoutMs) {
         g_rawPending.pop_front();
         return 1;
     }
-    int st = waitWinStdin(timeoutMs);
+    if (!g_fifo.empty()) {
+        out = (char)g_fifo.front();
+        g_fifo.pop_front();
+        return 1;
+    }
+    int st = waitWinStdin(timeoutMs, /*translateMouse=*/false);
+    if (st == 2) {
+        if (!g_fifo.empty()) {
+            out = (char)g_fifo.front();
+            g_fifo.pop_front();
+            return 1;
+        }
+        return -2;
+    }
     if (st == 0 || st == -2) return -2; // timeout / resize
     if (st < 0) return -1;
 

@@ -52,8 +52,10 @@ RawMode::~RawMode() { platform::leaveRawMode(saved); }
 static std::atomic<bool> g_tick{false};
 static std::atomic<bool> g_winch{false};
 static bool g_readLineCancelled = false;
+static std::string g_readLineCancelledText;
 
 bool readLineWasCancelled() { return g_readLineCancelled; }
+std::string readLineCancelledText() { return g_readLineCancelledText; }
 
 static void installResizeHandlerOnce() {
 #ifndef _WIN32
@@ -173,6 +175,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                                      const std::string& rightPromptInit,
                                      const std::function<std::pair<std::string, std::string>()>& rebuildPrompt) {
     g_readLineCancelled = false;
+    g_readLineCancelledText.clear();
     RawMode raw;
     struct BracketedPasteGuard {
         bool active = false;
@@ -1043,26 +1046,25 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             snapLiveIfScrolled(); maybeExpandAbbr(); endLine(); return buf;
         }
         if (c == 3) {
-            if (scrollback::enabled() && scrollback::hasSelection()) {
-                scrollback::copySelection();
+            if (scrollback::enabled() && !scrollback::atLive()) {
+                if (scrollback::hasSelection()) scrollback::copySelection();
                 scrollback::clearSelection(buildLivePromptRows());
+                snapLiveIfScrolled();
                 continue;
             }
+            if (scrollback::enabled() && scrollback::hasSelection()) {
+                scrollback::clearSelection(buildLivePromptRows());
+            }
             g_readLineCancelled = true;
+            g_readLineCancelledText = buf;
             snapLiveIfScrolled();
             // Ctrl-C at the prompt: leave the typed text on screen, show "^C",
             // drop to a fresh prompt, and DISCARD the line (return empty so the
-            // REPL loop re-prompts, running nothing). We echo "^C" ourselves
-            // because raw mode has ISIG off (the kernel never sees Ctrl-C as a
-            // signal here). Move past the real input + clear any ghost first.
-            // ARK_CTRLC = "line" (default): "^C" on its OWN line, between the
-            //   command and the next prompt:   cmd / ^C / ❯
-            // ARK_CTRLC = "append": bash style, "^C" right after the command:
-            //   cmd^C / ❯
+            // REPL loop re-prompts, running nothing).
             gotoEndOfInput(); // same wrapped-row walk as endLine()
             const char* mode = getenv("ARK_CTRLC");
             bool append = mode && std::string(mode) == "append";
-            std::cout << "\x1b[K" << (append ? "^C\n" : "\n^C\n") << std::flush;
+            std::cout << "\x1b[K" << (append ? "^C\r\n" : "\r\n^C\r\n") << std::flush;
             return std::string();
         }
         if (c == 4) { // Ctrl-D: EOF on an EMPTY line, else delete-char-forward (like bash)

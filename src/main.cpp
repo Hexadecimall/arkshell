@@ -1416,7 +1416,11 @@ int main(int argc, char** argv) {
             if (scrollback::enabled()) {
                 const char* mode = getenv("ARK_CTRLC");
                 bool append = mode && std::string(mode) == "append";
-                std::string fullLine = prompt + (append ? "^C" : "\n^C");
+                std::string cancelled = readLineCancelledText();
+                const char* hlOff = getenv("ARK_SYNTAX_HIGHLIGHT");
+                std::string cShown = cancelled.empty() ? ""
+                    : ((hlOff && std::string(hlOff) == "0") ? cancelled : highlightLine(cancelled));
+                std::string fullLine = prompt + cShown + (append ? "^C" : "\n^C");
                 size_t ls = 0;
                 while (ls <= fullLine.size()) {
                     size_t nl = fullLine.find('\n', ls);
