@@ -13,6 +13,8 @@
 #include <windows.h>
 #include <io.h>
 #include <chrono>
+#include <cstdio>
+#include <string>
 #include <vector>
 #else
 #include <sys/select.h>
@@ -50,13 +52,24 @@ bool isPureModifierVk(WORD vk) {
 }
 
 // Inspect the console input queue, discarding non-producing records (key-ups,
-// bare modifier keys, focus/menu events, resize records). Returns:
+// bare modifier keys, focus/menu events, resize records). Translates Win32
+// MOUSE_EVENT records (wheel/click/drag in ConHost) into standard SGR mouse
+// sequences in g_fifo so scrollback & selection work across ConPTY and ConHost.
+// Returns:
+//   2  if synthetic bytes were pushed directly into g_fifo (do not call ReadFile)
 //   1  if real readable input is ready for ReadFile
 //   0  if no readable input is ready yet
 //  -2  if a WINDOW_BUFFER_SIZE_EVENT arrived (caller should treat as EINTR)
 int drainNonInputConsoleEvents(HANDLE hIn) {
+    static bool s_winLeftDown = false;
+    static bool s_winRightDown = false;
     DWORD cmode = 0;
     bool vtIn = GetConsoleMode(hIn, &cmode) && (cmode & ENABLE_VIRTUAL_TERMINAL_INPUT);
+    auto pushSgrMouse = [&](int btn, int col, int row, char fin) {
+        char seq[48];
+        int n = std::snprintf(seq, sizeof(seq), "\x1b[<%d;%d;%d%c", btn, col, row, fin);
+        for (int i = 0; i < n; i++) g_fifo.push_back((unsigned char)seq[i]);
+    };
     for (;;) {
         DWORD nEv = 0;
         if (!GetNumberOfConsoleInputEvents(hIn, &nEv) || nEv == 0) return 0;
@@ -68,6 +81,52 @@ int drainNonInputConsoleEvents(HANDLE hIn) {
             g_inputResized.store(true, std::memory_order_relaxed);
             return -2;
         }
+        if (rec.EventType == MOUSE_EVENT) {
+            ReadConsoleInputW(hIn, &rec, 1, &got);
+            const MOUSE_EVENT_RECORD& me = rec.Event.MouseEvent;
+            int col = (int)me.dwMousePosition.X + 1;
+            int row = (int)me.dwMousePosition.Y + 1;
+            HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+            CONSOLE_SCREEN_BUFFER_INFO csbi{};
+            if (hOut && hOut != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(hOut, &csbi)) {
+                col = (int)(me.dwMousePosition.X - csbi.srWindow.Left) + 1;
+                row = (int)(me.dwMousePosition.Y - csbi.srWindow.Top) + 1;
+            }
+            if (col < 1) col = 1;
+            if (row < 1) row = 1;
+            if (me.dwEventFlags & MOUSE_WHEELED) {
+                short delta = (short)HIWORD(me.dwButtonState);
+                pushSgrMouse(delta > 0 ? 64 : 65, col, row, 'M');
+                return 2;
+            }
+            bool leftDown = (me.dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) != 0;
+            bool rightDown = (me.dwButtonState & RIGHTMOST_BUTTON_PRESSED) != 0;
+            if (leftDown && !s_winLeftDown) {
+                s_winLeftDown = true;
+                pushSgrMouse(0, col, row, 'M');
+                return 2;
+            }
+            if (leftDown && s_winLeftDown && (me.dwEventFlags & MOUSE_MOVED)) {
+                pushSgrMouse(32, col, row, 'M');
+                return 2;
+            }
+            if (!leftDown && s_winLeftDown) {
+                s_winLeftDown = false;
+                pushSgrMouse(0, col, row, 'm');
+                return 2;
+            }
+            if (rightDown && !s_winRightDown) {
+                s_winRightDown = true;
+                pushSgrMouse(2, col, row, 'M');
+                return 2;
+            }
+            if (!rightDown && s_winRightDown) {
+                s_winRightDown = false;
+                pushSgrMouse(2, col, row, 'm');
+                return 2;
+            }
+            continue;
+        }
         if (rec.EventType == KEY_EVENT) {
             const KEY_EVENT_RECORD& ke = rec.Event.KeyEvent;
             // With ENABLE_VIRTUAL_TERMINAL_INPUT, every real keystroke (including
@@ -77,7 +136,7 @@ int drainNonInputConsoleEvents(HANDLE hIn) {
                 return 1;
             }
         }
-        // Discard key-up, bare modifier, focus, menu, or raw mouse record.
+        // Discard key-up, bare modifier, focus, or menu record.
         ReadConsoleInputW(hIn, &rec, 1, &got);
     }
 }
@@ -150,6 +209,7 @@ long readWinBytesIntoFifo(bool retryEINTR) {
                 g_fifo.push_back((unsigned char)0x03);
                 return 1;
             }
+            if (st == 2 || !g_fifo.empty()) return 1;
             if (st == 0 || st == -2) {
                 if (retryEINTR) continue;
                 errno = EINTR;
@@ -258,7 +318,8 @@ bool available(int timeoutMs) {
     if (!g_fifo.empty()) return true;
 #ifdef _WIN32
     if (!g_rawPending.empty()) return true;
-    return waitWinStdin(timeoutMs) == 1;
+    int st = waitWinStdin(timeoutMs);
+    return st > 0 || !g_fifo.empty();
 #else
     for (;;) {
         int rv = selectReadable(timeoutMs);

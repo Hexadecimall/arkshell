@@ -7,6 +7,23 @@
 //! and status-bar pills.
 
 use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+static GLOBAL_HOST: AtomicPtr<ArkHostApi> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Write UTF-8 text to Ark's stdout stream from callbacks without a `Context`
+/// (such as `banner_renderer`), so Ark's scrollback tee captures the output too.
+pub fn write_stdout_global(text: impl AsRef<str>) {
+    let s = text.as_ref();
+    let host = GLOBAL_HOST.load(Ordering::Relaxed);
+    if !host.is_null() {
+        if let Some(f) = unsafe { (*host).write_stdout } {
+            f(std::ptr::null_mut(), s.as_ptr() as *const c_char, s.len());
+            return;
+        }
+    }
+    print!("{s}");
+}
 use std::ptr;
 
 pub const ARK_PLUGIN_ABI_VERSION: u32 = 1;
@@ -664,6 +681,7 @@ impl Plugin {
         version: &str,
         desc: &str,
     ) -> Self {
+        GLOBAL_HOST.store(host as *mut ArkHostApi, Ordering::Relaxed);
         Self {
             host,
             _name: to_cstring(name),

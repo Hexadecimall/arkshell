@@ -342,6 +342,13 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
     };
     int plen = dispWidth(promptTail);    // active prompt line width
     int rplen = dispWidth(rightPrompt);  // optional right-aligned RPROMPT width
+    auto syncScrollPromptLines = [&]() {
+        if (!scrollback::enabled()) return;
+        int leadN = 0;
+        for (char ch : promptLead) if (ch == '\n') leadN++;
+        scrollback::setPromptLines(1 + leadN);
+    };
+    syncScrollPromptLines();
 
     // When an interactive Readline plugin (like a custom line editor) redirects
     // FD 2 or FD 1 away from the TTY to silence built-in Readline rendering while
@@ -682,13 +689,57 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         redraw();
     };
 
+    auto redrawFullPrompt = [&]() {
+        if (!promptLead.empty()) std::cout << promptLead << std::flush;
+        lastRows = 1;
+        lastCurRow = 0;
+        lastHadGhost = false;
+        redraw();
+    };
+
+    auto buildLivePromptRows = [&]() -> std::vector<std::string> {
+        std::vector<std::string> rows;
+        if (!promptLead.empty()) {
+            size_t ls = 0;
+            while (ls < promptLead.size()) {
+                size_t nl = promptLead.find('\n', ls);
+                std::string seg = (nl == std::string::npos)
+                    ? promptLead.substr(ls)
+                    : promptLead.substr(ls, nl - ls);
+                if (!seg.empty() && seg.back() == '\r') seg.pop_back();
+                rows.push_back(std::move(seg));
+                if (nl == std::string::npos) break;
+                ls = nl + 1;
+            }
+        }
+        const char* hl = getenv("ARK_SYNTAX_HIGHLIGHT");
+        bool highlight = !(hl && std::string(hl) == "0");
+        const char* vv = getenv("ARK_VALIDATE");
+        bool validate = isValidCommand && !(vv && std::string(vv) == "0");
+        size_t pos = 0;
+        bool firstSeg = true;
+        while (pos <= buf.size()) {
+            size_t nl = buf.find('\n', pos);
+            std::string seg = (nl == std::string::npos) ? buf.substr(pos) : buf.substr(pos, nl - pos);
+            std::string colored = !highlight ? seg
+                : validate ? highlightLineValidated(seg, isValidCommand)
+                           : highlightLine(seg);
+            if (firstSeg) {
+                rows.push_back(promptTail + colored);
+                firstSeg = false;
+            } else {
+                rows.push_back(std::move(colored));
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        return rows;
+    };
+
     auto snapLiveIfScrolled = [&]() {
         if (scrollback::enabled() && !scrollback::atLive()) {
             scrollback::snapToLive();
-            lastRows = 1;
-            lastCurRow = 0;
-            lastHadGhost = false;
-            redraw();
+            redrawFullPrompt();
         }
     };
 
@@ -710,7 +761,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         if (scrollPending && !byteAvailableSoon(0)) {
             scrollPending = false;
             scrollback::paintCurrent();
-            if (scrollback::atLive()) { lastRows = 1; lastCurRow = 0; redraw(); }
+            if (scrollback::atLive()) redrawFullPrompt();
         }
         bool osResized = arkinput::consumeResized() || g_winch.exchange(false, std::memory_order_relaxed);
         bool tickFired = g_tick.exchange(false, std::memory_order_relaxed) || osResized;
@@ -814,6 +865,12 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return std::nullopt; // EOF/error
         if (!fromFifo) macroSteps = 0;
+
+        // Clear any active mouse selection highlight on non-escape keyboard input
+        // (except Ctrl+C, which copies the active selection without cancelling!).
+        if (c != '\x1b' && c != 3 && scrollback::enabled() && scrollback::hasSelection()) {
+            scrollback::clearSelection(buildLivePromptRows());
+        }
 
         // A just-applied live-autocorrect is undoable for exactly ONE keystroke.
         bool justCorrectedNow = justCorrected;
@@ -950,6 +1007,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 rightPrompt = std::move(newRP);
                 plen = dispWidth(promptTail);
                 rplen = dispWidth(rightPrompt);
+                syncScrollPromptLines();
                 if (!promptLead.empty()) std::cout << promptLead << std::flush;
                 lastRows = 1;
                 lastCurRow = 0;
@@ -985,6 +1043,11 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             snapLiveIfScrolled(); maybeExpandAbbr(); endLine(); return buf;
         }
         if (c == 3) {
+            if (scrollback::enabled() && scrollback::hasSelection()) {
+                scrollback::copySelection();
+                scrollback::clearSelection(buildLivePromptRows());
+                continue;
+            }
             g_readLineCancelled = true;
             snapLiveIfScrolled();
             // Ctrl-C at the prompt: leave the typed text on screen, show "^C",
@@ -1904,17 +1967,57 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             // from a child that turned it on and died without restoring it (see
             // chrome.h's disableMouseReporting). Discard rather than type it.
             if (sgrMouse) {
-                // Session mux: wheel scrolls the owned scrollback. SGR report is
-                // "<btn;col;row" -- button 64 = wheel up, 65 = wheel down.
+                // Session mux: SGR mouse report "<btn;col;row" with final 'M' (press/drag/wheel)
+                // or 'm' (release). Handles wheel scroll, click-drag text selection + auto-copy,
+                // double/triple-click selection, and right-click paste.
                 if (scrollback::enabled()) {
-                    int btn = atoi(params.c_str() + 1);   // skip the '<'
-                    // Lines per wheel notch (ARK_SCROLL_STEP, default 3, min 1).
-                    int step = 3;
-                    if (const char* s = getenv("ARK_SCROLL_STEP")) { int v = atoi(s); if (v >= 1) step = v; }
-                    // Update the offset now, paint at the drain point above so a
-                    // fast burst = one repaint. atLive redraw is deferred too.
-                    if (btn == 64) { if (scrollback::scrollByNoPaint(+step)) scrollPending = true; continue; }
-                    if (btn == 65) { if (scrollback::scrollByNoPaint(-step)) scrollPending = true; continue; }
+                    int btn = 0, mcol = 1, mrow = 1;
+                    if (sscanf(params.c_str() + 1, "%d;%d;%d", &btn, &mcol, &mrow) >= 1) {
+                        bool isRelease = (final == 'm');
+                        int step = 3;
+                        if (const char* s = getenv("ARK_SCROLL_STEP")) { int v = atoi(s); if (v >= 1) step = v; }
+                        if (!isRelease && btn == 64) {
+                            if (scrollback::hasSelection()) scrollback::clearSelection(buildLivePromptRows());
+                            if (scrollback::scrollByNoPaint(+step)) scrollPending = true;
+                            continue;
+                        }
+                        if (!isRelease && btn == 65) {
+                            if (scrollback::hasSelection()) scrollback::clearSelection(buildLivePromptRows());
+                            if (scrollback::scrollByNoPaint(-step)) scrollPending = true;
+                            continue;
+                        }
+                        // Right-click release: paste from clipboard (matches Windows Terminal / Sodium UX)
+                        if (isRelease && (btn & 3) == 2 && (btn & 32) == 0 && btn < 64) {
+                            std::string clip = scrollback::readClipboardText();
+                            if (!clip.empty()) {
+                                snapLiveIfScrolled();
+                                if (scrollback::hasSelection()) scrollback::clearSelection(buildLivePromptRows());
+                                std::string norm;
+                                norm.reserve(clip.size());
+                                for (size_t pi = 0; pi < clip.size(); pi++) {
+                                    unsigned char uc = (unsigned char)clip[pi];
+                                    if (uc == '\r') {
+                                        if (pi + 1 < clip.size() && clip[pi + 1] == '\n') pi++;
+                                        norm += '\n';
+                                    } else if (uc == '\n' || uc == '\t' || (uc >= 0x20 && uc != 0x7f)) {
+                                        norm += (char)uc;
+                                    }
+                                }
+                                while (!norm.empty() && norm.back() == '\n') norm.pop_back();
+                                if (!norm.empty()) {
+                                    buf.insert(cursor, norm);
+                                    cursor += norm.size();
+                                    redraw();
+                                }
+                            }
+                            continue;
+                        }
+                        bool needPrompt = false;
+                        if (scrollback::handleMouse(btn, mcol, mrow, isRelease, buildLivePromptRows(), needPrompt)) {
+                            if (needPrompt) redrawFullPrompt();
+                            continue;
+                        }
+                    }
                 }
                 continue;                              // otherwise discard the report
             }
@@ -1923,8 +2026,18 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 // Page up/down through scrollback -- plain PageUp/PageDown ("5"/"6")
                 // AND the Shift variants ("5;2"/"6;2"), so it works whichever the
                 // terminal sends.
-                if (final == '~' && (params == "5" || params == "5;2")) { scrollback::scrollBy(scrollback::pageRows()); if (scrollback::atLive()) { lastRows = 1; lastCurRow = 0; redraw(); } continue; }
-                if (final == '~' && (params == "6" || params == "6;2")) { scrollback::scrollBy(-scrollback::pageRows()); if (scrollback::atLive()) { lastRows = 1; lastCurRow = 0; redraw(); } continue; }
+                if (final == '~' && (params == "5" || params == "5;2")) {
+                    if (scrollback::hasSelection()) scrollback::clearSelection(buildLivePromptRows());
+                    scrollback::scrollBy(scrollback::pageRows());
+                    if (scrollback::atLive()) redrawFullPrompt();
+                    continue;
+                }
+                if (final == '~' && (params == "6" || params == "6;2")) {
+                    if (scrollback::hasSelection()) scrollback::clearSelection(buildLivePromptRows());
+                    scrollback::scrollBy(-scrollback::pageRows());
+                    if (scrollback::atLive()) redrawFullPrompt();
+                    continue;
+                }
             }
             if (final == 'M' && params.empty()) {      // X10 form: 3 raw bytes follow
                 char ignore;

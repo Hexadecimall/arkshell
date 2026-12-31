@@ -12,9 +12,22 @@
 #include <cstring>
 #include <csignal>
 #include <cerrno>
+#include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #ifndef _WIN32
 #include <poll.h>
 #include <unistd.h>
@@ -36,6 +49,344 @@ namespace {
 std::unique_ptr<scrollback::Scrollback> g_ring;
 bool g_scrolled = false;   // true while viewing history (offset > 0)
 int g_top = 2, g_bottom = 23, g_height = 22, g_cols = 80;
+int g_promptLines = 1;     // rows reserved for the active prompt (e.g. 2 for 2-line prompts)
+
+constexpr const char* kMouseEnableSeq  = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+constexpr size_t      kMouseEnableLen  = 24;
+constexpr const char* kMouseDisableSeq = "\x1b[?1000l\x1b[?1002l\x1b[?1006l";
+constexpr size_t      kMouseDisableLen = 24;
+
+// Interactive mouse selection state (1-based screen coordinates within g_top..g_bottom)
+struct MouseSel {
+    bool active = false;
+    bool dragging = false;
+    int anchorRow = 0, anchorCol = 0;
+    int curRow = 0, curCol = 0;
+    int paintedTop = 0, paintedBot = 0; // last highlighted screen row bounds
+    std::string selectedText;
+    // Double/triple-click detection
+    std::chrono::steady_clock::time_point lastClickTime{};
+    int lastClickRow = -1, lastClickCol = -1;
+    int clickCount = 0;
+};
+MouseSel g_sel;
+
+std::string base64Encode(const std::string& in) {
+    static constexpr char kTab[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((in.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 2 < in.size()) {
+        unsigned v = ((unsigned char)in[i] << 16) |
+                     ((unsigned char)in[i + 1] << 8) |
+                     (unsigned char)in[i + 2];
+        out += kTab[(v >> 18) & 63];
+        out += kTab[(v >> 12) & 63];
+        out += kTab[(v >> 6) & 63];
+        out += kTab[v & 63];
+        i += 3;
+    }
+    if (i < in.size()) {
+        unsigned v = (unsigned char)in[i] << 16;
+        if (i + 1 < in.size()) v |= (unsigned char)in[i + 1] << 8;
+        out += kTab[(v >> 18) & 63];
+        out += kTab[(v >> 12) & 63];
+        out += (i + 1 < in.size()) ? kTab[(v >> 6) & 63] : '=';
+        out += '=';
+    }
+    return out;
+}
+
+void emitOsc52Clipboard(const std::string& txt) {
+    if (txt.empty() || txt.size() > 65536) return;
+    std::string seq = "\x1b]52;c;" + base64Encode(txt) + "\x07";
+    (void)!write(STDOUT_FILENO, seq.data(), seq.size());
+}
+
+bool writeOsClipboard(const std::string& txt) {
+    if (txt.empty()) return false;
+#if defined(_WIN32)
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, txt.data(), (int)txt.size(), nullptr, 0);
+    if (wlen <= 0) return false;
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, (size_t)(wlen + 1) * sizeof(wchar_t));
+    if (!hMem) return false;
+    wchar_t* dst = static_cast<wchar_t*>(GlobalLock(hMem));
+    if (!dst) { GlobalFree(hMem); return false; }
+    MultiByteToWideChar(CP_UTF8, 0, txt.data(), (int)txt.size(), dst, wlen);
+    dst[wlen] = L'\0';
+    GlobalUnlock(hMem);
+    if (!OpenClipboard(nullptr)) { GlobalFree(hMem); if (getenv("SSH_CONNECTION")) emitOsc52Clipboard(txt); return false; }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
+        CloseClipboard();
+        GlobalFree(hMem);
+        if (getenv("SSH_CONNECTION")) emitOsc52Clipboard(txt);
+        return false;
+    }
+    CloseClipboard();
+    if (getenv("SSH_CONNECTION")) emitOsc52Clipboard(txt);
+    return true;
+#elif defined(__APPLE__)
+    bool ok = false;
+    if (FILE* fp = popen("pbcopy 2>/dev/null", "w")) {
+        size_t wr = fwrite(txt.data(), 1, txt.size(), fp);
+        ok = (pclose(fp) == 0 && wr == txt.size());
+    }
+    if (!ok || getenv("SSH_CONNECTION")) emitOsc52Clipboard(txt);
+    return ok || getenv("SSH_CONNECTION") != nullptr;
+#else
+    bool ok = false;
+    const char* cmd = getenv("WAYLAND_DISPLAY")
+        ? "wl-copy 2>/dev/null"
+        : "xclip -selection clipboard 2>/dev/null || xsel --clipboard --input 2>/dev/null";
+    if (FILE* fp = popen(cmd, "w")) {
+        size_t wr = fwrite(txt.data(), 1, txt.size(), fp);
+        ok = (pclose(fp) == 0 && wr == txt.size());
+    }
+    if (!ok || getenv("SSH_CONNECTION")) emitOsc52Clipboard(txt);
+    return true;
+#endif
+}
+
+struct StyledCell {
+    std::string utf8;
+    int width = 1; // 1 normal, 2 wide-head, 0 wide-trail
+    std::string sgr;
+};
+
+int cellCpWidth(uint32_t cp) {
+    if (cp == 0 || cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) return 0;
+    if ((cp >= 0x0300 && cp <= 0x036F) ||
+        (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+        (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+        (cp >= 0x200B && cp <= 0x200F) ||
+        (cp >= 0x20D0 && cp <= 0x20FF) ||
+        (cp >= 0xFE00 && cp <= 0xFE0F) ||
+        (cp >= 0xFE20 && cp <= 0xFE2F))
+        return 0;
+    if (cp == 0x26A1 || cp == 0x2705 || cp == 0x274C || cp == 0x23F1 ||
+        (cp >= 0x1100 && cp <= 0x115F) ||
+        (cp >= 0x2E80 && cp <= 0xA4CF) ||
+        (cp >= 0xAC00 && cp <= 0xD7A3) ||
+        (cp >= 0xF900 && cp <= 0xFAFF) ||
+        (cp >= 0xFE10 && cp <= 0xFE6F) ||
+        (cp >= 0xFF00 && cp <= 0xFF60) ||
+        (cp >= 0x1F300 && cp <= 0x1FAFF))
+        return 2;
+    return 1;
+}
+
+std::vector<StyledCell> parseRowCells(const std::string& line) {
+    std::vector<StyledCell> cells;
+    cells.reserve((size_t)g_cols);
+    std::string curSgr;
+    size_t i = 0;
+    while (i < line.size()) {
+        unsigned char b = (unsigned char)line[i];
+        if (b == 0x1b && i + 1 < line.size()) {
+            char nx = line[i + 1];
+            if (nx == '[') {
+                size_t j = i + 2;
+                while (j < line.size() && ((unsigned char)line[j] < 0x40 || (unsigned char)line[j] > 0x7E)) j++;
+                if (j < line.size()) {
+                    if (line[j] == 'm') {
+                        std::string seq = line.substr(i, j - i + 1);
+                        if (seq == "\x1b[0m" || seq == "\x1b[m") curSgr.clear();
+                        else curSgr += seq;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            } else if (nx == ']') {
+                size_t j = i + 2;
+                while (j < line.size()) {
+                    if (line[j] == '\x07') { j++; break; }
+                    if (line[j] == '\x1b' && j + 1 < line.size() && line[j + 1] == '\\') { j += 2; break; }
+                    j++;
+                }
+                i = j;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        size_t len = 1;
+        uint32_t cp = b;
+        if ((b & 0xE0) == 0xC0 && i + 1 < line.size()) {
+            len = 2;
+            cp = ((uint32_t)(b & 0x1F) << 6) | (uint32_t)((unsigned char)line[i + 1] & 0x3F);
+        } else if ((b & 0xF0) == 0xE0 && i + 2 < line.size()) {
+            len = 3;
+            cp = ((uint32_t)(b & 0x0F) << 12) |
+                 ((uint32_t)((unsigned char)line[i + 1] & 0x3F) << 6) |
+                 (uint32_t)((unsigned char)line[i + 2] & 0x3F);
+        } else if ((b & 0xF8) == 0xF0 && i + 3 < line.size()) {
+            len = 4;
+            cp = ((uint32_t)(b & 0x07) << 18) |
+                 ((uint32_t)((unsigned char)line[i + 1] & 0x3F) << 12) |
+                 ((uint32_t)((unsigned char)line[i + 2] & 0x3F) << 6) |
+                 (uint32_t)((unsigned char)line[i + 3] & 0x3F);
+        }
+        std::string ch = line.substr(i, len);
+        i += len;
+        int w = cellCpWidth(cp);
+        if (w == 0) {
+            if (!cells.empty()) cells.back().utf8 += ch;
+            continue;
+        }
+        cells.push_back(StyledCell{std::move(ch), w, curSgr});
+        if (w == 2) cells.push_back(StyledCell{"", 0, curSgr});
+    }
+    return cells;
+}
+
+bool isWordChar(const std::string& ch) {
+    if (ch.empty()) return false;
+    if (ch.size() > 1) return true; // non-ASCII glyph/letter
+    unsigned char c = (unsigned char)ch[0];
+    return std::isalnum(c) || c == '_' || c == '-' || c == '.' ||
+           c == '/' || c == '\\' || c == ':' || c == '~' || c == '@' || c == '+';
+}
+
+std::string renderHighlightedRow(const std::string& line, int selC1, int selC2) {
+    if (selC1 <= 0 || selC2 < selC1) return line + "\x1b[0m";
+    auto cells = parseRowCells(line);
+    int n = (int)cells.size();
+    int endCol = std::min(selC2, g_cols);
+    int limit = std::max(n, std::min(endCol, g_cols));
+    std::string out;
+    out.reserve(line.size() + 64);
+    bool inSel = false;
+    std::string activeSgr;
+    for (int col = 1; col <= limit; col++) {
+        bool wantSel = (col >= selC1 && col <= endCol);
+        const StyledCell* c = (col <= n) ? &cells[(size_t)(col - 1)] : nullptr;
+        if (c && c->width == 0) continue; // trailing half of wide char
+        if (wantSel && !inSel) {
+            out += "\x1b[0;48;2;54;74;130;38;2;255;255;255m";
+            inSel = true;
+            activeSgr.clear();
+        } else if (!wantSel && inSel) {
+            out += "\x1b[0m";
+            inSel = false;
+            activeSgr.clear();
+        }
+        if (!inSel && c && c->sgr != activeSgr) {
+            out += "\x1b[0m";
+            out += c->sgr;
+            activeSgr = c->sgr;
+        }
+        if (c) out += c->utf8;
+        else if (inSel) out += ' ';
+    }
+    out += "\x1b[0m";
+    return out;
+}
+
+std::string extractRowSlice(const std::string& line, int selC1, int selC2) {
+    if (selC1 <= 0 || selC2 < selC1) return "";
+    auto cells = parseRowCells(line);
+    int n = (int)cells.size();
+    int c1 = std::max(1, selC1);
+    int c2 = std::min(n, selC2);
+    if (c1 > c2) return "";
+    std::string out;
+    for (int col = c1; col <= c2; col++) {
+        const auto& c = cells[(size_t)(col - 1)];
+        if (c.width == 0) continue;
+        out += c.utf8;
+    }
+    if (selC2 >= n) {
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+    }
+    return out;
+}
+
+std::vector<std::string> snapshotBandRows(const std::vector<std::string>& livePromptRows, int& outSelectableBottom) {
+    std::vector<std::string> band((size_t)g_height);
+    if (!g_ring) {
+        outSelectableBottom = g_bottom;
+        return band;
+    }
+    if (!g_ring->atLive()) {
+        auto vis = g_ring->visibleRows();
+        int contentH = (g_height > 1) ? g_height - 1 : g_height;
+        for (int i = 0; i < contentH && i < (int)vis.size(); i++) band[(size_t)i] = vis[(size_t)i];
+        outSelectableBottom = g_top + contentH - 1;
+        return band;
+    }
+    int reserve = std::max(1, g_promptLines);
+    int maxContent = g_height > reserve ? g_height - reserve : 1;
+    int phys = g_ring->physicalRows();
+    int contentRows = std::min(phys, maxContent);
+    if (contentRows > 0) {
+        g_ring->setViewport(g_cols, contentRows);
+        auto tail = g_ring->visibleRows();
+        g_ring->setViewport(g_cols, g_height);
+        for (int i = 0; i < contentRows && i < (int)tail.size(); i++) band[(size_t)i] = tail[(size_t)i];
+    }
+    for (size_t k = 0; k < livePromptRows.size() && contentRows + (int)k < g_height; k++) {
+        band[(size_t)(contentRows + (int)k)] = livePromptRows[k];
+    }
+    outSelectableBottom = g_bottom;
+    return band;
+}
+
+void repaintSelectionRows(const std::vector<std::string>& livePromptRows, int r1, int c1, int r2, int c2, bool drawSel) {
+    int selBot = g_bottom;
+    auto band = snapshotBandRows(livePromptRows, selBot);
+    int lo = drawSel ? r1 : g_sel.paintedTop;
+    int hi = drawSel ? r2 : g_sel.paintedBot;
+    if (g_sel.paintedTop > 0) {
+        lo = (lo > 0) ? std::min(lo, g_sel.paintedTop) : g_sel.paintedTop;
+        hi = std::max(hi, g_sel.paintedBot);
+    }
+    if (lo <= 0 || hi <= 0) return;
+    lo = std::max(lo, g_top);
+    hi = std::min(hi, selBot);
+
+    std::string out = "\x1b[?2026h\0337";
+    for (int r = lo; r <= hi; r++) {
+        int idx = r - g_top;
+        if (idx < 0 || idx >= (int)band.size()) continue;
+        out += "\x1b[" + std::to_string(r) + ";1H\x1b[2K";
+        if (drawSel && r >= r1 && r <= r2) {
+            int sc1 = (r == r1) ? c1 : 1;
+            int sc2 = (r == r2) ? c2 : g_cols;
+            out += renderHighlightedRow(band[(size_t)idx], sc1, sc2);
+        } else {
+            out += band[(size_t)idx];
+            out += "\x1b[0m";
+        }
+    }
+    out += "\0338\x1b[?2026l";
+    (void)!write(STDOUT_FILENO, out.data(), out.size());
+    if (drawSel) {
+        g_sel.paintedTop = r1;
+        g_sel.paintedBot = r2;
+    } else {
+        g_sel.paintedTop = 0;
+        g_sel.paintedBot = 0;
+    }
+}
+
+std::string buildSelectedPlainText(const std::vector<std::string>& livePromptRows, int r1, int c1, int r2, int c2) {
+    int selBot = g_bottom;
+    auto band = snapshotBandRows(livePromptRows, selBot);
+    r1 = std::max(r1, g_top);
+    r2 = std::min(r2, selBot);
+    std::string text;
+    for (int r = r1; r <= r2; r++) {
+        int idx = r - g_top;
+        if (idx < 0 || idx >= (int)band.size()) continue;
+        int sc1 = (r == r1) ? c1 : 1;
+        int sc2 = (r == r2) ? c2 : g_cols;
+        if (r > r1) text += '\n';
+        text += extractRowSlice(band[(size_t)idx], sc1, sc2);
+    }
+    return text;
+}
 
 // True for the entire lifetime of a captured foreground child (see relay()).
 // While a child owns the terminal, ark must NOT (re-)enable its OWN SGR mouse
@@ -136,7 +487,7 @@ void init() {
     // NEVER while a captured child owns the terminal: its own mouse reporting is
     // in charge and ark's reports would leak into it as text.
     if (!g_captureActive.load(std::memory_order_relaxed))
-        (void)!write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h", 16);
+        (void)!write(STDOUT_FILENO, kMouseEnableSeq, kMouseEnableLen);
 }
 
 long record(const std::string& text) {
@@ -146,6 +497,7 @@ long record(const std::string& text) {
 }
 
 void clearRing() {
+    g_sel = MouseSel{};
     if (!g_ring) return;
     g_ring->clear();
 }
@@ -177,7 +529,8 @@ void recordOutput(const char* data, size_t n) {
 // down cleared the region and lost everything that was on screen.
 void paintLiveTail() {
     if (!g_ring) return;
-    int maxContent = g_height > 1 ? g_height - 1 : 1;   // reserve one row for the prompt
+    int reserve = std::max(1, g_promptLines);
+    int maxContent = g_height > reserve ? g_height - reserve : 1;   // reserve rows for the active prompt
     // Show the tail of the ring, but only as many rows as there actually is
     // content -- so the PROMPT sits right after the last line, not pinned to the
     // bottom of the screen. On a fresh/short screen (empty ring) the prompt stays
@@ -270,7 +623,8 @@ bool scrollByNoPaint(int delta) {
     // exceeds that -- even by one line, e.g. a couple of short commands -- the
     // wheel scrolls. (canScroll() alone compares against the full height and so
     // stayed inert for the one row hidden behind the prompt reservation.)
-    int liveVisible = g_height > 1 ? g_height - 1 : 1;
+    int reserve = std::max(1, g_promptLines);
+    int liveVisible = g_height > reserve ? g_height - reserve : 1;
     if (g_ring->atLive() && g_ring->physicalRows() <= liveVisible) return false;
     // delta > 0 means "scroll toward older" (wheel up); Scrollback::scrollLines
     // uses the opposite sign convention, so negate.
@@ -299,6 +653,11 @@ bool atLive() {
 void snapToLive() {
     if (!enabled() || !g_ring) return;
     if (g_ring->atLive() && !g_scrolled) return;
+    g_sel.active = false;
+    g_sel.dragging = false;
+    g_sel.paintedTop = 0;
+    g_sel.paintedBot = 0;
+    g_sel.selectedText.clear();
     g_ring->snapToLive();
     g_scrolled = false;
     paintLiveTail();   // preserve the recent output; caller redraws the prompt
@@ -308,8 +667,197 @@ int pageRows() {
     return g_height > 0 ? g_height : 1;
 }
 
+void setPromptLines(int n) {
+    g_promptLines = std::max(1, std::min(n, 8));
+}
+
+bool hasSelection() {
+    return g_sel.active && !g_sel.selectedText.empty();
+}
+
+void clearSelection(const std::vector<std::string>& livePromptRows) {
+    bool hadPainted = (g_sel.paintedTop > 0 && g_sel.paintedBot >= g_sel.paintedTop);
+    g_sel.active = false;
+    g_sel.dragging = false;
+    g_sel.selectedText.clear();
+    if (hadPainted && enabled() && g_ring) {
+        repaintSelectionRows(livePromptRows, 0, 0, 0, 0, /*drawSel=*/false);
+    } else {
+        g_sel.paintedTop = 0;
+        g_sel.paintedBot = 0;
+    }
+}
+
+bool copySelection() {
+    if (!g_sel.active || g_sel.selectedText.empty()) return false;
+    return writeOsClipboard(g_sel.selectedText);
+}
+
+std::string readClipboardText() {
+#if defined(_WIN32)
+    if (!OpenClipboard(nullptr)) return "";
+    HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+    if (!hData) { CloseClipboard(); return ""; }
+    const wchar_t* wtxt = static_cast<const wchar_t*>(GlobalLock(hData));
+    std::string out;
+    if (wtxt) {
+        int u8len = WideCharToMultiByte(CP_UTF8, 0, wtxt, -1, nullptr, 0, nullptr, nullptr);
+        if (u8len > 1) {
+            out.resize((size_t)(u8len - 1));
+            WideCharToMultiByte(CP_UTF8, 0, wtxt, -1, out.data(), u8len - 1, nullptr, nullptr);
+        }
+        GlobalUnlock(hData);
+    }
+    CloseClipboard();
+    return out;
+#else
+#if defined(__APPLE__)
+    const char* cmd = "pbpaste 2>/dev/null";
+#else
+    const char* cmd = getenv("WAYLAND_DISPLAY")
+        ? "wl-paste -n 2>/dev/null"
+        : "xclip -selection clipboard -o 2>/dev/null || xsel --clipboard --output 2>/dev/null";
+#endif
+    FILE* fp = popen(cmd, "r");
+    if (!fp) return "";
+    std::string out;
+    char buf[4096];
+    size_t n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        out.append(buf, n);
+        if (out.size() >= 65536) break;
+    }
+    pclose(fp);
+    return out;
+#endif
+}
+
+bool handleMouse(int btn, int col, int row, bool release,
+                 const std::vector<std::string>& livePromptRows,
+                 bool& outNeedRedrawPrompt) {
+    outNeedRedrawPrompt = false;
+    if (!enabled() || !g_ring) return false;
+    int selBot = (!g_ring->atLive() && g_height > 1) ? (g_bottom - 1) : g_bottom;
+    int c = std::max(1, std::min(col, g_cols));
+    int r = std::max(g_top, std::min(row, selBot));
+
+    bool isMotion = (btn & 32) != 0;
+    int baseBtn = btn & 3;
+
+    // Left press
+    if (!release && !isMotion && baseBtn == 0 && btn < 64) {
+        if (row < g_top || row > selBot) {
+            clearSelection(livePromptRows);
+            return true;
+        }
+        auto now = std::chrono::steady_clock::now();
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_sel.lastClickTime).count();
+        if (ms <= 420 && r == g_sel.lastClickRow && std::abs(c - g_sel.lastClickCol) <= 1) {
+            g_sel.clickCount = (g_sel.clickCount % 3) + 1;
+        } else {
+            g_sel.clickCount = 1;
+        }
+        g_sel.lastClickTime = now;
+        g_sel.lastClickRow = r;
+        g_sel.lastClickCol = c;
+
+        if (g_sel.clickCount == 1) {
+            clearSelection(livePromptRows);
+            g_sel.dragging = true;
+            g_sel.active = false;
+            g_sel.anchorRow = r;
+            g_sel.anchorCol = c;
+            g_sel.curRow = r;
+            g_sel.curCol = c;
+            return true;
+        }
+
+        // Double-click = word, triple-click = full row
+        int dummyBot = selBot;
+        auto band = snapshotBandRows(livePromptRows, dummyBot);
+        int idx = r - g_top;
+        if (idx < 0 || idx >= (int)band.size()) return true;
+        auto cells = parseRowCells(band[(size_t)idx]);
+        int n = (int)cells.size();
+        int c1 = 1, c2 = std::max(1, n);
+        if (g_sel.clickCount == 2 && n > 0) {
+            int pos = std::min(c, n) - 1;
+            if (pos >= 0 && cells[(size_t)pos].width == 0 && pos > 0) pos--;
+            bool wantWord = isWordChar(cells[(size_t)pos].utf8);
+            int l = pos, rr = pos;
+            while (l > 0) {
+                int p = l - 1;
+                if (cells[(size_t)p].width == 0 && p > 0) p--;
+                if (isWordChar(cells[(size_t)p].utf8) != wantWord) break;
+                l = p;
+            }
+            while (rr + 1 < n) {
+                int nx = rr + 1;
+                if (cells[(size_t)nx].width == 0) { rr = nx; continue; }
+                if (isWordChar(cells[(size_t)nx].utf8) != wantWord) break;
+                rr = nx;
+            }
+            c1 = l + 1;
+            c2 = rr + 1;
+        }
+        g_sel.anchorRow = r; g_sel.anchorCol = c1;
+        g_sel.curRow = r;    g_sel.curCol = c2;
+        g_sel.active = true;
+        g_sel.dragging = false;
+        g_sel.selectedText = buildSelectedPlainText(livePromptRows, r, c1, r, c2);
+        repaintSelectionRows(livePromptRows, r, c1, r, c2, /*drawSel=*/true);
+        if (!g_sel.selectedText.empty()) writeOsClipboard(g_sel.selectedText);
+        return true;
+    }
+
+    // Left drag
+    if (!release && isMotion && baseBtn == 0 && g_sel.dragging) {
+        if (row < g_top && scrollByNoPaint(+1)) {
+            paintCurrent();
+            g_sel.paintedTop = 0; g_sel.paintedBot = 0;
+            g_sel.anchorRow = std::min(selBot, g_sel.anchorRow + 1);
+            r = g_top;
+        } else if (row > selBot && !g_ring->atLive() && scrollByNoPaint(-1)) {
+            paintCurrent();
+            g_sel.paintedTop = 0; g_sel.paintedBot = 0;
+            if (g_ring->atLive()) outNeedRedrawPrompt = true;
+            g_sel.anchorRow = std::max(g_top, g_sel.anchorRow - 1);
+            r = selBot;
+        }
+        g_sel.curRow = r;
+        g_sel.curCol = c;
+        if (g_sel.curRow != g_sel.anchorRow || g_sel.curCol != g_sel.anchorCol) {
+            g_sel.active = true;
+            int r1 = g_sel.anchorRow, c1 = g_sel.anchorCol;
+            int r2 = g_sel.curRow, c2 = g_sel.curCol;
+            if (r1 > r2 || (r1 == r2 && c1 > c2)) { std::swap(r1, r2); std::swap(c1, c2); }
+            g_sel.selectedText = buildSelectedPlainText(livePromptRows, r1, c1, r2, c2);
+            repaintSelectionRows(livePromptRows, r1, c1, r2, c2, /*drawSel=*/true);
+        }
+        return true;
+    }
+
+    // Left release
+    if (release && baseBtn == 0) {
+        if (g_sel.dragging) {
+            g_sel.dragging = false;
+            if (g_sel.active && !g_sel.selectedText.empty()) {
+                writeOsClipboard(g_sel.selectedText);
+            }
+        }
+        return true;
+    }
+
+    return false;
+}
+
 void onResize() {
     if (!enabled() || !g_ring) return;
+    g_sel.active = false;
+    g_sel.dragging = false;
+    g_sel.paintedTop = 0;
+    g_sel.paintedBot = 0;
+    g_sel.selectedText.clear();
     if (!measure()) return;
     g_ring->setViewport(g_cols, g_height);
     // Re-assert mouse reporting (a resize repaint may have reset terminal state)
@@ -317,7 +865,7 @@ void onResize() {
     // owns the terminal -- re-enabling ark's mouse under a full-screen/alt-screen
     // child leaks "<b;x;yM" reports into it as text on resize.
     if (!g_captureActive.load(std::memory_order_relaxed))
-        (void)!write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h", 16);
+        (void)!write(STDOUT_FILENO, kMouseEnableSeq, kMouseEnableLen);
     if (g_ring->atLive()) paintLiveTail();
     else paintRegion();
 }
@@ -505,7 +1053,7 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
     // (e.g. moving the mouse during a long `make`/script dumped "^[[<0;6;19M" into
     // the line). The next prompt's init() re-enables it. Alt-screen children get
     // the same treatment via the EnterAltScreen path below.
-    (void)!write(STDOUT_FILENO, "\x1b[?1000l\x1b[?1006l", 16);
+    (void)!write(STDOUT_FILENO, kMouseDisableSeq, kMouseDisableLen);
     // A captured child owns the terminal (and the mouse) for its whole lifetime:
     // block ark from re-enabling its own mouse reporting or firing DSR under it.
     g_captureActive.store(true, std::memory_order_relaxed);
@@ -533,7 +1081,7 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
             if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &cur) == 0 && cur.ws_row > 0) lastWs = cur;
             int tr = (int)lastWs.ws_row, tc = (int)lastWs.ws_col;
             if (tr <= 0) platform::terminalSize(tr, tc);
-            std::string handoff = "\x1b[?1000l\x1b[?1006l";
+            std::string handoff = kMouseDisableSeq;
             if (tr > 1) {
                 handoff += "\x1b[1;" + std::to_string(tr) + "r\x1b[r"
                            "\x1b[1;1H\x1b[2K\x1b[" + std::to_string(tr) + ";1H\x1b[2K\x1b[1;1H";
@@ -692,7 +1240,7 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
     if (!pty) return -1;
 
     void* savedRaw = platform::enterRawMode();
-    (void)!write(STDOUT_FILENO, "\x1b[?1000l\x1b[?1006l", 16);
+    (void)!write(STDOUT_FILENO, kMouseDisableSeq, kMouseDisableLen);
     g_captureActive.store(true, std::memory_order_relaxed);
 
     scrollback::VtModel vt(g_cols);
@@ -733,7 +1281,7 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
             escCarry.clear();
             int fullR = lastR, fullC = lastC;
             platform::terminalSize(fullR, fullC);
-            std::string handoff = "\x1b[?1000l\x1b[?1006l";
+            std::string handoff = kMouseDisableSeq;
             if (fullR > 1) {
                 handoff += "\x1b[1;" + std::to_string(fullR) + "r\x1b[r"
                            "\x1b[1;1H\x1b[2K\x1b[" + std::to_string(fullR) + ";1H\x1b[2K\x1b[1;1H";

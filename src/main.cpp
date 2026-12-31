@@ -1287,7 +1287,9 @@ int main(int argc, char** argv) {
     // config is loaded (so ARK_BANNER=0 can suppress it) and before the first
     // prompt. The startup chrome paint already left the cursor at row 2, so
     // this fills downward from just under the top bar.
+    scrollback::setCapturing(true);
     printStartupBanner();
+    scrollback::setCapturing(false);
 
     // Kick off the background filesystem index (after config, so the config's
     // ARK_INDEX / ARK_INDEX_ROOTS are honored) unless disabled. It walks the
@@ -1411,19 +1413,34 @@ int main(int argc, char** argv) {
                             [&jobTable] { jobspanel::show(jobTable); }, &state, rprompt, promptRebuilder);
         if (!got) break; // Ctrl-D / EOF
         if (readLineWasCancelled()) {
+            if (scrollback::enabled()) {
+                const char* mode = getenv("ARK_CTRLC");
+                bool append = mode && std::string(mode) == "append";
+                std::string fullLine = prompt + (append ? "^C" : "\n^C");
+                size_t ls = 0;
+                while (ls <= fullLine.size()) {
+                    size_t nl = fullLine.find('\n', ls);
+                    std::string seg = (nl == std::string::npos) ? fullLine.substr(ls) : fullLine.substr(ls, nl - ls);
+                    if (!seg.empty() && seg.back() == '\r') seg.pop_back();
+                    scrollback::record(seg);
+                    if (nl == std::string::npos) break;
+                    ls = nl + 1;
+                }
+            }
             pending.clear();
             continuing = false;
             state.lastStatus = 130;
             continue;
         }
-        // Session mux (ARK_SCROLLBACK=1): record the completed prompt+command
-        // line into the scrollback ring so it survives scroll-back. Store the
-        // command SYNTAX-HIGHLIGHTED (exactly as readLine drew it live), so
-        // scrolling back doesn't strip the colour off the command -- recording the
-        // raw text made every scrolled-back command render plain.
-        if (scrollback::enabled() && !got->empty()) {
+        // Session mux (ARK_SCROLLBACK=1): record every completed prompt+command
+        // line (including empty Enter lines!) into the scrollback ring so the
+        // ring stays 1-to-1 aligned with the visible screen for wheel scroll
+        // and click-drag selection. Store syntax-highlighted text so history
+        // preserves colors.
+        if (scrollback::enabled()) {
             const char* hlOff = getenv("ARK_SYNTAX_HIGHLIGHT");
-            std::string cmdShown = (hlOff && std::string(hlOff) == "0") ? *got : highlightLine(*got);
+            std::string cmdShown = got->empty() ? ""
+                : ((hlOff && std::string(hlOff) == "0") ? *got : highlightLine(*got));
             std::string fullLine = prompt + cmdShown;
             size_t ls = 0;
             while (ls <= fullLine.size()) {
@@ -1568,7 +1585,7 @@ int main(int argc, char** argv) {
             // row still points at the prompt. Anything taller than the screen, a
             // multi-line entry, or a prompt that would no longer fit -> skip the
             // repaint entirely rather than corrupt the scrollback.
-            if (state.lastStatus != 0 && promptRow > 0 &&
+            if (state.lastStatus != 0 && promptRow > 0 && arrowPromptMode(&state) &&
                 pending.find('\n') == std::string::npos &&
                 !(getenv("ARK_EXIT_CODE") && std::string(getenv("ARK_EXIT_CODE")) == "0")) {
                 int rows = 24, cols = 80;

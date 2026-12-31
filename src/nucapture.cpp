@@ -207,7 +207,7 @@ int run(const std::vector<std::string>& argv, char** env) {
     }
 
     platform::leaveRawMode(savedRaw);
-    if (scrollback::enabled()) (void)!write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h", 16);
+    if (scrollback::enabled()) (void)!write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1002h\x1b[?1006h", 24);
 
     if (mode == JSON) {
         std::string j;

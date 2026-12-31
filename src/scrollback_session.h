@@ -79,6 +79,31 @@ void snapToLive();
 // Number of physical rows a Shift+PgUp/PgDn should move (region height).
 int pageRows();
 
+// Tell the scrollback renderer how many rows the active prompt occupies (e.g.
+// 2 for a two-line prompt like Kali/kalix) so paintLiveTail() and scroll guards
+// reserve enough space for the full prompt instead of clipping its top line.
+void setPromptLines(int n);
+
+// True while an interactive mouse text selection is highlighted on screen.
+bool hasSelection();
+
+// Clear any active mouse selection highlight and repaint the affected rows.
+void clearSelection(const std::vector<std::string>& livePromptRows = {});
+
+// Copy the currently highlighted selection to the OS clipboard (+ OSC 52).
+bool copySelection();
+
+// Read UTF-8 text from the OS clipboard (used for right-click paste when mouse
+// reporting is active).
+std::string readClipboardText();
+
+// Handle SGR mouse button/drag/release events for click-drag text selection,
+// double-click word select, triple-click line select, and auto-copy on release.
+// Returns true if the event was handled.
+bool handleMouse(int btn, int col, int row, bool release,
+                 const std::vector<std::string>& livePromptRows,
+                 bool& outNeedRedrawPrompt);
+
 // Handle a terminal resize: re-measure the region from the new size, re-wrap the
 // ring, and repaint the current view (the scrolled-up window if scrolled, else
 // the live tail) so the output survives a SIGWINCH instead of being cleared away
