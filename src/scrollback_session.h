@@ -48,6 +48,10 @@ long record(const std::string& text);
 // back reveals nothing -- matching a real `clear` that also wipes scrollback.
 void clearRing();
 
+// Mark that an uncaptured command wrote directly to the live terminal screen
+// outside g_ring, so live-screen click-drag selection never overwrites those rows.
+void markLiveUncaptured();
+
 // Recolor an already-recorded line in place (e.g. redraw a failed command's
 // prompt line with a red arrow + exit code). `seq` is a value returned by
 // record(). The ring is always updated (so scroll-back shows the change). When

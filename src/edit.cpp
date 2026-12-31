@@ -1978,16 +1978,18 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                         bool isRelease = (final == 'm');
                         int step = 3;
                         if (const char* s = getenv("ARK_SCROLL_STEP")) { int v = atoi(s); if (v >= 1) step = v; }
-                        if (!isRelease && btn == 64) {
+                        int wheelBase = btn & ~28; // ignore Shift/Alt/Ctrl modifier bits on scroll wheel
+                        if (!isRelease && wheelBase == 64) {
                             if (scrollback::hasSelection()) scrollback::clearSelection(buildLivePromptRows());
                             if (scrollback::scrollByNoPaint(+step)) scrollPending = true;
                             continue;
                         }
-                        if (!isRelease && btn == 65) {
+                        if (!isRelease && wheelBase == 65) {
                             if (scrollback::hasSelection()) scrollback::clearSelection(buildLivePromptRows());
                             if (scrollback::scrollByNoPaint(-step)) scrollPending = true;
                             continue;
                         }
+                        if (wheelBase == 66 || wheelBase == 67) continue; // horizontal scroll: ignore cleanly
                         // Right-click release: paste from clipboard (matches Windows Terminal / Sodium UX)
                         if (isRelease && (btn & 3) == 2 && (btn & 32) == 0 && btn < 64) {
                             std::string clip = scrollback::readClipboardText();

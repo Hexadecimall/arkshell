@@ -48,6 +48,7 @@ namespace {
 
 std::unique_ptr<scrollback::Scrollback> g_ring;
 bool g_scrolled = false;   // true while viewing history (offset > 0)
+bool g_liveUncaptured = false; // true after a direct uncaptured child wrote to the live screen
 int g_top = 2, g_bottom = 23, g_height = 22, g_cols = 80;
 int g_promptLines = 1;     // rows reserved for the active prompt (e.g. 2 for 2-line prompts)
 ScrollBarRenderFn g_scrollBarRenderer;
@@ -526,8 +527,18 @@ long record(const std::string& text) {
 
 void clearRing() {
     g_sel = MouseSel{};
+    g_liveUncaptured = false;
     if (!g_ring) return;
     g_ring->clear();
+}
+
+void markLiveUncaptured() {
+    g_liveUncaptured = true;
+    g_sel.active = false;
+    g_sel.dragging = false;
+    g_sel.paintedTop = 0;
+    g_sel.paintedBot = 0;
+    g_sel.selectedText.clear();
 }
 
 namespace {
@@ -557,6 +568,7 @@ void recordOutput(const char* data, size_t n) {
 // down cleared the region and lost everything that was on screen.
 void paintLiveTail() {
     if (!g_ring) return;
+    g_liveUncaptured = false;
     int reserve = std::max(1, g_promptLines);
     int maxContent = g_height > reserve ? g_height - reserve : 1;   // reserve rows for the active prompt
     // Show the tail of the ring, but only as many rows as there actually is
@@ -769,6 +781,9 @@ bool handleMouse(int btn, int col, int row, bool release,
                  bool& outNeedRedrawPrompt) {
     outNeedRedrawPrompt = false;
     if (!enabled() || !g_ring) return false;
+    // Never paint g_ring over live screen rows after an uncaptured command
+    // wrote directly to the terminal -- doing so would erase its output!
+    if (g_liveUncaptured && g_ring->atLive()) return false;
     int selBot = (!g_ring->atLive() && g_height > 1) ? (g_bottom - 1) : g_bottom;
     int c = std::max(1, std::min(col, g_cols));
     int r = std::max(g_top, std::min(row, selBot));
@@ -932,6 +947,37 @@ void eraseSuspendedJob(int id) {
 // escape sequence that was split across a read() boundary so it can be completed
 // on the next chunk; the caller must flush any trailing carry when the child
 // exits (a dangling partial escape is written as-is).
+// Strip any stray in-flight SGR mouse reports (`\x1b[<btn;col;rowM` / `m`) from
+// stdin before forwarding to a non-mouse child (e.g. momentum trackpad scroll
+// ticks arriving right as `cargo build` starts). Never called when the child
+// entered alt-screen or enabled its own mouse tracking.
+std::string stripStraySgrMouse(const char* data, size_t len) {
+    std::string out;
+    out.reserve(len);
+    size_t i = 0;
+    while (i < len) {
+        if (data[i] == '\x1b' && i + 2 < len && data[i + 1] == '[' && data[i + 2] == '<') {
+            size_t j = i + 3;
+            while (j < len && ((data[j] >= '0' && data[j] <= '9') || data[j] == ';')) j++;
+            if (j < len && (data[j] == 'M' || data[j] == 'm')) {
+                i = j + 1;
+                continue;
+            }
+        }
+        out += data[i++];
+    }
+    return out;
+}
+
+bool chunkEnablesMouse(const char* data, size_t len) {
+    if (!data || len < 7) return false;
+    std::string s(data, len);
+    return s.find("\x1b[?1000h") != std::string::npos ||
+           s.find("\x1b[?1002h") != std::string::npos ||
+           s.find("\x1b[?1003h") != std::string::npos ||
+           s.find("\x1b[?1006h") != std::string::npos;
+}
+
 std::string clampScrollRegion(const char* data, size_t n, std::string& carry,
                               int top, int bottom) {
     std::string in;
@@ -1090,7 +1136,7 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
     // block ark from re-enabling its own mouse reporting or firing DSR under it.
     g_captureActive.store(true, std::memory_order_relaxed);
     scrollback::VtModel vt(g_cols);
-    bool alt = false, stopped = false, childExited = false, stdinEof = false, sawCtrlC = false;
+    bool alt = false, childMouse = false, stopped = false, childExited = false, stdinEof = false, sawCtrlC = false;
     int status = 0;
     char buf[8192];
     std::string escCarry;   // partial escape sequence split across a read() (see clampScrollRegion)
@@ -1098,6 +1144,7 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
     ioctl(STDOUT_FILENO, TIOCGWINSZ, &lastWs);
 
     auto processMasterChunk = [&](const char* data, size_t len) {
+        if (chunkEnablesMouse(data, len)) childMouse = true;
         scrollback::VtEvent ev = vt.feed(data, len);
         bool enteringAlt = (ev == scrollback::VtEvent::EnterAltScreen && !alt);
         bool enteringFull = (!alt && !enteringAlt && looksLikeMainScreenTui(data, len));
@@ -1202,7 +1249,12 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
                 (void)!write(STDOUT_FILENO, kCancelMsg, sizeof(kCancelMsg) - 1);
                 continue;
             }
-            (void)!write(master, buf, (size_t)n);
+            if (!alt && !childMouse) {
+                std::string filtered = stripStraySgrMouse(buf, (size_t)n);
+                if (!filtered.empty()) (void)!write(master, filtered.data(), filtered.size());
+            } else {
+                (void)!write(master, buf, (size_t)n);
+            }
         }
     }
 
@@ -1246,21 +1298,102 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
 // Windows Terminal: ?9001h/l (win32-input-mode), ?1004h/l (focus events), and
 // when not in alt-screen, ConPTY's boilerplate initial full-screen clear ESC[2J
 // which would otherwise wipe Ark's pinned chrome bars.
-static std::string sanitizeWinConptyChunk(const char* data, size_t len, bool inAlt) {
-    std::string s(data, len);
+// Translate Windows ConPTY non-alt-screen output into stream-relative lines so
+// ConPTY's virtual-screen cursor positioning (\x1b[H, \x1b[1;1H, \x1b[row;colH,
+// \x1b[row d) NEVER jumps onto Ark's pinned Row 1 (top bar) or Row N (bottom bar),
+// AND so VtModel sees genuine \r\n line breaks for every line in scrollback.
+static std::string normalizeWinConptyStream(const char* data, size_t len, bool inAlt,
+                                            int& conptyRow, int maxRows, bool& sawFirstText) {
+    std::string raw(data, len);
     auto eraseAll = [&](const char* seq) {
         size_t slen = std::strlen(seq);
         size_t pos = 0;
-        while ((pos = s.find(seq, pos)) != std::string::npos) s.erase(pos, slen);
+        while ((pos = raw.find(seq, pos)) != std::string::npos) raw.erase(pos, slen);
     };
     eraseAll("\x1b[?9001h");
     eraseAll("\x1b[?9001l");
     eraseAll("\x1b[?1004h");
     eraseAll("\x1b[?1004l");
-    if (!inAlt) {
-        eraseAll("\x1b[2J");
+    if (inAlt) return raw;
+
+    std::string out;
+    out.reserve(raw.size() + 64);
+    for (size_t i = 0; i < raw.size(); ) {
+        if (raw[i] == '\x1b' && i + 1 < raw.size() && raw[i + 1] == '[') {
+            size_t j = i + 2;
+            while (j < raw.size() && ((unsigned char)raw[j] < 0x40 || (unsigned char)raw[j] > 0x7E)) j++;
+            if (j < raw.size()) {
+                char fin = raw[j];
+                std::string params = raw.substr(i + 2, j - (i + 2));
+                if (fin == 'J' && (params == "2" || params == "3")) {
+                    // Drop ConPTY full-screen clears so pinned bars & prior scroll stay intact
+                    i = j + 1;
+                    continue;
+                }
+                if (fin == 'H' || fin == 'f') {
+                    int row = 1, col = 1;
+                    if (!params.empty()) {
+                        size_t sc = params.find(';');
+                        if (sc == std::string::npos) {
+                            row = std::max(1, std::atoi(params.c_str()));
+                        } else {
+                            if (sc > 0) row = std::max(1, std::atoi(params.substr(0, sc).c_str()));
+                            if (sc + 1 < params.size()) col = std::max(1, std::atoi(params.substr(sc + 1).c_str()));
+                        }
+                    }
+                    if (!sawFirstText && row == 1) {
+                        // ConPTY initial startup home ESC[H / ESC[1;1H -> stay at prompt line
+                        conptyRow = 1;
+                        if (col > 1) out += "\x1b[" + std::to_string(col) + "G";
+                        else out += '\r';
+                    } else if (row > conptyRow) {
+                        int nlCount = std::min(row - conptyRow, std::max(1, maxRows));
+                        for (int k = 0; k < nlCount; k++) out += "\r\n";
+                        if (col > 1) out += "\x1b[" + std::to_string(col) + "G";
+                        conptyRow = row;
+                    } else if (row == conptyRow) {
+                        if (col > 1) out += "\x1b[" + std::to_string(col) + "G";
+                        else out += '\r';
+                    } else {
+                        // Upward jump inside ConPTY (e.g. progress rewrite): keep inside band
+                        int up = conptyRow - row;
+                        if (up <= 4) {
+                            out += "\x1b[" + std::to_string(up) + "A";
+                            conptyRow = row;
+                        }
+                        if (col > 1) out += "\x1b[" + std::to_string(col) + "G";
+                        else out += '\r';
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                if (fin == 'd') {
+                    int row = params.empty() ? 1 : std::max(1, std::atoi(params.c_str()));
+                    if (row > conptyRow) {
+                        int nlCount = std::min(row - conptyRow, std::max(1, maxRows));
+                        for (int k = 0; k < nlCount; k++) out += "\r\n";
+                        conptyRow = row;
+                    } else if (row < conptyRow && conptyRow - row <= 4) {
+                        out += "\x1b[" + std::to_string(conptyRow - row) + "A";
+                        conptyRow = row;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                out.append(raw, i, j - i + 1);
+                i = j + 1;
+                continue;
+            }
+        }
+        char ch = raw[i++];
+        if (ch == '\n') {
+            if (conptyRow < maxRows) conptyRow++;
+        } else if ((unsigned char)ch >= 0x20) {
+            sawFirstText = true;
+        }
+        out += ch;
     }
-    return s;
+    return out;
 }
 
 int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
@@ -1283,6 +1416,7 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
 
     scrollback::VtModel vt(g_cols);
     bool alt = false;
+    bool childMouse = false;
     int status = 0;
     char buf[8192];
     std::string escCarry;
@@ -1291,30 +1425,26 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
     int ctrlCPresses = 0;
     auto firstCtrlCTime = std::chrono::steady_clock::now();
     bool killedByCtrlC = false;
-    size_t chunkIndex = 0;
+    int conptyRow = 1;
+    bool sawFirstText = false;
 
     auto processChunk = [&](const char* data, size_t len) {
-        scrollback::VtEvent ev = vt.feed(data, len);
-        bool enteringAlt = (ev == scrollback::VtEvent::EnterAltScreen && !alt);
-        // On Windows ConPTY, CreatePseudoConsole emits one boilerplate ESC[2J + ESC[H
-        // handshake on startup (chunkIndex == 0) for ordinary commands. Trigger
-        // full-screen handoff if a chunk enables mouse tracking with 2J, OR on any
-        // subsequent chunk that does a full-screen clear + cursor position/hide.
+        if (chunkEnablesMouse(data, len)) childMouse = true;
+        // Detect alt-screen / full-screen TUI transitions on the raw chunk first.
+        std::string raw(data, len);
+        bool enteringAlt = !alt && (raw.find("\x1b[?1049h") != std::string::npos ||
+                                    raw.find("\x1b[?1047h") != std::string::npos ||
+                                    raw.find("\x1b[?47h") != std::string::npos);
         bool enteringFull = false;
-        if (!alt && !enteringAlt && data && len >= 6) {
-            std::string raw(data, len);
+        if (!alt && !enteringAlt && len >= 6) {
             bool hasClear = raw.find("\x1b[2J") != std::string::npos ||
                             raw.find("\x1b[H\x1b[J") != std::string::npos ||
                             raw.find("\x1b[1;1H\x1b[J") != std::string::npos;
             bool hasMouse = raw.find("\x1b[?1000h") != std::string::npos ||
                             raw.find("\x1b[?1002h") != std::string::npos ||
                             raw.find("\x1b[?1003h") != std::string::npos;
-            bool hasTuiHome = raw.find("\x1b[H") != std::string::npos ||
-                              raw.find("\x1b[1;1H") != std::string::npos ||
-                              raw.find("\x1b[?25l") != std::string::npos;
-            enteringFull = hasClear && (hasMouse || (chunkIndex > 0 && hasTuiHome));
+            enteringFull = hasClear && hasMouse;
         }
-        chunkIndex++;
         if (enteringAlt || enteringFull) {
             alt = true;
             escCarry.clear();
@@ -1333,7 +1463,8 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
                 platform::ptyResize(pty, fullR, fullC);
             }
         }
-        std::string clean = sanitizeWinConptyChunk(data, len, alt);
+        std::string clean = normalizeWinConptyStream(data, len, alt, conptyRow, lastR, sawFirstText);
+        scrollback::VtEvent ev = vt.feed(clean.data(), clean.size());
         if (alt) {
             if (!clean.empty()) (void)!write(STDOUT_FILENO, clean.data(), clean.size());
         } else {
@@ -1343,6 +1474,8 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
         }
         if (ev == scrollback::VtEvent::LeaveAltScreen && alt) {
             alt = false;
+            conptyRow = 1;
+            sawFirstText = false;
             std::string re = "\0337\x1b[" + std::to_string(g_top) + ";" +
                              std::to_string(g_bottom) + "r\0338";
             (void)!write(STDOUT_FILENO, re.data(), re.size());
@@ -1372,6 +1505,7 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
             if (n <= 0) break;
         }
 
+        std::string winInBuf;
         while (arkinput::available(0)) {
             char ch = 0;
             if (arkinput::readRawTimed(ch, 0) == 1) {
@@ -1386,10 +1520,18 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
                         break;
                     }
                 } else {
-                    platform::ptyWrite(pty, &ch, 1);
+                    winInBuf += ch;
                 }
             } else {
                 break;
+            }
+        }
+        if (!winInBuf.empty() && !killedByCtrlC) {
+            if (!alt && !childMouse) {
+                std::string filtered = stripStraySgrMouse(winInBuf.data(), winInBuf.size());
+                if (!filtered.empty()) platform::ptyWrite(pty, filtered.data(), filtered.size());
+            } else {
+                platform::ptyWrite(pty, winInBuf.data(), winInBuf.size());
             }
         }
         if (killedByCtrlC) break;

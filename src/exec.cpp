@@ -2167,12 +2167,44 @@ static int runCommand(Node* cmd, ShellState& state) {
     // normal path, so nobody has to bisect the five clauses by hand again.
     bool jobCtl = canControlTty(state);
     bool ownTtyOut = jobCtl && isatty(STDOUT_FILENO);
+    // Allow plain 2>&1 / >&2 fd-dups through the PTY capture path too (a PTY
+    // already merges stdout & stderr onto the same slave tty).
+    bool redirsSafeForPty = true;
+    for (const auto& rd : cmd->redirects) {
+        bool isDupStderrToStdout = (rd.kind == Redirect::Kind::DupFd && rd.fd == 2 && rd.dupFd == 1);
+        bool isDupStdoutToStderr = (rd.kind == Redirect::Kind::DupFd && rd.fd == 1 && rd.dupFd == 2);
+        if (!isDupStderrToStdout && !isDupStdoutToStderr) { redirsSafeForPty = false; break; }
+    }
+    // Interpreters & subshells (python3, node, bash, sh) are only interactive
+    // when invoked with no script arguments (as REPLs). Non-interactive script
+    // invocations like `python3 build.py` or `bash build.sh` capture cleanly!
+    auto isInteractiveInvocation = [&]() -> bool {
+        if (!nucapture::isInteractiveCommand(argv[0])) return false;
+        if (argv.size() <= 1) return true;
+        std::string b = argv[0];
+        auto sl = b.find_last_of("/\\");
+        if (sl != std::string::npos) b = b.substr(sl + 1);
+#ifdef _WIN32
+        for (char& c : b) c = (char)std::tolower((unsigned char)c);
+        if (b.size() > 4 && b.compare(b.size() - 4, 4, ".exe") == 0) b.resize(b.size() - 4);
+#endif
+        if (b == "ping") return false;
+        if (b == "python" || b == "python3" || b == "node" || b == "deno" || b == "bun" ||
+            b == "bash" || b == "sh" || b == "zsh" || b == "fish") {
+            for (size_t i = 1; i < argv.size(); i++) {
+                if (argv[i] == "-i" || argv[i] == "--interactive") return true;
+            }
+            return false;
+        }
+        return true;
+    };
+    bool isInteractInv = isInteractiveInvocation();
     {
         bool gEnabled  = scrollback::enabled();
-        bool gNoRedir  = cmd->redirects.empty();
+        bool gNoRedir  = redirsSafeForPty;
         bool gOwnTty   = ownTtyOut;
         bool gExists   = commandExists(argv[0]);
-        bool gInteract = nucapture::isInteractiveCommand(argv[0]);
+        bool gInteract = isInteractInv;
         arkScrollDebug("CAPTURE GATE  cmd='%s'  enabled=%d noredir=%d owntty=%d exists=%d interactive=%d",
                        argv[0].c_str(), (int)gEnabled, (int)gNoRedir, (int)gOwnTty, (int)gExists, (int)gInteract);
     }
@@ -2192,10 +2224,10 @@ static int runCommand(Node* cmd, ShellState& state) {
         if (b == "winget" || b == "scoop" || b == "choco") skipWinConpty = true;
     }
 #endif
-    if (!skipWinConpty && scrollback::enabled() && state.jobs && cmd->redirects.empty()
+    if (!skipWinConpty && scrollback::enabled() && state.jobs && redirsSafeForPty
         && ownTtyOut
         && commandExists(argv[0])
-        && !nucapture::isInteractiveCommand(argv[0])) {
+        && !isInteractInv) {
         std::cout.flush(); fflush(stdout);
         arkScrollDebug("CAPTURED PATH  cmd='%s' -> runForeground (region kept, bars pinned)", argv[0].c_str());
         int st = scrollback::runForeground(argv, *state.jobs);
@@ -2237,8 +2269,10 @@ static int runCommand(Node* cmd, ShellState& state) {
     bool keepPinned = chromeOn && !interactive;
     if (!keepPinned && ownTtyOut && commandExists(argv[0]))
         releaseScrollRegionForChild();
-    if (scrollback::enabled() && ownTtyOut)
-        std::cout << "\x1b[?1000l\x1b[?1006l" << std::flush;
+    if (scrollback::enabled() && ownTtyOut) {
+        disableMouseReporting();
+        scrollback::markLiveUncaptured();
+    }
 
     std::cout.flush();
     std::cerr.flush();
@@ -2348,8 +2382,10 @@ static int runCommand(Node* cmd, ShellState& state) {
     // foreground command runs emits "<b;x;yM" SGR reports that leak as raw text
     // and into the child's stdin -- same fix as scrollback::relay does for the
     // captured path. Only when WE own the tty (not a `cmd &` background wrapper).
-    if (scrollback::enabled() && ownTtyOut)
-        std::cout << "\x1b[?1000l\x1b[?1006l" << std::flush;
+    if (scrollback::enabled() && ownTtyOut) {
+        disableMouseReporting();
+        scrollback::markLiveUncaptured();
+    }
 
     // Flush buffered stdout/stderr before spawning an external child so piped
     // builtin output always precedes external command output in exact order.

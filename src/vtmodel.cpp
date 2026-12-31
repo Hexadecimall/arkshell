@@ -107,23 +107,47 @@ VtEvent VtModel::feed(const char* data, size_t n) {
             std::string esc(1, (char)ch);
             char finalByte = 0;
             bool isCsi = false;
+            std::string csiParams;
             i++;
             if (i < n && data[i] == '[') {
                 isCsi = true;
                 esc += '['; i++;
-                while (i < n && !((unsigned char)data[i] >= 0x40 && (unsigned char)data[i] <= 0x7e)) esc += data[i++];
+                while (i < n && !((unsigned char)data[i] >= 0x40 && (unsigned char)data[i] <= 0x7e)) {
+                    csiParams += data[i];
+                    esc += data[i++];
+                }
                 if (i < n) { finalByte = data[i]; esc += data[i]; }   // final byte; loop i++ advances past it
+            } else if (i < n && (data[i] == ']' || data[i] == 'P' || data[i] == 'X' || data[i] == '^' || data[i] == '_')) {
+                // Consume entire OSC / DCS / APC string through BEL (\x07) or ST (\x1b\\)
+                // so sequences like cargo's OSC 9;4 progress bar never leak as text.
+                i++;
+                while (i < n) {
+                    if (data[i] == '\x07') break;
+                    if (data[i] == '\x1b' && i + 1 < n && data[i + 1] == '\\') { i++; break; }
+                    i++;
+                }
+                continue;
             } else if (i < n) {
                 esc += data[i];
             }
+            // Handle CSI K (Erase in Line) so in-place progress bars (`cargo`,
+            // `npm`, `brew`) erase old characters instead of leaving ghost tails.
+            if (isCsi && finalByte == 'K') {
+                int mode = csiParams.empty() ? 0 : std::atoi(csiParams.c_str());
+                if (mode == 0) {
+                    if (col_ < (int)cells_.size()) cells_.resize((size_t)col_);
+                } else if (mode == 1) {
+                    int lim = col_ < (int)cells_.size() ? col_ + 1 : (int)cells_.size();
+                    for (int k = 0; k < lim; k++) { cells_[k].set = false; cells_[k].glyph = ' '; }
+                } else if (mode == 2) {
+                    cells_.clear();
+                }
+                continue;
+            }
             // ONLY keep SGR (CSI ... 'm') -- color/style is safe to store and
             // replay at any cursor position. Cursor-movement, erase, and mode
-            // sequences (H/f/J/K, ?...h/l, etc.) are DROPPED: a program that
-            // redraws in place (powerstat, progress bars, non-alt-screen TUIs)
-            // would otherwise get its \x1b[H / \x1b[K captured into the ring,
-            // and repainting that line at an absolute row moves the cursor and
-            // scrambles the scrollback view ("tangled output"). We paint our
-            // own positioning; captured lines must be pure text + color.
+            // sequences (H/f/J, ?...h/l, etc.) are DROPPED so captured lines stay
+            // pure text + color.
             if (isCsi && finalByte == 'm') pendingSgr_ += esc;
             continue;
         }

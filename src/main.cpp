@@ -1096,13 +1096,19 @@ int main(int argc, char** argv) {
         reassertChrome(state.cwd, findGitBranch(state.cwd), sessionSeconds(), getHwStats());
     };
     auto doReassertChromePreExec = [&]() {
-        if (!chromeIsEnabled()) return;
-        RawMode guard;
-        reassertChrome(state.cwd, findGitBranch(state.cwd), sessionSeconds(), getHwStats());
-        if (chromeConsumeResizeRepaint() && scrollback::enabled()) {
-            scrollback::onResize();
+        if (chromeIsEnabled()) {
+            RawMode guard;
+            reassertChrome(state.cwd, findGitBranch(state.cwd), sessionSeconds(), getHwStats());
+            if (chromeConsumeResizeRepaint() && scrollback::enabled()) {
+                scrollback::onResize();
+            }
+            (void)chromeConsumeResizeInPlace();
         }
-        (void)chromeConsumeResizeInPlace();
+        // ALWAYS disable Ark's prompt mouse reporting (?1000h?1002h?1006h) right
+        // before ANY command runs (simple, &&, pipeline, function, redirect, or
+        // PowerShell) so scrolling/clicking during a command NEVER leaks
+        // `^[[<64;...M` escape garbage into child output like `cargo build`!
+        if (isatty(STDOUT_FILENO)) disableMouseReporting();
     };
     auto doReassertChromeStartup = [&]() {
         if (!chromeIsEnabled()) return;
@@ -1165,16 +1171,16 @@ int main(int argc, char** argv) {
                 const char* c = getenv("ARK_CHROME");
                 bool hadChrome = !(c && std::string(c) == "0");
                 if (hadChrome) {
-                    const char* s = "\x1b[r\x1b[?1000l\x1b[?1006l\x1b[2J\x1b[H";
+                    const char* s = "\x1b[r\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[2J\x1b[H";
                     (void)!write(STDOUT_FILENO, s, std::strlen(s));
                 } else {
-                    const char* s = "\x1b[?1000l\x1b[?1006l";
+                    const char* s = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l";
                     (void)!write(STDOUT_FILENO, s, std::strlen(s));
                 }
                 return;
             }
             if (getenv("ARK_CLEAR_ON_EXIT") && std::string(getenv("ARK_CLEAR_ON_EXIT")) == "0") return;
-            const char* s = "\x1b[r\x1b[?1000l\x1b[?1006l\x1b[3J\x1b[2J\x1b[H";
+            const char* s = "\x1b[r\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[3J\x1b[2J\x1b[H";
             (void)!write(STDOUT_FILENO, s, std::strlen(s));
         }
     });

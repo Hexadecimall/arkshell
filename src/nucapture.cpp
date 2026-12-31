@@ -142,7 +142,7 @@ int run(const std::vector<std::string>& argv, char** env) {
     if (!pty) return -1;
 
     void* savedRaw = platform::enterRawMode();
-    (void)!write(STDOUT_FILENO, "\x1b[?1000l\x1b[?1006l", 16);
+    (void)!write(STDOUT_FILENO, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l", 32);
 
     enum { DECIDING, JSON, PASS } mode = DECIDING;
     std::string buf;
@@ -283,7 +283,7 @@ int run(const std::vector<std::string>& argv, char** env) {
     // child -- an Ink-style MAIN-screen TUI (which never emits ?1049h, so the
     // alt-screen handoff below never fires) sees them as garbage. Re-enabled on
     // exit so the wheel still scrolls ark's scroll-back at the next prompt.
-    (void)!write(STDOUT_FILENO, "\x1b[?1000l\x1b[?1006l", 16);
+    (void)!write(STDOUT_FILENO, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l", 32);
 
     // Output policy: DECIDING until we see the first non-whitespace byte; if it
     // is '{' or '[' we buffer the whole stream as a JSON candidate, otherwise we
@@ -364,7 +364,7 @@ int run(const std::vector<std::string>& argv, char** env) {
     // Child is gone; restore ark's own SGR mouse reporting ONLY when owned
     // scrollback is actually enabled (never leak mouse reporting when off).
     if (scrollback::enabled())
-        (void)!write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h", 16);
+        (void)!write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1002h\x1b[?1006h", 24);
 
     // Flush whatever we were holding.
     if (mode == JSON) {
