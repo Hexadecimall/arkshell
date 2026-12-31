@@ -302,10 +302,28 @@ struct Stream {
     }
 };
 
+struct InitCtx {
+    std::string arkVersion;
+    std::string cwd;
+    std::string configDir;
+    std::string dataDir;
+    int rows = 24;
+    int cols = 80;
+    bool interactive = false;
+};
+
 struct CommandCtx {
     std::string name;
     std::string cwd;
     std::vector<std::string> argv;
+    std::string stdinText;
+    std::string dataDir;
+    int rows = 24;
+    int cols = 80;
+    int lastStatus = 0;
+    long long lastDurationMs = 0;
+    bool stdinIsTty = true;
+    bool stdoutIsTty = true;
     Stream stream;
 };
 
@@ -362,6 +380,10 @@ class Response {
     json::Value o_ = json::Value::object();
     json::Value setEnv_ = json::Value::object();
     json::Value unsetEnv_ = json::Value::array();
+    json::Value setUvar_ = json::Value::object();
+    json::Value unsetUvar_ = json::Value::array();
+    json::Value setAlias_ = json::Value::object();
+    json::Value unsetAlias_ = json::Value::array();
     json::Value chrome_ = json::Value::object();
     std::string out_, err_;
     int status_ = 0;
@@ -378,6 +400,16 @@ public:
     Response& status(int c) { status_ = c; return *this; }
     Response& setEnv(const std::string& k, const std::string& v) { setEnv_.set(k, json::Value::str(v)); return *this; }
     Response& unsetEnv(const std::string& k) { unsetEnv_.arr.push_back(json::Value::str(k)); return *this; }
+    Response& setUvar(const std::string& k, const std::string& v) { setUvar_.set(k, json::Value::str(v)); return *this; }
+    Response& unsetUvar(const std::string& k) { unsetUvar_.arr.push_back(json::Value::str(k)); return *this; }
+    Response& setAlias(const std::string& k, const std::string& v) { setAlias_.set(k, json::Value::str(v)); return *this; }
+    Response& unsetAlias(const std::string& k) { unsetAlias_.arr.push_back(json::Value::str(k)); return *this; }
+    Response& runInteractive(const std::vector<std::string>& argv) {
+        json::Value arr = json::Value::array();
+        for (const auto& a : argv) arr.arr.push_back(json::Value::str(a));
+        o_.set("run_interactive", std::move(arr));
+        return *this;
+    }
     Response& chdir(const std::string& d) { o_.set("chdir", json::Value::str(d)); return *this; }
     Response& chrome(const std::string& id, const std::string& t) { chrome_.set(id, json::Value::str(t)); return *this; }
     Response& eval(const std::string& code) { o_.set("eval", json::Value::str(code)); return *this; }
@@ -396,6 +428,10 @@ public:
         if (!err_.empty()) r.set("stderr", json::Value::str(err_));
         if (!setEnv_.obj.empty()) r.set("set_env", setEnv_);
         if (!unsetEnv_.arr.empty()) r.set("unset_env", unsetEnv_);
+        if (!setUvar_.obj.empty()) r.set("set_uvar", setUvar_);
+        if (!unsetUvar_.arr.empty()) r.set("unset_uvar", unsetUvar_);
+        if (!setAlias_.obj.empty()) r.set("set_alias", setAlias_);
+        if (!unsetAlias_.arr.empty()) r.set("unset_alias", unsetAlias_);
         if (!chrome_.obj.empty()) r.set("chrome", chrome_);
         return r;
     }
@@ -416,6 +452,7 @@ class Plugin {
     std::vector<Kb> kbs_;
     std::vector<std::pair<std::string, std::string>> hl_;
     std::vector<Pill> pills_;
+    std::function<void(const InitCtx&)> onInit_;
 
     static std::vector<std::string> strList(const json::Value* v) {
         std::vector<std::string> out;
@@ -516,6 +553,10 @@ public:
         pills_.push_back(Pill{std::move(slot), std::move(id), std::move(text), std::move(color)});
         return *this;
     }
+    Plugin& onInit(std::function<void(const InitCtx&)> fn) {
+        onInit_ = std::move(fn);
+        return *this;
+    }
 
     int run() {
         std::string line;
@@ -530,12 +571,33 @@ public:
 
             json::Value result = json::Value::object();
             if (method == "init") {
+                if (onInit_) {
+                    InitCtx ic;
+                    if (p) {
+                        if (auto* v = p->get("ark_version")) ic.arkVersion = v->asStr();
+                        if (auto* v = p->get("cwd")) ic.cwd = v->asStr();
+                        if (auto* v = p->get("config_dir")) ic.configDir = v->asStr();
+                        if (auto* v = p->get("data_dir")) ic.dataDir = v->asStr();
+                        if (auto* v = p->get("rows")) ic.rows = (int)v->asInt(24);
+                        if (auto* v = p->get("cols")) ic.cols = (int)v->asInt(80);
+                        if (auto* v = p->get("interactive")) ic.interactive = (v->type == json::Value::Type::Bool && v->b);
+                    }
+                    onInit_(ic);
+                }
                 result = buildInit();
             } else if (method == "exec") {
                 CommandCtx ctx;
                 if (p) {
                     if (auto* v = p->get("name")) ctx.name = v->asStr();
                     if (auto* v = p->get("cwd")) ctx.cwd = v->asStr();
+                    if (auto* v = p->get("stdin")) ctx.stdinText = v->asStr();
+                    if (auto* v = p->get("data_dir")) ctx.dataDir = v->asStr();
+                    if (auto* v = p->get("rows")) ctx.rows = (int)v->asInt(24);
+                    if (auto* v = p->get("cols")) ctx.cols = (int)v->asInt(80);
+                    if (auto* v = p->get("last_status")) ctx.lastStatus = (int)v->asInt(0);
+                    if (auto* v = p->get("last_duration_ms")) ctx.lastDurationMs = v->asInt(0);
+                    if (auto* v = p->get("stdin_is_tty")) ctx.stdinIsTty = (v->type == json::Value::Type::Bool ? v->b : true);
+                    if (auto* v = p->get("stdout_is_tty")) ctx.stdoutIsTty = (v->type == json::Value::Type::Bool ? v->b : true);
                     ctx.argv = strList(p->get("argv"));
                 }
                 bool found = false;

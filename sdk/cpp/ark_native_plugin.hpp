@@ -9,7 +9,7 @@
 // Example:
 //   #include "ark_native_plugin.hpp"
 //
-//   ARK_DEFINE_NATIVE_PLUGIN("my-cpp", "0.1.0", "Fast native C++ plugin", [](ark::native::Plugin& p) {
+//   ARK_DEFINE_NATIVE_PLUGIN("my-cpp", "0.8.0", "Fast native C++ plugin", [](ark::native::Plugin& p) {
 //       p.command("cpp-hi", "Greet from C++", [](ark::native::Context& ctx, const std::vector<std::string>& args) {
 //           std::string who = args.size() > 1 ? args[1] : "ark";
 //           ctx.writeStdout("Hello from native C++, " + who + "!\n");
@@ -19,6 +19,7 @@
 //
 
 #include "ark_plugin_abi.h"
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <string>
@@ -38,11 +39,18 @@ struct CompleteResult {
     bool suppressFiles = false;
 };
 
+struct HistoryEntry {
+    std::string line;
+    std::string cwd;
+};
+
 class Context {
     const ArkHostApi* host_;
     ArkContext* raw_;
 public:
     Context(const ArkHostApi* h, ArkContext* c) : host_(h), raw_(c) {}
+
+    const char* arkVersion() const { return (host_ && host_->ark_version) ? host_->ark_version : ""; }
 
     void writeStdout(std::string_view s) const {
         if (host_ && host_->write_stdout) host_->write_stdout(raw_, s.data(), s.size());
@@ -74,6 +82,103 @@ public:
     }
     int eval(const std::string& arkCode) const {
         return (host_ && host_->eval_ark) ? host_->eval_ark(raw_, arkCode.c_str()) : -1;
+    }
+
+    // ── ABI v1.2+ extended capabilities ─────────────────────────────────────
+    std::pair<int, std::string> evalCapture(const std::string& arkCode) const {
+        if (!ARK_HOST_HAS(host_, eval_capture)) return {-1, ""};
+        char* out = nullptr;
+        size_t len = 0;
+        int rc = host_->eval_capture(raw_, arkCode.c_str(), &out, &len);
+        std::string text;
+        if (out) {
+            text.assign(out, len);
+            if (ARK_HOST_HAS(host_, free_string)) host_->free_string(out);
+        }
+        return {rc, std::move(text)};
+    }
+
+    std::string readStdin(size_t maxBytes = 4u * 1024u * 1024u) const {
+        if (!ARK_HOST_HAS(host_, read_stdin)) return "";
+        std::string out;
+        char buf[8192];
+        while (out.size() < maxBytes) {
+            size_t want = sizeof(buf);
+            if (maxBytes - out.size() < want) want = maxBytes - out.size();
+            long n = host_->read_stdin(raw_, buf, want);
+            if (n <= 0) break;
+            out.append(buf, (size_t)n);
+        }
+        return out;
+    }
+    bool stdinIsTty() const {
+        return ARK_HOST_HAS(host_, stdin_is_tty) ? (host_->stdin_is_tty(raw_) != 0) : true;
+    }
+    bool stdoutIsTty() const {
+        return ARK_HOST_HAS(host_, stdout_is_tty) ? (host_->stdout_is_tty(raw_) != 0) : true;
+    }
+
+    int runProgram(const std::vector<std::string>& argv, bool interactive = false) const {
+        if (!ARK_HOST_HAS(host_, run_program) || argv.empty()) return -1;
+        std::vector<const char*> cargv;
+        cargv.reserve(argv.size());
+        for (const auto& a : argv) cargv.push_back(a.c_str());
+        return host_->run_program(raw_, (int)cargv.size(), cargv.data(), interactive ? 1 : 0);
+    }
+    int runInteractive(const std::vector<std::string>& argv) const {
+        return runProgram(argv, true);
+    }
+
+    std::pair<int, int> terminalSize() const {
+        int r = 24, c = 80;
+        if (ARK_HOST_HAS(host_, get_terminal_size)) host_->get_terminal_size(raw_, &r, &c);
+        return {r, c};
+    }
+    int lastStatus() const {
+        return ARK_HOST_HAS(host_, get_last_status) ? host_->get_last_status(raw_) : 0;
+    }
+    long lastDurationMs() const {
+        return ARK_HOST_HAS(host_, get_last_duration_ms) ? host_->get_last_duration_ms(raw_) : 0;
+    }
+    std::string configDir() const {
+        if (!ARK_HOST_HAS(host_, get_config_dir)) return "";
+        const char* p = host_->get_config_dir(raw_);
+        return p ? std::string(p) : "";
+    }
+    std::string pluginDataDir(const std::string& pluginName) const {
+        if (!ARK_HOST_HAS(host_, get_plugin_data_dir)) return "";
+        const char* p = host_->get_plugin_data_dir(raw_, pluginName.c_str());
+        return p ? std::string(p) : "";
+    }
+
+    std::string uvar(const std::string& name) const {
+        if (!ARK_HOST_HAS(host_, get_uvar)) return "";
+        const char* v = host_->get_uvar(raw_, name.c_str());
+        return v ? std::string(v) : "";
+    }
+    bool setUvar(const std::string& name, const std::string& value) const {
+        return ARK_HOST_HAS(host_, set_uvar) && host_->set_uvar(raw_, name.c_str(), value.c_str()) == 0;
+    }
+    bool unsetUvar(const std::string& name) const {
+        return ARK_HOST_HAS(host_, unset_uvar) && host_->unset_uvar(raw_, name.c_str()) == 0;
+    }
+
+    bool setAlias(const std::string& name, const std::string& value) const {
+        return ARK_HOST_HAS(host_, set_alias) && host_->set_alias(raw_, name.c_str(), value.c_str()) == 0;
+    }
+    bool unsetAlias(const std::string& name) const {
+        return ARK_HOST_HAS(host_, unset_alias) && host_->unset_alias(raw_, name.c_str()) == 0;
+    }
+
+    std::vector<HistoryEntry> history(size_t maxEntries = 100) const {
+        std::vector<HistoryEntry> out;
+        if (!ARK_HOST_HAS(host_, for_each_history)) return out;
+        auto cb = [](const char* line, const char* cwd, void* ud) {
+            auto* vec = static_cast<std::vector<HistoryEntry>*>(ud);
+            vec->push_back(HistoryEntry{line ? line : "", cwd ? cwd : ""});
+        };
+        host_->for_each_history(raw_, maxEntries, cb, &out);
+        return out;
     }
 
     void addChromePill(const std::string& slot, const std::string& id,

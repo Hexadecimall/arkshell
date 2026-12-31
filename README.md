@@ -161,7 +161,7 @@ ark --syntax-bash=1 --syntax-zsh=0 --syntax-fish=0 --syntax-pwsh=0
 
 ## Interactive Superpowers
 
-- **Context-aware autosuggestions** — Fish-style dim ghost text sourced from shared history, files, and plugin providers (matches from the current directory take priority). Press `→` to accept one word, or `Tab` / `Ctrl-F` to accept the full line.
+- **Context-aware autosuggestions** — Fish-style dim ghost text sourced from shared history, live `man` / `--help` / PowerShell-cmdlet flag scrapers (background-warmed as you type a command), programmable subcommands, files, and plugin providers (matches from the current directory take priority). Press `→` to accept one word, or `Tab` / `Ctrl-F` to accept the full line.
 - **Live syntax highlighting & command validation** — Commands, builtins, functions, aliases, flags, strings, globs, redirections, and variables are colored as you type. Unknown commands flash red immediately — before you hit Enter — on macOS, Linux, and Windows.
 - **Multi-engine Tab completion** — Combines:
   - Native `.ark` completions & Bash `complete` / `compgen`
@@ -206,14 +206,32 @@ ark --full-custom=1 --custom-config=~/.config/ark/kali-shell.zsh
 
 ---
 
-## Plugin Platform & SDKs
+## Plugin Platform & Integrated Rust / C++ Toolchain
 
-Ark has a full multi-tier plugin architecture. Every plugin type can register **custom commands**, **streaming live output**, **structured Nushell tables**, **shell env/cwd mutations**, **shell hooks** (`precmd`, `preexec`, `chpwd`, `zshexit`), **custom Tab completions**, **live keybindings with line-editor buffer/cursor control**, **live syntax highlight rules**, **ghost-text providers**, and **custom status-bar pills**.
+Ark ships a **self-contained, embedded C/C++ and Rust plugin platform** right inside the binary — no separate SDK download or repo checkout required. Build anything from a 20-line utility to a multi-crate Rust workspace or full native C++20 extension directly from the Ark prompt:
+
+```sh
+# Scaffold a full Rust or C++ project wired to Ark's embedded SDK
+ark-plugin new my-app --rust           # Rust JSON-RPC 2.0 crate (add any crates.io deps!)
+ark-plugin new my-fast --rust-native   # Rust native in-process cdylib (.dylib/.so/.dll)
+ark-plugin new my-cpp --cpp            # C++20 native in-process shared library
+ark-plugin new my-rpc --cpp-rpc        # C++20 JSON-RPC 2.0 executable
+ark-plugin new my-c --c                # Pure C11 native shared library
+
+# Build, live hot-reload (even on Windows .dll!), and install for startup
+ark-plugin build my-app --load         # compile + load live into this session
+ark-plugin build my-app --install      # compile + install into native-plugins/ or rpc-plugins/
+ark-plugin rebuild my-app              # recompile + hot-reload live without restarting Ark
+ark-plugin load ./quick_plugin.cpp     # instant compile (mtime-cached) & load a single .cpp/.c file
+ark-plugin sdk                         # print or sync (~/.config/ark/sdk) embedded SDK headers & crate
+```
+
+Every plugin (Rust RPC, Rust `cdylib`, C/C++ native, C/C++ RPC) can register **custom commands**, **piped stdin handling** (`cat data | my-plugin`), **streaming live output**, **structured Nushell tables**, **in-shell `eval_capture`**, **interactive full-screen TUI handoff** (`run_interactive`), **shell env / cwd / alias / universal-variable (`uvar`) mutations**, **command history inspection**, **persistent per-plugin data directories**, **shell hooks** (`precmd`, `preexec`, `postexec`, `chpwd`, `command_not_found`, `exit`, `ghost_provider`), **custom Tab completions**, **live keybindings with line-editor buffer/cursor control**, **live syntax highlight rules**, and **custom status-bar pills**.
 
 | Plugin Kind | Format | Auto-Load Folder | Best For |
 |---|---|---|---|
-| **Native In-Process (C / C++)** | `.dylib` / `.so` / `.dll` (C ABI v1) | `~/.config/ark/native-plugins/` | Nanosecond latency, direct in-process hooks/highlighters/commands (`sdk/cpp/ark_plugin_abi.h`, `sdk/cpp/ark_native_plugin.hpp`) |
-| **JSON-RPC 2.0 (Rust / C++ / Go / Zig / Python)** | Standalone executable | `~/.config/ark/rpc-plugins/` | Full ecosystem access (`crates.io`, `serde`, `git2`, `tokio`, `reqwest`), crash-isolated, works even on static musl builds |
+| **Native In-Process (Rust `cdylib` / C / C++)** | `.dylib` / `.so` / `.dll` (C ABI v1.2) | `~/.config/ark/native-plugins/` | Nanosecond latency, direct `eval_capture`, history, TUI handoff, shadow-copied live hot-reload |
+| **JSON-RPC 2.0 (Rust / C++ / Go / Zig / Python)** | Standalone executable | `~/.config/ark/rpc-plugins/` | Giant multi-crate Rust apps (`tokio`, `serde`, `git2`, `ratatui`, `rusqlite`), crash-isolated, works on static musl |
 | **Shell Plugins** | `.ark`, `.zsh`, `.bash`, `.fish`, `.ps1` (or Fisher/OMZ dirs) | `~/.config/ark/conf.d/` & `plugins.list` | Existing Zsh / Oh My Zsh / Bash / Fish / PowerShell plugins |
 
 Manage plugins live from the prompt:
@@ -221,66 +239,67 @@ Manage plugins live from the prompt:
 ```sh
 ark-plugin status                          # show active syntax modes & plugin counts
 ark-plugin list                            # list loaded script, native, and RPC plugins
-ark-plugin load ./my_plugin.dylib          # load native C/C++, RPC binary, or shell plugin
-ark-plugin info my_plugin                  # inspect version, ABI, commands, hooks, keybinds
-ark-plugin unload my_plugin                # cleanly unload & unregister commands/hooks
-ark-plugin install https://github.com/...  # clone & enable a plugin repo
+ark-plugin load ./my_plugin                # load .dylib/.so/.dll, RPC bin, .cpp/.c, project dir, or script
+ark-plugin info my_plugin                  # inspect version, ABI, commands, hooks, completions
+ark-plugin rebuild my_plugin               # rebuild from source & hot-reload live
+ark-plugin unload my_plugin                # cleanly unload & unregister commands/hooks/keybinds/pills
+ark-plugin install https://github.com/...  # clone, auto-build (if Rust/C++), install & load live
 ```
 
-### Write a Rust plugin (`sdk/rust/ark-plugin-sdk`)
+### Rust Plugin Example (`ark-plugin-sdk` — JSON-RPC 2.0 or Native `cdylib`)
 
-Zero external dependencies in the SDK itself — pull in any crate from crates.io you want:
+Zero external dependencies in the SDK itself — add any crates from crates.io right in `Cargo.toml`:
 
 ```rust
-use ark_plugin_sdk::{CommandResult, CompletionItem, Plugin, Table};
+use ark_plugin_sdk::json::JsonValue;
+use ark_plugin_sdk::{CompleteResponse, Completion, Plugin, Response};
 
 fn main() {
     Plugin::builder("hello-rust", "0.8.0")
         .description("Example Rust plugin for Ark")
-        .command("hello-rust", "Greet or render a table", |ctx| {
-            if ctx.args.first().map(|s| s.as_str()) == Some("table") {
-                let tbl = Table::new(&["crate", "mode"])
-                    .row(&["ark-plugin-sdk", "JSON-RPC 2.0"]);
-                return CommandResult::table(tbl);
+        .command("hello-rust", |ctx| {
+            if ctx.args().first().map(String::as_str) == Some("table") {
+                let mut row = JsonValue::object();
+                row.set("crate", JsonValue::from("ark-plugin-sdk"));
+                row.set("data_dir", JsonValue::from(ctx.data_dir()));
+                return Response::table(JsonValue::array(vec![row]));
             }
-            ctx.stream_stdout("streaming live from Rust...\n");
-            CommandResult::ok(format!("hello from {}!\n", ctx.cwd))
+            ctx.stream.stdout("streaming live from Rust...\n");
+            Response::text(format!("hello from {}! (stdin={}B)\n", ctx.cwd(), ctx.stdin().len()))
         })
-        .completer("hello-rust", |_ctx| vec![
-            CompletionItem::new("table").desc("Render a Nushell-style table"),
-        ])
-        .chrome_pill("rust-pill", || Some("🦀 rust".into()))
+        .completer("hello-rust", |_ctx| {
+            CompleteResponse::items(vec![Completion::new("table", "Render a Nu-style table")])
+                .suppress_files(true)
+        })
+        .chrome_pill("top", "rust-pill", "rust", "cyan")
         .run();
 }
 ```
 
-See [sdk/rust/ark-plugin-sdk/README.md](sdk/rust/ark-plugin-sdk/README.md) and [demo_plugin.rs](sdk/rust/ark-plugin-sdk/examples/demo_plugin.rs).
+Or build a **native in-process Rust `cdylib`** (`.dylib` / `.so` / `.dll`) with `ark-plugin new my-fast --rust-native` using `ark_plugin_sdk::export_native_plugin!`. See [sdk/rust/ark-plugin-sdk/README.md](sdk/rust/ark-plugin-sdk/README.md) and [demo_plugin.rs](sdk/rust/ark-plugin-sdk/examples/demo_plugin.rs).
 
-### Write a Native In-Process C++ plugin (`sdk/cpp/ark_native_plugin.hpp`)
+### Native In-Process C++20 Plugin Example (`ark_native_plugin.hpp`)
 
 ```cpp
 #include "ark_native_plugin.hpp"
 
 ARK_DEFINE_NATIVE_PLUGIN("hello-cpp", "0.8.0", "In-process C++20 Ark plugin", [](ark::native::Plugin& p) {
-    p.command("hello-cpp", "Say hi in-process", [](ark::native::Context& ctx) {
-        ctx.stdoutPrint("fast native C++ in " + ctx.cwd() + "\n");
+    p.command("hello-cpp", "Say hi in-process", [](ark::native::Context& ctx, const std::vector<std::string>&) {
+        auto [rc, out] = ctx.evalCapture("echo from-ark");
+        ctx.writeStdout("fast native C++ in " + ctx.cwd() + " (eval rc=" + std::to_string(rc) + "): " + out);
         return 0;
     });
-    p.completer("hello-cpp", [](const ark::native::CompleteContext&) {
-        return std::vector<ark::native::CompletionItem>{{"status", "Show status", "flag"}};
-    });
     p.highlightRule("hello-cpp", "bold-cyan");
-    p.chromePill("cpp-pill", []() { return std::string("⚡ C++"); });
-});
+    p.chromePill("top", "cpp-pill", "C++", "cyan");
+})
 ```
 
 ```sh
-clang++ -std=c++20 -O2 -shared -fPIC -Isdk/cpp hello_cpp.cpp -o hello_cpp.dylib
-ark-plugin load ./hello_cpp.dylib
+ark-plugin load ./hello_cpp.cpp      # auto-compiles with embedded SDK + loads live!
 hello-cpp
 ```
 
-Prefer crash isolation or static Linux musl compatibility? Use the single-header JSON-RPC C++20 SDK [`sdk/cpp/ark_plugin.hpp`](sdk/cpp/ark_plugin.hpp). Full build commands for macOS, Linux, and Windows are in [sdk/cpp/README.md](sdk/cpp/README.md).
+Prefer crash isolation or static Linux musl compatibility? Use `ark-plugin new my-rpc --cpp-rpc` ([`sdk/cpp/ark_plugin.hpp`](sdk/cpp/ark_plugin.hpp)). Full reference in [sdk/cpp/README.md](sdk/cpp/README.md).
 
 ---
 

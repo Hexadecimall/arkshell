@@ -1154,6 +1154,56 @@ std::vector<CompletionItem> completeCommandArgs(
         items.insert(items.end(), pres.begin(), pres.end());
     }
 
+    // 1c. Built-in completions for `ark-plugin` dev & management commands
+    if (cmd == "ark-plugin") {
+        auto addIf = [&](const char* text, const char* desc) {
+            std::string t(text);
+            if (curWord.empty() || t.rfind(curWord, 0) == 0) items.push_back({t, desc});
+        };
+        if (wordIdx == 1) {
+            suppressFiles = true;
+            addIf("new",     "Scaffold a new Rust, C++, or C plugin project");
+            addIf("build",   "Build a Rust, C++, or C plugin project (optionally --load/--install)");
+            addIf("rebuild", "Rebuild and hot-reload a plugin live");
+            addIf("sdk",     "Print or sync Ark's embedded C/C++ & Rust SDK");
+            addIf("load",    "Load a plugin (.dylib/.so/.dll, RPC bin, .cpp/.c, project dir, or script)");
+            addIf("unload",  "Unload a running native or JSON-RPC plugin");
+            addIf("reload",  "Hot-reload one plugin or reload startup plugins");
+            addIf("install", "Clone/copy, build (if Rust/C++), and install a plugin");
+            addIf("info",    "Inspect a loaded plugin's commands, hooks, and completions");
+            addIf("list",    "List all loaded plugins");
+            addIf("status",  "Show active syntax modes and plugin summary");
+            addIf("bridge",  "Run a foreign shell bridge snippet");
+        } else if (words.size() >= 2) {
+            const std::string& sub = words[1];
+            if (sub == "new" || sub == "init") {
+                addIf("--rust",        "Rust JSON-RPC 2.0 crate (default; full crates.io support)");
+                addIf("--rust-native", "Rust native in-process cdylib (.dylib/.so/.dll)");
+                addIf("--cpp",         "C++20 native in-process shared library");
+                addIf("--cpp-rpc",     "C++20 JSON-RPC 2.0 executable");
+                addIf("--c",           "C11 native in-process shared library");
+                addIf("--dir",         "Target directory for the new project");
+            } else if (sub == "build") {
+                addIf("--load",    "Hot-load into this Ark session after building");
+                addIf("--install", "Install into native-plugins/ or rpc-plugins/ and load");
+                addIf("--release", "Build optimized release artifact (default)");
+                addIf("--debug",   "Build debug artifact with symbols");
+                addIf("--as",      "Override plugin name");
+            } else if (sub == "rebuild") {
+                addIf("--release", "Rebuild optimized release artifact");
+                addIf("--debug",   "Rebuild debug artifact");
+            } else if (sub == "sdk") {
+                suppressFiles = true;
+                addIf("path",      "Print the synced SDK root directory");
+                addIf("sync",      "Materialize/update the embedded C/C++ & Rust SDK");
+                addIf("cflags",    "Print C++20 compiler include flags (-std=c++20 -I...)");
+                addIf("cpp-path",  "Print the C/C++ headers directory");
+                addIf("rust-path", "Print the ark-plugin-sdk Rust crate path");
+                addIf("--force",   "Force overwrite existing SDK files");
+            }
+        }
+    }
+
     // 2. Session-registered Bash specs (`complete -F/-W/... cmd`)
     bool rlIcase = arkedit::readlineBool("completion-ignore-case", false);
     if (auto bit = g_bashSpecs.find(cmd); bit != g_bashSpecs.end()) {

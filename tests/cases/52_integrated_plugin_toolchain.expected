@@ -1,0 +1,16 @@
+SDK_ABI_OK
+SDK_CPP_NATIVE_OK
+SDK_CPP_RPC_OK
+SDK_RUST_NATIVE_OK
+SDK_CFLAGS_OK
+COMP_NEW_OK
+COMP_RUSTNAT_OK
+hello from native C++ (demo-cpp), world!
+rc=0 out=native-cpp-eval-ok
+CPP_COMP_OK
+hello from native C++ (demo-cpp), reloaded!
+hello from C++ RPC (demo-rpc), rpcworld!
+hello from C (demo-c), cworld!
+UV=uv_ok DD_OK=1
+alias_ok
+PIPED=hello-pipe

@@ -133,6 +133,7 @@ const char* arkDefaultConfig() {
 # export ARK_SYNTAX_PWSH=auto       # auto = detect PowerShell syntax; 1 = always PowerShell (cmdlets, `$env:`, pipelines)
 # export ARK_PLUGINS=1              # auto-load conf.d/*, native-plugins/* (.dylib/.so/.dll), & plugins.list
 # export ARK_RPC_PLUGINS=1          # external JSON-RPC 2.0 plugins in ~/.config/ark/rpc-plugins/
+# export ARK_SDK_DIR="$HOME/.config/ark/sdk"  # where `ark-plugin sdk/new/build` materializes the C/C++ & Rust SDKs
 
 # --- ADVANCED / PERFORMANCE --------------------------------------------------
 # export ARK_DSR_MS=60             # cursor-position query timeout, ms (lower = snappier)

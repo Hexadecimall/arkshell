@@ -13,12 +13,14 @@
 #include <cstring>
 #include <ctime>
 #include <chrono>
+#include <condition_variable>
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
 #include <mutex>
 #include <sys/stat.h>
 #include <csignal>
+#include <thread>
 #include <unordered_set>
 #ifndef _WIN32
 #include <pthread.h>
@@ -432,7 +434,9 @@ std::string suggestCommand(const std::string& typo) {
 // ── Man-Page / --help / PowerShell Cmdlet Flag Completion ──────────────────
 namespace {
 std::mutex g_manMu;
+std::condition_variable g_manCv;
 std::unordered_map<std::string, std::vector<ManFlag>> g_manCache;
+std::unordered_set<std::string> g_manPending;
 
 std::string toLowerFlagStr(std::string s) {
     for (char& c : s) c = (char)std::tolower((unsigned char)c);
@@ -1098,16 +1102,49 @@ std::string brewFormulaFor(const std::string& cmd, const std::string& brew) {
     return "";
 }
 
+void warmupManFlagsAsync(const std::string& cmd, const std::string& subcmd) {
+    if (cmd.empty()) return;
+    if (const char* off = getenv("ARK_MANPAGE_COMPLETE"); off && std::string(off) == "0") return;
+    if (!isValidDocToken(cmd)) return;
+    if (!subcmd.empty() && !isValidDocToken(subcmd)) return;
+    std::string key = subcmd.empty() ? cmd : (cmd + " " + subcmd);
+    {
+        std::lock_guard<std::mutex> lk(g_manMu);
+        if (g_manCache.count(key) || g_manPending.count(key)) return;
+        g_manPending.insert(key);
+    }
+    std::thread([cmd, subcmd, key]() {
+        auto parsed = parseManFlagsWithDesc(cmd, subcmd);
+        {
+            std::lock_guard<std::mutex> lk(g_manMu);
+            g_manCache[key] = std::move(parsed);
+            g_manPending.erase(key);
+        }
+        g_manCv.notify_all();
+    }).detach();
+}
+
 std::vector<ManFlag> manPageFlagsWithDesc(const std::string& cmd,
                                           const std::string& prefix,
                                           const std::string& subcmd) {
     auto lookupCached = [&](const std::string& c, const std::string& sc) -> std::vector<ManFlag> {
         std::string key = sc.empty() ? c : (c + " " + sc);
-        std::lock_guard<std::mutex> lk(g_manMu);
-        auto it = g_manCache.find(key);
-        if (it != g_manCache.end()) return it->second;
+        {
+            std::unique_lock<std::mutex> lk(g_manMu);
+            g_manCv.wait(lk, [&]() {
+                return g_manCache.count(key) != 0 || g_manPending.count(key) == 0;
+            });
+            auto it = g_manCache.find(key);
+            if (it != g_manCache.end()) return it->second;
+            g_manPending.insert(key);
+        }
         auto parsed = parseManFlagsWithDesc(c, sc);
-        g_manCache[key] = parsed;
+        {
+            std::lock_guard<std::mutex> lk(g_manMu);
+            g_manCache[key] = parsed;
+            g_manPending.erase(key);
+        }
+        g_manCv.notify_all();
         return parsed;
     };
 

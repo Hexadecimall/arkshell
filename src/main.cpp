@@ -8,6 +8,7 @@
 #include "hooks.h"
 #include "jobspanel.h"
 #include "plugins.h"
+#include "plugin_dev.h"
 #include "scrollback_session.h"
 #include "exec.h"
 #include "expand.h"
@@ -565,9 +566,11 @@ static int setupConfigDir() {
         if (!f) { std::cerr << "ark --setup: cannot write " << hist << "\n"; return 1; }
         wroteHist = true;
     }
+    bool sdkOk = arkplugindev::ensureSdkSynced(false);
     std::cout << "ark: config ready at " << dir << "\n"
               << "  ark.config  " << (wroteCfg  ? "created (every feature listed, none enabled)" : "kept existing") << "\n"
-              << "  .history    " << (wroteHist ? "created (empty)" : "kept existing") << "\n";
+              << "  .history    " << (wroteHist ? "created (empty)" : "kept existing") << "\n"
+              << "  sdk/        " << (sdkOk ? ("ready at " + arkplugindev::sdkRoot() + " (C/C++ & Rust)") : "sync failed") << "\n";
     return 0;
 }
 
@@ -832,8 +835,8 @@ int main(int argc, char** argv) {
                 "                       --plugins=0|1                 --rpc-plugins=0|1\n"
                 "                       --completions-dir=~/my-comp   --completion-dirs=d1:d2\n"
                 "                       --scrollback=0    --banner=0    --scroll-step=1\n\n"
-                "Plugins: `ark-plugin list|load|unload|info|install|status`\n"
-                "         (Ark/Bash/Zsh/Fish/PowerShell scripts, native C/C++ .dylib/.so/.dll, Rust/C++ JSON-RPC)\n"
+                "Plugins: `ark-plugin new|build|rebuild|sdk|load|unload|info|install|list|status`\n"
+                "         (Rust RPC & native cdylib, C/C++ native .dylib/.so/.dll & RPC, shell plugins)\n"
                 "Completions: `ark-completions dirs|list|which|set-dir|add-dir|external|sync`\n"
                 "Config:  $CONFIG (default ~/.config/ark/ark.config; run `ark-config` to edit)\n"
                 "More:    every knob is an ARK_* env var; the config file lists them all.\n";

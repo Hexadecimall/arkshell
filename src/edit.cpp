@@ -10,6 +10,7 @@
 #include "exec.h"
 #include "highlight.h"
 #include "input.h"
+#include "pwsh_compat.h"
 #include "win_compat.h"
 #include <regex>
 #include <unordered_map>
@@ -398,14 +399,138 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             std::string prov = arkedit::queryGhostProviders(buf, cursor, *state);
             if (!prov.empty()) return prov;
         }
-        // No history match -> fall back to a filesystem/command completion, but
-        // ONLY when there's a single candidate that EXTENDS the typed word
-        // (ghost text is an append; a cross-directory replacement like
-        // ~/bin/foo can't be shown this way -- that stays Tab's job). This is
-        // what makes ghost text work for files and commands, not just history.
+        // Extract active command segment tokens (after last | ; && ||) for
+        // man-page / --help / PowerShell-cmdlet flag & subcommand ghost text.
+        auto extractActiveCmd = [&]() -> std::pair<std::string, std::vector<std::string>> {
+            size_t segStart = 0;
+            bool inS = false, inD = false;
+            for (size_t i = 0; i < cursor && i < buf.size(); i++) {
+                char c = buf[i];
+                if (c == '\\' && !inS && i + 1 < cursor) { i++; continue; }
+                if (c == '\'' && !inD) inS = !inS;
+                else if (c == '"' && !inS) inD = !inD;
+                else if (!inS && !inD) {
+                    if (c == ';' || c == '\n') segStart = i + 1;
+                    else if (c == '|' || c == '&') segStart = i + 1;
+                }
+            }
+            std::vector<std::string> toks;
+            size_t p = segStart;
+            while (p < cursor) {
+                while (p < cursor && (buf[p] == ' ' || buf[p] == '\t')) p++;
+                if (p >= cursor) break;
+                size_t st = p;
+                bool qs = false, qd = false;
+                while (p < cursor) {
+                    char c = buf[p];
+                    if (c == '\\' && !qs && p + 1 < cursor) { p += 2; continue; }
+                    if (c == '\'' && !qd) qs = !qs;
+                    else if (c == '"' && !qs) qd = !qd;
+                    else if (!qs && !qd && (c == ' ' || c == '\t')) break;
+                    p++;
+                }
+                toks.push_back(buf.substr(st, p - st));
+            }
+            // Strip leading VAR=val env assignments
+            size_t firstIdx = 0;
+            while (firstIdx < toks.size()) {
+                const auto& t = toks[firstIdx];
+                size_t eq = t.find('=');
+                if (eq != std::string::npos && eq > 0 && t[0] != '-' &&
+                    t.find('/') == std::string::npos && t.find('\\') == std::string::npos) {
+                    firstIdx++;
+                } else break;
+            }
+            if (firstIdx >= toks.size()) return {"", {}};
+            std::vector<std::string> out(toks.begin() + (ptrdiff_t)firstIdx, toks.end());
+            return {out[0], std::move(out)};
+        };
+
         auto [wordStart, word] = wordUnderCursor(buf, cursor);
+        bool cmdPos = isCommandPosition(buf, wordStart);
+
+        // Background-warm man/--help flag cache as soon as the user finishes typing
+        // a command (and optional subcommand) followed by whitespace, so typing `-`
+        // renders ghost-text flag suggestions instantaneously with zero lag.
+        if (!cmdPos && cursor > 0 && (buf[cursor - 1] == ' ' || buf[cursor - 1] == '\t')) {
+            auto [cmdName, cwords] = extractActiveCmd();
+            if (!cmdName.empty() && (!isValidCommand || isValidCommand(cmdName))) {
+                std::string subcmd;
+                if (cwords.size() >= 2 && !cwords[1].empty() && cwords[1][0] != '-') subcmd = cwords[1];
+                warmupManFlagsAsync(cmdName, subcmd);
+            }
+        }
+
+        // Live man-page / --help / PowerShell-cmdlet / programmable flag ghost text!
+        // Fires once at least one flag character follows `-`/`--` (so bare `-` / `--`
+        // + Tab still lists every flag while `--co`, `-rec`, `git commit --am`,
+        // `ark-plugin new foo --rust-` render dim ghost text immediately).
+        const char* mpOff = getenv("ARK_MANPAGE_COMPLETE");
+        bool manOn = !(mpOff && std::string(mpOff) == "0");
+        size_t dashLen = 0;
+        while (dashLen < word.size() && word[dashLen] == '-') dashLen++;
+        if (!cmdPos && dashLen > 0 && dashLen < word.size()) {
+            auto [cmdName, cwords] = extractActiveCmd();
+            if (!cmdName.empty() && (!isValidCommand || isValidCommand(cmdName))) {
+                std::string subcmd;
+                if (cwords.size() >= 3 && !cwords[1].empty() && cwords[1][0] != '-') subcmd = cwords[1];
+                bool icase = arkcompat::pwshEnabled() &&
+                             (arkpwsh::isNativeCmdlet(cmdName) || arkpwsh::looksLikeCmdletOrDotNet(cmdName));
+                std::string bestFlag;
+                auto considerFlag = [&](const std::string& cand) {
+                    if (cand.size() <= word.size()) return;
+                    bool match = true;
+                    if (icase) {
+                        for (size_t k = 0; k < word.size(); k++) {
+                            if (std::tolower((unsigned char)cand[k]) != std::tolower((unsigned char)word[k])) {
+                                match = false; break;
+                            }
+                        }
+                    } else {
+                        match = (cand.compare(0, word.size(), word) == 0);
+                    }
+                    if (!match) return;
+                    if (bestFlag.empty() || cand.size() < bestFlag.size() ||
+                        (cand.size() == bestFlag.size() && cand < bestFlag)) {
+                        bestFlag = cand;
+                    }
+                };
+                if (manOn) {
+                    for (const auto& mf : manPageFlagsWithDesc(cmdName, word, subcmd)) {
+                        considerFlag(mf.flag);
+                    }
+                }
+                if (bestFlag.empty() && state && !cwords.empty()) {
+                    bool sf = false;
+                    auto compItems = arkcomplete::completeCommandArgs(
+                        cmdName, cwords, cwords.size() - 1, word, *state, sf);
+                    for (const auto& ci : compItems) considerFlag(ci.text);
+                }
+                if (!bestFlag.empty()) return bestFlag.substr(word.size());
+            }
+        }
+
+        // No history or flag match -> fall back to programmable subcommand or
+        // filesystem/command completion when there's a unique extending candidate
+        // (ghost text is an append; ambiguous or cross-dir replacements stay Tab's job).
         if (word.size() >= 2) {
-            bool cmdPos = isCommandPosition(buf, wordStart);
+            if (!cmdPos && state) {
+                auto [cmdName, cwords] = extractActiveCmd();
+                if (!cmdName.empty() && !cwords.empty()) {
+                    bool sf = false;
+                    auto compItems = arkcomplete::completeCommandArgs(
+                        cmdName, cwords, cwords.size() - 1, word, *state, sf);
+                    std::string only;
+                    int extending = 0;
+                    for (const auto& ci : compItems) {
+                        if (ci.text.size() > word.size() && ci.text.compare(0, word.size(), word) == 0) {
+                            only = ci.text;
+                            extending++;
+                        }
+                    }
+                    if (extending == 1) return only.substr(word.size());
+                }
+            }
             auto cands = cmdPos ? completeCommand(word) : completePath(word);
             std::string only;
             int extending = 0;

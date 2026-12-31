@@ -71,3 +71,6 @@ std::vector<ManFlag> manPageFlagsWithDesc(const std::string& cmd,
                                           const std::string& prefix,
                                           const std::string& subcmd = "");
 std::vector<std::string> manPageFlags(const std::string& cmd, const std::string& prefix);
+// Pre-warm the man/--help flag cache for (cmd, subcmd) in the background so
+// live ghost-text flag autosuggestions appear with zero typing lag.
+void warmupManFlagsAsync(const std::string& cmd, const std::string& subcmd = "");

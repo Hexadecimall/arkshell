@@ -1,70 +1,64 @@
 # `ark-plugin-sdk` (Rust)
 
-Zero-dependency Rust SDK for building crash-isolated **JSON-RPC 2.0** plugins for **Ark Shell** (macOS, Linux, and Windows). Because the SDK has zero external dependencies of its own, you can freely bring any crates from crates.io (`serde`, `git2`, `tokio`, `reqwest`, `rusqlite`, `ratatui`, etc.) into your plugin.
+Zero-dependency Rust SDK embedded directly inside **Ark Shell** (macOS, Linux, and Windows). Supports **both**:
+
+1. **Crash-isolated JSON-RPC 2.0 executables** (`ark-plugin new my-app --rust`) — ideal for large multi-crate tools (`serde`, `tokio`, `git2`, `ratatui`, `rusqlite`, `reqwest`, etc.).
+2. **Native in-process `cdylib` shared libraries** (`ark-plugin new my-fast --rust-native`) — compiles to `.dylib` / `.so` / `.dll` via `ark_plugin_sdk::native` & `export_native_plugin!` for nanosecond calls and direct `eval_capture`, history, `uvar`, and interactive TUI handoff.
 
 ## Capabilities
 
-- **Custom shell commands** with parsed args, stdin, cwd, env, and exit codes
-- **Live streaming output** (`ctx.stream_stdout` / `ctx.stream_stderr`) while a command is still running
-- **Structured Nushell-style tables** (`CommandResult::table(...)`) and typed JSON values
-- **Shell state mutations** (`set_env`, `unset_env`, `set_cwd`, `eval`)
-- **Shell lifecycle hooks** (`precmd`, `preexec`, `chpwd`, `zshexit`)
-- **Custom Tab completions** (with descriptions and kinds)
-- **Live keybindings** with direct line-editor buffer/cursor inspection and mutations
-- **Live syntax highlight rules** & **ghost-text autosuggestion providers**
-- **Custom status-bar pills** (`chrome_pill` + live `ctx.set_chrome_pill`)
+- **Custom shell commands** with args, cwd, **piped stdin**, terminal size, last exit code/duration, and per-plugin persistent `data_dir`
+- **Live streaming output** (`ctx.stream.stdout` / `ctx.stream.stderr`) while a command runs
+- **Structured Nushell-style tables** (`Response::table(...)` / `ctx.print_json_table(...)`)
+- **Shell state mutations**: `set_env`/`unset_env`, `set_uvar`/`unset_uvar`, `set_alias`/`unset_alias`, `chdir`, `eval`, `eval_capture` (native)
+- **Full-screen TUI / program handoff**: `Response::run_interactive(...)` / `ctx.run_interactive(...)`
+- **Shell lifecycle hooks** (`precmd`, `preexec`, `postexec`, `chpwd`, `command_not_found`, `exit`, `ghost_provider`)
+- **Custom Tab completions**, **live keybindings** with editor buffer/cursor mutations, **syntax highlight rules**, and **status-bar pills**
 
-## Quick Start
+## Fastest Way to Start (Inside Ark)
 
-Add `ark-plugin-sdk` to your plugin's `Cargo.toml`:
-
-```toml
-[dependencies]
-ark-plugin-sdk = { path = "/path/to/arkshell/sdk/rust/ark-plugin-sdk" }
-```
-
-Write `src/main.rs`:
-
-```rust
-use ark_plugin_sdk::{CommandResult, CompletionItem, Plugin, Table};
-
-fn main() {
-    Plugin::builder("my-plugin", "0.8.0")
-        .description("Example Rust plugin for Ark Shell")
-        .command("hello-ark", "Greet or render a structured table", |ctx| {
-            if ctx.args.first().map(|s| s.as_str()) == Some("table") {
-                let t = Table::new(&["key", "value"])
-                    .row(&["sdk", "ark-plugin-sdk"])
-                    .row(&["cwd", &ctx.cwd]);
-                return CommandResult::table(t);
-            }
-            ctx.stream_stdout("working...\n");
-            CommandResult::ok(format!("hello {}!\n", ctx.args.join(" ")))
-        })
-        .completer("hello-ark", |_ctx| vec![
-            CompletionItem::new("table").desc("Render a Nushell-style table"),
-        ])
-        .chrome_pill("my-pill", || Some("🦀 ready".into()))
-        .run();
-}
-```
-
-## Build, Test & Load
+Ark embeds this entire crate — you don't even need a clone of the Ark repo:
 
 ```sh
-# Run SDK unit tests
-cargo test --manifest-path sdk/rust/ark-plugin-sdk/Cargo.toml
-
-# Build and run the full bundled example (commands, streaming, tables, completions, Alt-R keybind)
-cargo build --release --example demo_plugin --manifest-path sdk/rust/ark-plugin-sdk/Cargo.toml
-ark-plugin load ./target/release/examples/demo_plugin
-rust-demo table
-ark-plugin info rust-demo
-ark-plugin unload rust-demo
+# Create a new Rust JSON-RPC plugin (or pass --rust-native for an in-process cdylib)
+ark-plugin new my-tool --rust
+ark-plugin build my-tool --load        # compile + load live into this shell
+ark-plugin build my-tool --install     # install to ~/.config/ark/rpc-plugins/ (or native-plugins/)
+ark-plugin rebuild my-tool             # recompile + hot-reload live without restarting Ark
 ```
 
-To **auto-load** your compiled plugin on every Ark startup, copy the executable into:
+To inspect or sync the embedded SDK path manually:
 
-```text
-~/.config/ark/rpc-plugins/
+```sh
+ark-plugin sdk rust-path               # prints ~/.config/ark/sdk/rust/ark-plugin-sdk
+ark-plugin sdk sync --force            # re-sync embedded SDK files
+```
+
+## Example: Native In-Process Rust (`cdylib`)
+
+```rust
+use ark_plugin_sdk::native::{CompleteResult, Completion};
+
+ark_plugin_sdk::export_native_plugin!(
+    "my-fast",
+    "0.8.0",
+    "Fast in-process Rust plugin",
+    |p| {
+        p.command("my-fast", "Run native Rust inside Ark", |ctx, args| {
+            let (_rc, out) = ctx.eval_capture("echo hello-from-ark");
+            ctx.write_stdout(format!("cwd={} eval={out}", ctx.cwd()));
+            0
+        });
+        p.completer("my-fast", |_ctx, _cmd, _words, _idx, _cur| {
+            CompleteResult::items(vec![Completion::new("status", "Show status")])
+                .suppress_files(true)
+        });
+    }
+);
+```
+
+## Testing the SDK Crate
+
+```sh
+cargo test --manifest-path sdk/rust/ark-plugin-sdk/Cargo.toml
 ```

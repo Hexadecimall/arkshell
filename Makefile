@@ -112,7 +112,15 @@ build-linux-$(LINUX_ARCH)/%.o: src/%.cpp
 
 -include $(LINUX_DEP)
 
-.PHONY: clean test unittest check install windows windows-sign linux linux-arm64
+.PHONY: clean test unittest check install windows windows-sign linux linux-arm64 sdk-embed
+
+SDK_SOURCES := sdk/cpp/ark_plugin_abi.h sdk/cpp/ark_native_plugin.hpp sdk/cpp/ark_plugin.hpp \
+               sdk/rust/ark-plugin-sdk/Cargo.toml sdk/rust/ark-plugin-sdk/src/lib.rs \
+               sdk/rust/ark-plugin-sdk/src/json.rs sdk/rust/ark-plugin-sdk/src/native.rs
+
+sdk-embed: src/sdk_embed.h
+src/sdk_embed.h: $(SDK_SOURCES) tools/gen_sdk_embed.py
+	@if command -v python3 >/dev/null 2>&1; then python3 tools/gen_sdk_embed.py; fi
 clean:
 	rm -rf build build-win build-linux-* $(BIN) ark.exe ark-linux-* pistin pistin.exe pistin-linux-*
 
@@ -136,7 +144,9 @@ install: all
 	@# assh: the "ark over SSH" companion (a plain script, no signing needed).
 	@rm -f $(PREFIX)/bin/assh
 	@cp assh $(PREFIX)/bin/assh && chmod u+rwx,go+rx $(PREFIX)/bin/assh
-	@echo "installed ark -> $(PREFIX)/bin/ark (signed)  +  assh"
+	@# Also install the plugin SDK sources to $(PREFIX)/share/ark/sdk (in addition to the embedded copy inside ark).
+	@rm -rf $(PREFIX)/share/ark/sdk && mkdir -p $(PREFIX)/share/ark/sdk && cp -R sdk/* $(PREFIX)/share/ark/sdk/
+	@echo "installed ark -> $(PREFIX)/bin/ark (signed)  +  assh  +  sdk"
 
 build/brew_suggestions_test: tests/brew_suggestions_test.cpp $(filter-out build/main.o,$(OBJ))
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDLIBS)

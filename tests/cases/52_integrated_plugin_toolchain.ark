@@ -1,0 +1,62 @@
+tmpd=$(mktemp -d /tmp/ark_plugdev_test.XXXXXX)
+export ARK_SDK_DIR="$tmpd/sdk"
+
+# 1. Embedded SDK materialization & flags
+ark-plugin sdk sync >/dev/null
+test -f "$ARK_SDK_DIR/cpp/ark_plugin_abi.h" && echo "SDK_ABI_OK"
+test -f "$ARK_SDK_DIR/cpp/ark_native_plugin.hpp" && echo "SDK_CPP_NATIVE_OK"
+test -f "$ARK_SDK_DIR/cpp/ark_plugin.hpp" && echo "SDK_CPP_RPC_OK"
+test -f "$ARK_SDK_DIR/rust/ark-plugin-sdk/src/native.rs" && echo "SDK_RUST_NATIVE_OK"
+ark-plugin sdk cflags | grep -q -- "-I$ARK_SDK_DIR/cpp" && echo "SDK_CFLAGS_OK"
+
+# 2. Built-in Tab completion for `ark-plugin`
+complete --do-complete='ark-plugin ' | grep -q '^new	' && echo "COMP_NEW_OK"
+complete --do-complete='ark-plugin new ' | grep -q '^--rust-native	' && echo "COMP_RUSTNAT_OK"
+
+# 3. Scaffold, build, load, eval_capture, Tab-complete, hot-rebuild, unload C++ native plugin
+ark-plugin new demo-cpp --cpp --dir "$tmpd/demo-cpp" >/dev/null
+ark-plugin build "$tmpd/demo-cpp" --load >/dev/null
+demo-cpp world
+demo-cpp eval
+complete --do-complete='demo-cpp ' | grep -q '^eval	' && echo "CPP_COMP_OK"
+ark-plugin rebuild demo-cpp >/dev/null
+demo-cpp reloaded
+ark-plugin unload demo-cpp
+
+# 4. Scaffold, build, load C++ JSON-RPC plugin
+ark-plugin new demo-rpc --cpp-rpc --dir "$tmpd/demo-rpc" >/dev/null
+ark-plugin build "$tmpd/demo-rpc" --load >/dev/null
+demo-rpc rpcworld
+ark-plugin unload demo-rpc
+
+# 5. Scaffold, build, load pure C11 native plugin
+ark-plugin new demo-c --c --dir "$tmpd/demo-c" >/dev/null
+ark-plugin build "$tmpd/demo-c" --load >/dev/null
+demo-c cworld
+ark-plugin unload demo-c
+
+# 6. Instant single-file .cpp load + ABI v1.2 features (piped stdin, uvar, alias, data_dir)
+cat > "$tmpd/quick.cpp" << 'CPPEOF'
+#include "ark_native_plugin.hpp"
+ARK_DEFINE_NATIVE_PLUGIN("quick", "0.1.0", "Single-file ABI v1.2 test", [](ark::native::Plugin& p) {
+    p.command("quick-test", "Test ABI v1.2 host APIs", [](ark::native::Context& ctx, const std::vector<std::string>& args) {
+        if (args.size() > 1 && args[1] == "pipe") {
+            std::string s = ctx.readStdin();
+            ctx.writeStdout("PIPED=" + s + "\n");
+            return 0;
+        }
+        ctx.setUvar("ARK_TEST_PLUG_UVAR", "uv_ok");
+        ctx.setAlias("qalias", "echo alias_ok");
+        std::string dd = ctx.pluginDataDir("quick");
+        ctx.writeStdout("UV=" + ctx.uvar("ARK_TEST_PLUG_UVAR") + " DD_OK=" + (dd.find("plugin-data/quick") != std::string::npos ? "1" : "0") + "\n");
+        return 0;
+    });
+})
+CPPEOF
+ark-plugin load "$tmpd/quick.cpp" --as quick
+quick-test
+qalias
+printf 'hello-pipe' | quick-test pipe
+ark-plugin unload quick
+
+rm -rf "$tmpd"

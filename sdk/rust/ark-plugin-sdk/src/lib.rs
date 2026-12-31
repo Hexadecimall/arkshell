@@ -17,6 +17,7 @@
 //! ```
 
 pub mod json;
+pub mod native;
 
 use json::JsonValue;
 use std::collections::HashMap;
@@ -84,11 +85,31 @@ fn emit_notification(method: &str, params: JsonValue) {
     let _ = out.flush();
 }
 
+/// Context passed to `on_init` during the JSON-RPC handshake.
+#[derive(Debug, Clone)]
+pub struct InitCtx {
+    pub ark_version: String,
+    pub cwd: String,
+    pub config_dir: String,
+    pub data_dir: String,
+    pub rows: u16,
+    pub cols: u16,
+    pub interactive: bool,
+}
+
 /// Context passed to command handlers.
 pub struct CommandCtx {
     pub name: String,
     pub cwd: String,
     pub argv: Vec<String>,
+    pub stdin: String,
+    pub data_dir: String,
+    pub rows: u16,
+    pub cols: u16,
+    pub last_status: i32,
+    pub last_duration_ms: i64,
+    pub stdin_is_tty: bool,
+    pub stdout_is_tty: bool,
     pub stream: StreamWriter,
 }
 
@@ -98,6 +119,15 @@ impl CommandCtx {
     }
     pub fn cwd(&self) -> &str {
         &self.cwd
+    }
+    pub fn stdin(&self) -> &str {
+        &self.stdin
+    }
+    pub fn data_dir(&self) -> &str {
+        &self.data_dir
+    }
+    pub fn terminal_size(&self) -> (u16, u16) {
+        (self.rows, self.cols)
     }
 }
 
@@ -197,6 +227,11 @@ pub struct Response {
     table: Option<JsonValue>,
     set_env: Vec<(String, String)>,
     unset_env: Vec<String>,
+    set_uvar: Vec<(String, String)>,
+    unset_uvar: Vec<String>,
+    set_alias: Vec<(String, String)>,
+    unset_alias: Vec<String>,
+    run_interactive: Vec<String>,
     chdir: Option<String>,
     chrome: Vec<(String, String)>,
     chrome_add: Vec<(String, String, String, String)>,
@@ -271,6 +306,36 @@ impl Response {
 
     pub fn unset_env(mut self, key: impl Into<String>) -> Self {
         self.unset_env.push(key.into());
+        self
+    }
+
+    pub fn set_uvar(mut self, key: impl Into<String>, val: impl Into<String>) -> Self {
+        self.set_uvar.push((key.into(), val.into()));
+        self
+    }
+
+    pub fn unset_uvar(mut self, key: impl Into<String>) -> Self {
+        self.unset_uvar.push(key.into());
+        self
+    }
+
+    pub fn set_alias(mut self, name: impl Into<String>, expansion: impl Into<String>) -> Self {
+        self.set_alias.push((name.into(), expansion.into()));
+        self
+    }
+
+    pub fn unset_alias(mut self, name: impl Into<String>) -> Self {
+        self.unset_alias.push(name.into());
+        self
+    }
+
+    /// Hand over the full interactive terminal to an external program or TUI after returning.
+    pub fn run_interactive<I, S>(mut self, argv: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.run_interactive = argv.into_iter().map(Into::into).collect();
         self
     }
 
@@ -377,6 +442,38 @@ impl Response {
             o.set(
                 "unset_env",
                 JsonValue::array(self.unset_env.into_iter().map(JsonValue::from).collect()),
+            );
+        }
+        if !self.set_uvar.is_empty() {
+            let mut m = JsonValue::object();
+            for (k, v) in self.set_uvar {
+                m.set(k, JsonValue::from(v));
+            }
+            o.set("set_uvar", m);
+        }
+        if !self.unset_uvar.is_empty() {
+            o.set(
+                "unset_uvar",
+                JsonValue::array(self.unset_uvar.into_iter().map(JsonValue::from).collect()),
+            );
+        }
+        if !self.set_alias.is_empty() {
+            let mut m = JsonValue::object();
+            for (k, v) in self.set_alias {
+                m.set(k, JsonValue::from(v));
+            }
+            o.set("set_alias", m);
+        }
+        if !self.unset_alias.is_empty() {
+            o.set(
+                "unset_alias",
+                JsonValue::array(self.unset_alias.into_iter().map(JsonValue::from).collect()),
+            );
+        }
+        if !self.run_interactive.is_empty() {
+            o.set(
+                "run_interactive",
+                JsonValue::array(self.run_interactive.into_iter().map(JsonValue::from).collect()),
             );
         }
         if let Some(d) = self.chdir {
@@ -487,6 +584,7 @@ pub struct Plugin {
     keybinds: Vec<KeybindEntry>,
     highlight_rules: Vec<(String, String)>,
     chrome_pills: Vec<PillDecl>,
+    on_init: Option<Box<dyn FnMut(&InitCtx)>>,
 }
 
 impl Plugin {
@@ -504,7 +602,16 @@ impl Plugin {
             keybinds: Vec::new(),
             highlight_rules: Vec::new(),
             chrome_pills: Vec::new(),
+            on_init: None,
         }
+    }
+
+    pub fn on_init<F>(mut self, handler: F) -> Self
+    where
+        F: FnMut(&InitCtx) + 'static,
+    {
+        self.on_init = Some(Box::new(handler));
+        self
     }
 
     pub fn description(mut self, desc: impl Into<String>) -> Self {
@@ -610,7 +717,51 @@ impl Plugin {
         let params = req.get("params");
 
         let result = match method {
-            "init" => self.build_init_result(),
+            "init" => {
+                if let Some(cb) = self.on_init.as_mut() {
+                    let ic = InitCtx {
+                        ark_version: params
+                            .and_then(|p| p.get("ark_version"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        cwd: params
+                            .and_then(|p| p.get("cwd"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        config_dir: params
+                            .and_then(|p| p.get("config_dir"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        data_dir: params
+                            .and_then(|p| p.get("data_dir"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        rows: params
+                            .and_then(|p| p.get("rows"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(24)
+                            .clamp(1, 65535) as u16,
+                        cols: params
+                            .and_then(|p| p.get("cols"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(80)
+                            .clamp(1, 65535) as u16,
+                        interactive: params
+                            .and_then(|p| p.get("interactive"))
+                            .and_then(|v| match v {
+                                JsonValue::Bool(b) => Some(*b),
+                                _ => None,
+                            })
+                            .unwrap_or(false),
+                    };
+                    cb(&ic);
+                }
+                self.build_init_result()
+            }
             "exec" => self.dispatch_exec(params),
             "hook" => self.dispatch_hook(params),
             "complete" => self.dispatch_complete(params),
@@ -758,10 +909,60 @@ impl Plugin {
             .unwrap_or("")
             .to_string();
         let argv = extract_string_list(params.and_then(|p| p.get("argv")));
+        let stdin = params
+            .and_then(|p| p.get("stdin"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let data_dir = params
+            .and_then(|p| p.get("data_dir"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let rows = params
+            .and_then(|p| p.get("rows"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(24)
+            .clamp(1, 65535) as u16;
+        let cols = params
+            .and_then(|p| p.get("cols"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(80)
+            .clamp(1, 65535) as u16;
+        let last_status = params
+            .and_then(|p| p.get("last_status"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32;
+        let last_duration_ms = params
+            .and_then(|p| p.get("last_duration_ms"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let stdin_is_tty = params
+            .and_then(|p| p.get("stdin_is_tty"))
+            .and_then(|v| match v {
+                JsonValue::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(true);
+        let stdout_is_tty = params
+            .and_then(|p| p.get("stdout_is_tty"))
+            .and_then(|v| match v {
+                JsonValue::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(true);
         let ctx = CommandCtx {
             name: name.clone(),
             cwd,
             argv,
+            stdin,
+            data_dir,
+            rows,
+            cols,
+            last_status,
+            last_duration_ms,
+            stdin_is_tty,
+            stdout_is_tty,
             stream: StreamWriter,
         };
         for c in &mut self.commands {

@@ -3,9 +3,9 @@
  * ark_plugin_abi.h -- Stable C ABI for native in-process Ark plugins
  * (.dylib on macOS, .so on Linux, .dll on Windows).
  *
- * Usable from C, C++ (see ark_native_plugin.hpp), Zig, or Rust (`cdylib`).
- * Zero standard-library types cross the ABI boundary so plugins compiled with
- * any compiler or runtime version load safely into Ark.
+ * Usable from C, C++ (see ark_native_plugin.hpp), Zig, or Rust (`cdylib`, see
+ * `ark_plugin_sdk::native`). Zero standard-library types cross the ABI boundary
+ * so plugins compiled with any compiler or runtime version load safely into Ark.
  *
  * Required exported symbol:
  *   ARK_PLUGIN_EXPORT int ark_plugin_init(const ArkHostApi* host, ArkPluginInfo* info);
@@ -22,12 +22,17 @@ extern "C" {
 #endif
 
 #define ARK_PLUGIN_ABI_VERSION 1u
+#define ARK_PLUGIN_ABI_MINOR   2u
 
 #if defined(_WIN32)
   #define ARK_PLUGIN_EXPORT __declspec(dllexport)
 #else
   #define ARK_PLUGIN_EXPORT __attribute__((visibility("default")))
 #endif
+
+/* Safe feature check for backwards-compatible fields added in minor ABI revisions. */
+#define ARK_HOST_HAS(host, field) \
+    ((host) != NULL && (host)->struct_size >= (uint32_t)(offsetof(ArkHostApi, field) + sizeof((host)->field)) && (host)->field != NULL)
 
 typedef struct ArkContext ArkContext;
 typedef struct ArkCompletionList ArkCompletionList;
@@ -52,10 +57,13 @@ typedef void (*ArkCompleteFn)(ArkContext* ctx,
 /* Keybinding callback: inspect/mutate live line editor via host->editor_* functions. */
 typedef int (*ArkKeybindFn)(ArkContext* ctx, const char* key, void* userdata);
 
+/* History iteration callback (used by host->for_each_history). */
+typedef void (*ArkHistoryItemFn)(const char* line, const char* cwd, void* userdata);
+
 typedef struct ArkPluginInfo {
     uint32_t abi_version;      /* Must equal ARK_PLUGIN_ABI_VERSION */
     const char* name;          /* Plugin identifier (static or heap-lived until shutdown) */
-    const char* version;       /* Semver string, e.g. "0.1.0" */
+    const char* version;       /* Semver string, e.g. "0.8.0" */
     const char* description;   /* Optional short description */
 } ArkPluginInfo;
 
@@ -98,6 +106,39 @@ typedef struct ArkHostApi {
     void        (*editor_request_accept_line)(ArkContext* ctx);
     void        (*editor_request_clear_screen)(ArkContext* ctx);
     void        (*editor_request_reset_prompt)(ArkContext* ctx);
+
+    /* ── ABI v1.2+ extended host capabilities (check ARK_HOST_HAS) ───────── */
+
+    /* Evaluate Ark code and capture stdout into a NUL-terminated buffer; free via free_string(). */
+    int         (*eval_capture)(ArkContext* ctx, const char* code, char** out_stdout, size_t* out_len);
+    void        (*free_string)(char* ptr);
+
+    /* Stdin / TTY inspection (supports piped plugin commands like `cat x | my-plugin`). */
+    long        (*read_stdin)(ArkContext* ctx, char* buf, size_t max_len);
+    int         (*stdin_is_tty)(ArkContext* ctx);
+    int         (*stdout_is_tty)(ArkContext* ctx);
+
+    /* Run an external command or full-screen interactive TUI with clean chrome handoff. */
+    int         (*run_program)(ArkContext* ctx, int argc, const char* const* argv, int interactive);
+
+    /* Terminal geometry & shell introspection */
+    int         (*get_terminal_size)(ArkContext* ctx, int* rows, int* cols);
+    int         (*get_last_status)(ArkContext* ctx);
+    long        (*get_last_duration_ms)(ArkContext* ctx);
+    const char* (*get_config_dir)(ArkContext* ctx);
+    const char* (*get_plugin_data_dir)(ArkContext* ctx, const char* plugin_name);
+
+    /* Universal variables (cross-window & reboot persistent) */
+    const char* (*get_uvar)(ArkContext* ctx, const char* name);
+    int         (*set_uvar)(ArkContext* ctx, const char* name, const char* value);
+    int         (*unset_uvar)(ArkContext* ctx, const char* name);
+
+    /* Shell aliases */
+    int         (*set_alias)(ArkContext* ctx, const char* name, const char* value);
+    int         (*unset_alias)(ArkContext* ctx, const char* name);
+
+    /* Command history access (iterates up to max_entries most recent entries, oldest-to-newest). */
+    int         (*for_each_history)(ArkContext* ctx, size_t max_entries, ArkHistoryItemFn cb, void* userdata);
 } ArkHostApi;
 
 typedef int (*ArkPluginInitFn)(const ArkHostApi* host, ArkPluginInfo* info);
