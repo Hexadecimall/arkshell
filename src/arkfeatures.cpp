@@ -5,6 +5,7 @@
 #include "pwsh_compat.h"
 #include "win_compat.h"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>

@@ -189,8 +189,7 @@ std::string highlightLineValidated(const std::string& raw,
         const char* color = colorFor(sp.kind);
         if (sp.kind == SpanKind::Command && isAssignmentWord(text)) {
             color = colorFor(SpanKind::Variable);
-        } else if (sp.kind == SpanKind::Command && isValidCommand && sp.end < raw.size() &&
-            !isValidCommand(text)) {
+        } else if (sp.kind == SpanKind::Command && isValidCommand && !isValidCommand(text)) {
             color = BAD_COMMAND;
         }
         // Apply plugin-registered highlight rules (`ark-hook add highlight_rule <regex> <color>`)

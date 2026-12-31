@@ -1,6 +1,7 @@
 #include "lexer.h"
 #include "process_substitution.h"
 #include "parser.h" // ParseError (thrown for an unterminated here-document)
+#include <cstdlib>
 #include <unordered_map>
 
 static TokKind keywordKind(const std::string& w) {

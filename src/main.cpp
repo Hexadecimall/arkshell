@@ -355,7 +355,7 @@ static void applyFullCustomDefaults(ShellState& state, bool resetSoft = false) {
     }
     int softOverwrite = resetSoft ? 1 : 0;
     for (const char* softOff : {
-             "ARK_GHOST_TEXT", "ARK_SYNTAX_HIGHLIGHT", "ARK_VALIDATE",
+             "ARK_GHOST_TEXT", "ARK_SYNTAX_HIGHLIGHT",
              "ARK_SPELLCHECK", "ARK_BREW_SUGGEST", "ARK_AUTOCORRECT",
              "ARK_LIVE_AUTOCORRECT", "ARK_AUTO_PATH", "ARK_AUTOCD",
              "ARK_LS_COLOR", "ARK_INDEX", "ARK_MANPAGE_COMPLETE",
@@ -1306,14 +1306,22 @@ int main(int argc, char** argv) {
             state.autoloadFuncs.count(name) || state.abbrs.count(name)) return true;
         if (arkcompat::pwshEnabled() &&
             (arkpwsh::isNativeCmdlet(name) || arkpwsh::looksLikeCmdletOrDotNet(name) ||
-             arkpwsh::looksLikePwshSyntax(name) ||
-             arkcompat::syntaxPwshMode() == arkcompat::SyntaxMode::Always))
+             arkpwsh::looksLikePwshSyntax(name)))
             return true;
+#ifdef _WIN32
+        if (name.find('/') != std::string::npos || name.find('\\') != std::string::npos ||
+            (name.size() >= 2 && name[1] == ':')) {
+            std::string p = name;
+            if (p[0] == '~') { if (const char* h = getenv("HOME")) p = std::string(h) + p.substr(1); }
+            return !platform::resolveExecutable(p).empty();
+        }
+#else
         if (name.find('/') != std::string::npos) {
             std::string p = name;
             if (p[0] == '~') { if (const char* h = getenv("HOME")) p = std::string(h) + p.substr(1); }
             return access(p.c_str(), X_OK) == 0;
         }
+#endif
         return commandExists(name);
     };
 

@@ -94,6 +94,21 @@ static void test_highlight_wraps_variable_in_cyan() {
     assert(out.find("\x1b[38;2;125;207;255m$HOME\x1b[0m") != std::string::npos);
 }
 
+static void test_highlight_validated_marks_unknown_red_immediately() {
+    auto valid = [](const std::string& cmd) { return cmd == "echo" || cmd == "git"; };
+    // Known command -> blue, even at end of buffer with no trailing space
+    std::string ok1 = highlightLineValidated("echo", valid);
+    assert(ok1.find("\x1b[38;2;122;162;247mecho\x1b[0m") != std::string::npos);
+    // Unknown command -> red immediately (both without and with trailing space/args)
+    std::string bad1 = highlightLineValidated("notarealcmd", valid);
+    assert(bad1.find("\x1b[38;2;247;118;142mnotarealcmd\x1b[0m") != std::string::npos);
+    std::string bad2 = highlightLineValidated("notarealcmd --flag", valid);
+    assert(bad2.find("\x1b[38;2;247;118;142mnotarealcmd\x1b[0m") != std::string::npos);
+    // Assignment word -> cyan variable, never marked invalid red
+    std::string assign = highlightLineValidated("FOO=bar", valid);
+    assert(assign.find("\x1b[38;2;125;207;255mFOO=bar\x1b[0m") != std::string::npos);
+}
+
 int main() {
     test_plain_command();
     test_pipeline_resets_command_position();
@@ -108,5 +123,6 @@ int main() {
     test_highlight_preserves_plain_text_unwrapped();
     test_highlight_wraps_string_in_green();
     test_highlight_wraps_variable_in_cyan();
+    test_highlight_validated_marks_unknown_red_immediately();
     std::cout << "all highlight classify tests passed\n";
 }
