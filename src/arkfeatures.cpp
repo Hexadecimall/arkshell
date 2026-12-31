@@ -22,7 +22,12 @@
 #include <csignal>
 #include <thread>
 #include <unordered_set>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <pthread.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -184,7 +189,10 @@ void arkSetPrivateMode(bool on) { g_private = on; }
 namespace {
 std::string configDir() {
     const char* home = getenv("HOME");
-    return std::string(home ? home : ".") + "/.config/ark";
+#ifdef _WIN32
+    if (!home || !*home) home = getenv("USERPROFILE");
+#endif
+    return std::string(home && *home ? home : ".") + "/.config/ark";
 }
 // Parse NAME=VALUE lines into a map. Blank lines / lines without '=' skipped.
 std::unordered_map<std::string, std::string> readUvarFile() {
@@ -192,6 +200,7 @@ std::unordered_map<std::string, std::string> readUvarFile() {
     std::ifstream in(uvar::path());
     std::string line;
     while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         auto eq = line.find('=');
         if (eq == std::string::npos || eq == 0) continue;
         m[line.substr(0, eq)] = line.substr(eq + 1);
@@ -203,10 +212,19 @@ void writeUvarFile(const std::unordered_map<std::string, std::string>& m) {
     std::vector<std::string> keys;
     for (auto& kv : m) keys.push_back(kv.first);
     std::sort(keys.begin(), keys.end());
-    std::string tmp = uvar::path() + ".tmp." + std::to_string((long)getpid());
-    { std::ofstream out(tmp);
+    std::string dst = uvar::path();
+    std::string tmp = dst + ".tmp." + std::to_string((long)getpid());
+    { std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
       for (auto& k : keys) out << k << "=" << m.at(k) << "\n"; }
-    rename(tmp.c_str(), uvar::path().c_str()); // atomic replace
+#ifdef _WIN32
+    if (!MoveFileExA(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::remove(tmp.c_str());
+    }
+#else
+    if (rename(tmp.c_str(), dst.c_str()) != 0) {
+        std::remove(tmp.c_str());
+    }
+#endif
 }
 std::string g_uvarSignature; // last-seen "size:mtime" to detect changes cheaply
 std::unordered_set<std::string> g_lastUvarKeys;
