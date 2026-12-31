@@ -1325,6 +1325,25 @@ static std::string makeShadowLibCopy(const std::string& libPath) {
     return dst;
 }
 
+struct NativePluginSigchldGuard {
+#ifndef _WIN32
+    struct sigaction prev_{};
+    bool active_ = false;
+    NativePluginSigchldGuard() {
+        struct sigaction dfl{};
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        if (sigaction(SIGCHLD, &dfl, &prev_) == 0) active_ = true;
+    }
+    ~NativePluginSigchldGuard() {
+        if (active_) sigaction(SIGCHLD, &prev_, nullptr);
+    }
+#else
+    NativePluginSigchldGuard() {}
+    ~NativePluginSigchldGuard() {}
+#endif
+};
+
 int loadNativeLibPlugin(const std::string& libPath, const std::string& displayName, ShellState& state) {
     ensureRpcAtExit();
     // Copy to a unique temp shadow file before dlopen/LoadLibrary so live
@@ -1366,6 +1385,7 @@ int loadNativeLibPlugin(const std::string& libPath, const std::string& displayNa
     g_initNativeState = &state;
     int rc = 0;
     try {
+        NativePluginSigchldGuard sigGuard;
         rc = initFn(&getHostAbi(), &info);
     } catch (const std::exception& ex) {
         std::cerr << "ark-plugin: exception in ark_plugin_init: " << ex.what() << "\n";
@@ -1415,6 +1435,7 @@ int invokeNativeCommand(const std::string& plugName, const std::string& cmdName,
     cargv.reserve(args.size() + 1);
     cargv.push_back(cmdName.c_str());
     for (const auto& a : args) cargv.push_back(a.c_str());
+    NativePluginSigchldGuard sigGuard;
     return cit->second.fn(&ctx, (int)cargv.size(), cargv.data(), cit->second.userdata);
 }
 
@@ -1429,6 +1450,7 @@ int invokeNativeHook(const std::string& plugName, size_t hookIdx, const std::str
     std::vector<const char*> cargv;
     cargv.reserve(args.size());
     for (const auto& a : args) cargv.push_back(a.c_str());
+    NativePluginSigchldGuard sigGuard;
     return h.fn(&ctx, event.c_str(), (int)cargv.size(), cargv.data(), h.userdata);
 }
 
@@ -1439,6 +1461,7 @@ int invokeNativeKeybind(const std::string& plugName, const std::string& key, She
     if (kit == it->second.keybinds.end() || !kit->second.fn) return 1;
     ArkContext ctx;
     ctx.state = &state;
+    NativePluginSigchldGuard sigGuard;
     return kit->second.fn(&ctx, key.c_str(), kit->second.userdata);
 }
 
@@ -2120,6 +2143,7 @@ std::vector<arkcomplete::CompletionItem> queryPluginCompletions(
 
     // 1. Native in-process C/C++/Rust library completers (nanosecond dispatch)
     if (!g_nativePlugins.empty()) {
+        NativePluginSigchldGuard sigGuard;
         ArkContext ctx;
         ctx.state = &state;
         std::vector<const char*> cwords;

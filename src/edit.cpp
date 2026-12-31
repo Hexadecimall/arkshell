@@ -910,6 +910,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             }
             liveCtx.needsRedraw = false; liveCtx.clearScreen = false;
             liveCtx.acceptLine = false; liveCtx.cancelLine = false;
+            liveCtx.resetPrompt = false;
             bool toggleRaw = kb.isShellCmd && !rlMuted();
             if (toggleRaw && raw.saved) {
                 pasteGuard.pause();
@@ -936,8 +937,37 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 retVal = buf;
                 return;
             }
-            if (liveCtx.clearScreen) { if (!rlMuted()) doClearScreen(); }
-            else if (liveCtx.needsRedraw && !rlMuted()) redraw();
+            if (liveCtx.clearScreen) {
+                if (!rlMuted()) doClearScreen();
+            } else if (liveCtx.resetPrompt && rebuildPrompt && !rlMuted()) {
+                int oldLeadLines = 0;
+                for (char ch : promptLead) if (ch == '\n') oldLeadLines++;
+                int up = lastCurRow + oldLeadLines;
+                if (up > 0) std::cout << "\x1b[" << up << "A";
+                std::cout << "\r\x1b[J" << std::flush;
+                auto [newP, newRP] = rebuildPrompt();
+                std::string newLead, newTail = newP;
+                if (size_t nl = newP.rfind('\n'); nl != std::string::npos) {
+                    std::string rawL = newP.substr(0, nl + 1);
+                    for (size_t k = 0; k < rawL.size(); k++) {
+                        if (rawL[k] == '\n' && (k == 0 || rawL[k - 1] != '\r')) newLead += "\r\n";
+                        else newLead += rawL[k];
+                    }
+                    newTail = newP.substr(nl + 1);
+                }
+                promptLead = std::move(newLead);
+                promptTail = std::move(newTail);
+                rightPrompt = std::move(newRP);
+                plen = dispWidth(promptTail);
+                rplen = dispWidth(rightPrompt);
+                if (!promptLead.empty()) std::cout << promptLead << std::flush;
+                lastRows = 1;
+                lastCurRow = 0;
+                lastHadGhost = false;
+                redraw();
+            } else if (liveCtx.needsRedraw && !rlMuted()) {
+                redraw();
+            }
         };
 
         // Check user/plugin single-byte keybindings (`bind`/`bindkey`) before defaults.

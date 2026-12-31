@@ -4,8 +4,12 @@
 #include "config_sync.h"
 
 #include <cassert>
+#include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 static bool has(const std::vector<std::string>& v, const std::string& s) {
@@ -92,6 +96,33 @@ static void test_deprecated_compat_settings_warn() {
     assert(hasSubstr(w, "ARK_PLUGINS"));
 }
 
+static void test_backups_move_to_backups_subdir() {
+    std::string dir = "/tmp/ark_cfg_bak_test_" + std::to_string((long)getpid());
+    mkdir(dir.c_str(), 0755);
+    std::string cfg = dir + "/ark.config";
+    std::string legacy = dir + "/ark.config.bak-20260101-000000";
+    { std::ofstream o(cfg); o << "# minimal user config\n"; }
+    { std::ofstream o(legacy); o << "# old backup\n"; }
+
+    auto rep = arkcfg::syncConfig(cfg, false);
+    assert(rep.wrote);
+    assert(!rep.backupPath.empty());
+    assert(rep.backupPath.find("/backups/ark.config.bak-") != std::string::npos);
+
+    struct stat st{};
+    assert(stat(rep.backupPath.c_str(), &st) == 0);
+    assert(stat(legacy.c_str(), &st) != 0);
+    std::string moved = dir + "/backups/ark.config.bak-20260101-000000";
+    assert(stat(moved.c_str(), &st) == 0);
+
+    std::remove(rep.backupPath.c_str());
+    std::remove(moved.c_str());
+    std::remove(cfg.c_str());
+    std::remove((dir + "/.config-offered").c_str());
+    rmdir((dir + "/backups").c_str());
+    rmdir(dir.c_str());
+}
+
 int main() {
     test_missing_reports_only_absent_entries();
     test_user_edited_function_is_not_re_offered();
@@ -103,6 +134,7 @@ int main() {
     test_warning_reports_line_number();
     test_each_unknown_reported_once();
     test_deprecated_compat_settings_warn();
+    test_backups_move_to_backups_subdir();
     std::cout << "all config-sync tests passed\n";
     return 0;
 }

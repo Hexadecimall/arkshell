@@ -13,6 +13,7 @@
 #include <sstream>
 #include <unordered_set>
 
+#include <dirent.h>
 #include <sys/stat.h>
 
 namespace arkcfg {
@@ -241,10 +242,61 @@ std::vector<std::string> settingWarnings(const std::string& configText) {
     return out;
 }
 
+std::string configDirOf(const std::string& configPath) {
+    size_t slash = configPath.find_last_of("/\\");
+    return slash == std::string::npos ? std::string(".") : configPath.substr(0, slash);
+}
+
+std::string configBaseOf(const std::string& configPath) {
+    size_t slash = configPath.find_last_of("/\\");
+    return slash == std::string::npos ? configPath : configPath.substr(slash + 1);
+}
+
+std::string backupsDirOf(const std::string& configPath) {
+    return configDirOf(configPath) + "/backups";
+}
+
+bool ensureDir(const std::string& dir) {
+    struct stat st{};
+    if (stat(dir.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
+#ifdef _WIN32
+    return _mkdir(dir.c_str()) == 0;
+#else
+    return mkdir(dir.c_str(), 0755) == 0;
+#endif
+}
+
+// Sweep any legacy `<dir>/<base>.bak-*` files from older Ark versions into
+// `<dir>/backups/` so `~/.config/ark/` stays clean and uncluttered.
+void migrateLegacyBackups(const std::string& configPath) {
+    std::string dir = configDirOf(configPath);
+    std::string prefix = configBaseOf(configPath) + ".bak-";
+    DIR* dp = opendir(dir.c_str());
+    if (!dp) return;
+    std::vector<std::string> toMove;
+    while (struct dirent* ent = readdir(dp)) {
+        std::string name = ent->d_name;
+        if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0) {
+            toMove.push_back(std::move(name));
+        }
+    }
+    closedir(dp);
+    if (toMove.empty()) return;
+    std::string bdir = backupsDirOf(configPath);
+    if (!ensureDir(bdir)) return;
+    for (const auto& name : toMove) {
+        std::string src = dir + "/" + name;
+        std::string dst = bdir + "/" + name;
+        std::rename(src.c_str(), dst.c_str());
+    }
+}
+
 Report syncConfig(const std::string& configPath, bool dryRun) {
     Report r;
     struct stat st{};
     if (stat(configPath.c_str(), &st) != 0) return r;   // no config: nothing to do
+
+    if (!dryRun) migrateLegacyBackups(configPath);
 
     std::string cfgText = readFile(configPath);
     r.warnings = settingWarnings(cfgText);
@@ -275,16 +327,16 @@ Report syncConfig(const std::string& configPath, bool dryRun) {
     std::ofstream f(configPath, std::ios::app);
     if (!f) { r.added.clear(); return r; }
 
-    // Back up before the first modification. The merge is append-only, but the
-    // file is the user's -- a copy costs nothing and makes the change trivially
-    // undoable.
+    // Back up before the first modification inside `<configDir>/backups/` so
+    // `~/.config/ark/` stays tidy while every edit remains trivially undoable.
     char stamp[32];
     time_t now = time(nullptr);
     tm tmv{};
     localtime_r(&now, &tmv);
     strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tmv);
-    r.backupPath = configPath + ".bak-" + stamp;
-    {
+    std::string bdir = backupsDirOf(configPath);
+    if (ensureDir(bdir)) {
+        r.backupPath = bdir + "/" + configBaseOf(configPath) + ".bak-" + stamp;
         std::ofstream b(r.backupPath, std::ios::trunc);
         if (!b) { r.backupPath.clear(); }
         else b << cfgText;
