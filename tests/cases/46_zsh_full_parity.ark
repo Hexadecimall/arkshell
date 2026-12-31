@@ -1,0 +1,78 @@
+# Full native Zsh parity tests (Stage 1 completion)
+emulate zsh
+
+# 1. Dynamic FD duplication (<&$fd) + exec {fd}< <(...)
+exec {zdup_fd}< <(echo "dyn_dup_ok")
+{ read -r zdup_val; } <&$zdup_fd
+exec {zdup_fd}<&-
+echo "dyn_dup:$zdup_val"
+
+# 2. Zsh quoting & glob-escape parameter flags: (b), (qq), (qqq), (qqqq)
+gpat="a*b?[c]"
+echo "flag_b:${(b)gpat}"
+qstr="hi 'there'"
+echo "flag_qq:${(qq)qstr}"
+qstr2='say "hi"'
+echo "flag_qqq:${(qqq)qstr2}"
+qstr3=$'a\nb'
+echo "flag_qqqq:${(qqqq)qstr3}"
+
+# 3. Array set difference (${a:|b}) and intersection (${a:*b})
+all_items=(git docker rust node python)
+enabled=(git rust)
+echo "diff:${(j:,:)${all_items:|enabled}}"
+echo "inter:${(j:,:)${all_items:*enabled}}"
+
+# 4. Extended glob negation (^pat) and exclusion (pat1~pat2) + (#q...) qualifier
+[[ "foo.txt" == *.txt~bar.txt ]] && echo "excl_hit:1"
+[[ "bar.txt" != *.txt~bar.txt ]] && echo "excl_skip:1"
+[[ "hello" == ^world ]] && echo "neg_hit:1"
+[[ "world" != ^world ]] && echo "neg_skip:1"
+mkdir -p /tmp/ark_zsh_q_$$/dir1
+touch /tmp/ark_zsh_q_$$/file1
+qdirs=(/tmp/ark_zsh_q_$$/*(#qN/:t))
+echo "hashq:${#qdirs}:${qdirs[1]}"
+rm -rf /tmp/ark_zsh_q_$$
+
+# 5. Regex MBEGIN/MEND/mbegin/mend + MATCH/match
+if [[ "abc123def" =~ ([0-9]+) ]]; then
+    echo "rematch:${MATCH}:${MBEGIN}:${MEND}:${match[1]}:${mbegin[1]}:${mend[1]}"
+fi
+
+# 6. Native Zsh compsys builtins: compadd, _describe, _values, _arguments, compset
+subcmds=('start:Start service' 'stop:Stop service')
+echo "desc:$(_describe 'subcmd' subcmds | tr '\n' ';')"
+echo "vals:$(_values 'mode' 'fast[Quick mode]' 'safe[Safe mode]' | tr '\n' ';')"
+echo "args:$(_arguments '-v[Verbose output]' '--port=[Port number]:port:' | tr '\n' ';')"
+echo "cadd:$(compadd -P '--' alpha beta | tr '\n' ';')"
+PREFIX="foo=bar"
+IPREFIX=""
+compset -P '*=' && echo "compset:${IPREFIX}|${PREFIX}"
+
+# 7. zmodload -e, strftime, print -v/-D, read -q/-k, TryAlways TRY_BLOCK_ERROR
+zmodload -e zsh/datetime && echo "mod_dt:1"
+zmodload -e zsh/nonexistent_mod_xyz || echo "mod_no:1"
+strftime -s st_yr '%Y' 0
+[[ "$st_yr" == 1969 || "$st_yr" == 1970 ]] && echo "strftime:1"
+print -v pv_out -r -- "hello_print_v"
+echo "print_v:$pv_out"
+print -v pv_dir -D -- "$HOME/work"
+echo "print_D:$pv_dir"
+read -q qans <<< "y" && echo "read_q_y:$qans"
+read -q qans2 <<< "n" || echo "read_q_n:$qans2"
+read -k 3 kchars <<< "abcdef"
+echo "read_k:$kchars"
+{ echo "try_body:1"; } always { echo "always_err:$TRY_BLOCK_ERROR"; }
+
+# 8. ZLE -F watcher registration & removal on a real open FD
+_z_cb() { :; }
+exec {zlef_fd}< <(sleep 0.3)
+zle -F "$zlef_fd" _z_cb
+[[ "$(zle -F -L)" == "zle -F $zlef_fd _z_cb" ]] && echo "zlef_list:1"
+zle -F "$zlef_fd"
+echo "zlef_cleared:$(zle -F -L)"
+exec {zlef_fd}<&-
+
+# 9. disown & fc builtins exist and return cleanly
+disown -a && echo "disown:1"
+fc -l 1 >/dev/null 2>&1 && echo "fc:1"

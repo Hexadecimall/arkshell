@@ -1,6 +1,9 @@
 #include "chrome.h"
+#include "hooks.h"
 #include "input.h"
+#include "platform.h"
 #include "version.h"
+#include "win_compat.h"
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -11,15 +14,17 @@
 #include <fstream>
 #include <sstream>
 #include <vector>
+#include <sys/stat.h>
+#ifndef _WIN32
 #include <sys/ioctl.h>
 #include <sys/select.h>
-#include <sys/stat.h>
 #include <sys/utsname.h> // uname() -- POSIX, used by the banner on every platform
 #include <unistd.h>
+#endif
 
-// Platform layer: everything else in this file is POSIX, but hardware-stats
-// and system-info gathering are inherently OS-specific. macOS uses Mach +
-// sysctl; Linux reads /proc + sysinfo. Both compile from this one file.
+// Platform layer: hardware-stats and system-info gathering are inherently
+// OS-specific. macOS uses Mach + sysctl; Linux reads /proc + sysinfo;
+// Windows uses Win32 GetSystemTimes, GlobalMemoryStatusEx, and Registry.
 #if defined(__APPLE__)
 #include <mach/host_info.h>
 #include <mach/mach.h>
@@ -30,6 +35,14 @@
 #include <CoreFoundation/CoreFoundation.h>
 #elif defined(__linux__)
 #include <sys/sysinfo.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 // GPU danger threshold (utilization %). At/above WARN the bar's GPU segment goes
@@ -116,6 +129,26 @@ static double sampleCpuPercent() {
     }
     prevIdle = idle; prevTotal = total; havePrev = true;
     return pct;
+#elif defined(_WIN32)
+    static uint64_t prevIdle = 0, prevKernel = 0, prevUser = 0;
+    static bool havePrev = false;
+    FILETIME ftIdle{}, ftKernel{}, ftUser{};
+    if (!GetSystemTimes(&ftIdle, &ftKernel, &ftUser)) return 0.0;
+    auto toU64 = [](const FILETIME& ft) -> uint64_t {
+        return ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    };
+    uint64_t idle = toU64(ftIdle), kern = toU64(ftKernel), user = toU64(ftUser);
+    double pct = 0.0;
+    if (havePrev) {
+        uint64_t dIdle = idle - prevIdle;
+        uint64_t dKern = kern - prevKernel;
+        uint64_t dUser = user - prevUser;
+        uint64_t dTotal = dKern + dUser; // Win32 kernel time includes idle time
+        if (dTotal > 0 && dTotal >= dIdle)
+            pct = 100.0 * (double)(dTotal - dIdle) / (double)dTotal;
+    }
+    prevIdle = idle; prevKernel = kern; prevUser = user; havePrev = true;
+    return pct;
 #else
     return 0.0;
 #endif
@@ -124,8 +157,10 @@ static double sampleCpuPercent() {
 HwStats getHwStats() {
     HwStats hw;
 
+#ifndef _WIN32
     double loadavg[3] = {0.0, 0.0, 0.0};
     if (getloadavg(loadavg, 3) != -1) hw.load1 = loadavg[0]; // POSIX on both
+#endif
 
     hw.cpuPercent = sampleCpuPercent();
 
@@ -154,6 +189,14 @@ HwStats getHwStats() {
     double totalKb = kb("MemTotal:"), availKb = kb("MemAvailable:");
     hw.memTotalGB = totalKb / (1024.0 * 1024.0);
     hw.memUsedGB = (totalKb - availKb) / (1024.0 * 1024.0);
+#elif defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+        hw.memTotalGB = (double)ms.ullTotalPhys / kGiB;
+        hw.memUsedGB  = (double)(ms.ullTotalPhys - ms.ullAvailPhys) / kGiB;
+    }
 #endif
 
 #if defined(__APPLE__)
@@ -199,9 +242,17 @@ std::string findGitBranch(const std::string& cwd) {
             }
             break;
         }
-        if (dir == "/") break;
-        auto slash = dir.find_last_of('/');
-        dir = (slash == std::string::npos || slash == 0) ? "/" : dir.substr(0, slash);
+        if (dir == "/" || dir.empty()) break;
+#ifdef _WIN32
+        if (dir.size() <= 3 && dir.size() >= 2 && dir[1] == ':') break;
+#endif
+        auto slash = dir.find_last_of("/\\");
+        if (slash == std::string::npos) break;
+        if (slash == 0) dir = "/";
+#ifdef _WIN32
+        else if (slash == 2 && dir[1] == ':') dir = dir.substr(0, 3);
+#endif
+        else dir = dir.substr(0, slash);
     }
 
     gitBranchCache = result;
@@ -211,13 +262,7 @@ std::string findGitBranch(const std::string& cwd) {
 }
 
 static bool getTerminalSize(int& rows, int& cols) {
-    struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0 || ws.ws_row == 0 || ws.ws_col == 0) {
-        return false;
-    }
-    rows = ws.ws_row;
-    cols = ws.ws_col;
-    return true;
+    return platform::terminalSize(rows, cols);
 }
 
 // Top-bar mode (ARK_CHROME_TOP):
@@ -249,8 +294,11 @@ static bool plainChrome() {
 // $HOME abbreviated to ~ in `path` (for the plain bars/prompt).
 static std::string tildeAbbrev(const std::string& path) {
     const char* h = getenv("HOME");
-    if (h && *h && path.compare(0, std::string(h).size(), h) == 0)
-        return "~" + path.substr(std::string(h).size());
+    if (h && *h) {
+        std::string hs(h);
+        if (path.compare(0, hs.size(), hs) == 0 && (path.size() == hs.size() || path[hs.size()] == '/'))
+            return "~" + path.substr(hs.size());
+    }
     return path;
 }
 
@@ -270,16 +318,20 @@ void arkScrollDebug(const char* fmt, ...) {
     fclose(f);
 }
 
+static bool g_chromeRegionActive = false;
+
+static void setScrollRegionForSize(int rows, int /*cols*/) {
+    if (rows <= 2) return;
+    arkScrollDebug("setScrollRegion  top=%d bottom=%d (rows=%d)", chromeHomeRow(), rows - 1, rows);
+    printf("\x1b[%d;%dr", chromeHomeRow(), rows - 1);
+    fflush(stdout);
+    g_chromeRegionActive = true;
+}
+
 void setScrollRegion() {
     int rows, cols;
     if (!getTerminalSize(rows, cols) || rows <= 2) return;
-    arkScrollDebug("setScrollRegion  top=%d bottom=%d (rows=%d)", chromeHomeRow(), rows - 1, rows);
-    // Region = <top> .. N-1. Row N is always excluded so the pinned bottom bar
-    // survives. <top> is row 1 by default -- lines only feed SCROLLBACK when
-    // they scroll off row 1 -- or row 2 when a pinned top bar sits on row 1
-    // (ARK_CHROME_TOP=pinned), which trades scrollback for the fixed header.
-    printf("\x1b[%d;%dr", chromeHomeRow(), rows - 1);
-    fflush(stdout);
+    setScrollRegionForSize(rows, cols);
 }
 
 void disableMouseReporting() {
@@ -290,7 +342,8 @@ void disableMouseReporting() {
     // any combination and we don't know which, so clear the lot. Disabling a
     // mode that was never on is a no-op on every terminal.
     //   1000 click  1002 drag  1003 any-motion  1006 SGR  1015 urxvt
-    fputs("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l", stdout);
+    //   1004 focus events  9001 Windows Terminal win32-input-mode
+    fputs("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?9001l", stdout);
     fflush(stdout);
 }
 
@@ -303,8 +356,11 @@ void releaseScrollRegionForChild() {
     // silently stopped matching. Same for `cmd > file` in a script. isatty() is
     // the question that actually needed asking.
     if (!isatty(STDOUT_FILENO)) return;
-    // When chrome painted no bars there's no region to drop -- and emitting the
-    // reset anyway is pointless churn.
+    // When chrome painted no bars (or full-custom mode is active) there's no
+    // region to drop -- never emit DECSTBM \033[r unless we actually set one.
+    const char* fc = getenv("ARK_FULL_CUSTOM");
+    bool fullCustom = fc && (std::string(fc) == "1" || std::string(fc) == "true" || std::string(fc) == "on");
+    if (fullCustom || !g_chromeRegionActive) return;
     if (const char* c = getenv("ARK_CHROME"); c && std::string(c) == "0") return;
     // Dropping the region un-pins the bottom bar (it's on the last row, which
     // the region used to protect). If we leave it there, the child's scrolling
@@ -318,11 +374,16 @@ void releaseScrollRegionForChild() {
     //   \033[<rows>;1H \033[2K erase the (now-unpinned) bottom bar row
     //   \0338  restore cursor (DECRC) to where the prompt left off
     arkScrollDebug("releaseScrollRegionForChild  -> region DROPPED to full screen (bars unpinned)");
+    g_chromeRegionActive = false;
     int rows, cols;
-    if (getTerminalSize(rows, cols) && rows > 1)
-        printf("\0337\033[r\033[%d;1H\033[2K\0338", rows);
-    else
+    if (getTerminalSize(rows, cols) && rows > 1) {
+        if (chromeTopPinned())
+            printf("\x1b[?2026h\0337\033[r\033[1;1H\033[2K\033[%d;1H\033[2K\0338\x1b[?2026l", rows);
+        else
+            printf("\x1b[?2026h\0337\033[r\033[%d;1H\033[2K\0338\x1b[?2026l", rows);
+    } else {
         printf("\0337\033[r\0338");
+    }
     fflush(stdout);
 }
 
@@ -391,6 +452,107 @@ struct Chip {
     int width; // includes both rounded caps + the padding spaces inside them
 };
 
+// Decode one UTF-8 codepoint starting at s[i], advancing i.
+uint32_t decodeUtf8(const std::string& s, size_t& i) {
+    unsigned char b0 = (unsigned char)s[i++];
+    if (b0 < 0x80) return b0;
+    if ((b0 & 0xE0) == 0xC0 && i < s.size()) {
+        uint32_t cp = (uint32_t)(b0 & 0x1F) << 6;
+        cp |= (uint32_t)((unsigned char)s[i++] & 0x3F);
+        return cp;
+    }
+    if ((b0 & 0xF0) == 0xE0 && i + 1 < s.size()) {
+        uint32_t cp = (uint32_t)(b0 & 0x0F) << 12;
+        cp |= (uint32_t)((unsigned char)s[i++] & 0x3F) << 6;
+        cp |= (uint32_t)((unsigned char)s[i++] & 0x3F);
+        return cp;
+    }
+    if ((b0 & 0xF8) == 0xF0 && i + 2 < s.size()) {
+        uint32_t cp = (uint32_t)(b0 & 0x07) << 18;
+        cp |= (uint32_t)((unsigned char)s[i++] & 0x3F) << 12;
+        cp |= (uint32_t)((unsigned char)s[i++] & 0x3F) << 6;
+        cp |= (uint32_t)((unsigned char)s[i++] & 0x3F);
+        return cp;
+    }
+    return 0xFFFD;
+}
+
+int codepointCols(uint32_t cp) {
+    if (cp == 0 || cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) return 0;
+    // Combining marks, variation selectors, zero-width joiners.
+    if ((cp >= 0x0300 && cp <= 0x036F) ||
+        (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+        (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+        (cp >= 0x200B && cp <= 0x200F) ||
+        (cp >= 0x20D0 && cp <= 0x20FF) ||
+        (cp >= 0xFE00 && cp <= 0xFE0F) ||
+        (cp >= 0xFE20 && cp <= 0xFE2F))
+        return 0;
+    // East Asian Wide / Fullwidth + common emoji (including ⚡ U+26A1).
+    if (cp == 0x26A1 ||
+        (cp >= 0x1100 && cp <= 0x115F) ||
+        (cp >= 0x2329 && cp <= 0x232A) ||
+        (cp >= 0x2E80 && cp <= 0xA4CF) ||
+        (cp >= 0xAC00 && cp <= 0xD7A3) ||
+        (cp >= 0xF900 && cp <= 0xFAFF) ||
+        (cp >= 0xFE10 && cp <= 0xFE19) ||
+        (cp >= 0xFE30 && cp <= 0xFE6F) ||
+        (cp >= 0xFF00 && cp <= 0xFF60) ||
+        (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+        (cp >= 0x1F300 && cp <= 0x1FAFF) ||
+        (cp >= 0x20000 && cp <= 0x3FFFD))
+        return 2;
+    return 1;
+}
+
+// Truncate plain UTF-8 text on the RIGHT to at most maxCols display columns,
+// appending "…" (1 col) when truncated.
+std::string truncRightCols(const std::string& s, int maxCols) {
+    if (maxCols <= 0) return "";
+    if (chromeDisplayWidth(s) <= maxCols) return s;
+    if (maxCols == 1) return "\xe2\x80\xa6"; // …
+    int budget = maxCols - 1;
+    std::string out;
+    int used = 0;
+    for (size_t i = 0; i < s.size(); ) {
+        size_t start = i;
+        uint32_t cp = decodeUtf8(s, i);
+        int w = codepointCols(cp);
+        if (used + w > budget) break;
+        out.append(s, start, i - start);
+        used += w;
+    }
+    out += "\xe2\x80\xa6";
+    return out;
+}
+
+// Truncate plain UTF-8 text on the LEFT (keeping the tail, ideal for paths) to
+// at most maxCols display columns, prefixing "…" (1 col) when truncated.
+std::string truncLeftCols(const std::string& s, int maxCols) {
+    if (maxCols <= 0) return "";
+    if (chromeDisplayWidth(s) <= maxCols) return s;
+    if (maxCols == 1) return "\xe2\x80\xa6";
+    struct Span { size_t pos, len; int w; };
+    std::vector<Span> spans;
+    for (size_t i = 0; i < s.size(); ) {
+        size_t start = i;
+        uint32_t cp = decodeUtf8(s, i);
+        spans.push_back({start, i - start, codepointCols(cp)});
+    }
+    int budget = maxCols - 1;
+    int used = 0;
+    size_t firstKeep = spans.size();
+    for (size_t k = spans.size(); k > 0; k--) {
+        if (used + spans[k - 1].w > budget) break;
+        used += spans[k - 1].w;
+        firstKeep = k - 1;
+    }
+    std::string out = "\xe2\x80\xa6";
+    for (size_t k = firstKeep; k < spans.size(); k++)
+        out.append(s, spans[k].pos, spans[k].len);
+    return out;
+}
+
 Chip makePill(const char* accentFg, const std::string& text, int visibleWidth) {
     std::string s;
     s += BG_DEFAULT;
@@ -407,6 +569,34 @@ Chip makePill(const char* accentFg, const std::string& text, int visibleWidth) {
 }
 
 } // namespace
+
+int chromeDisplayWidth(const std::string& s) {
+    int w = 0;
+    for (size_t i = 0; i < s.size(); ) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 0x1b) {
+            i++;
+            if (i < s.size() && s[i] == '[') {
+                i++;
+                while (i < s.size() && !((unsigned char)s[i] >= 0x40 && (unsigned char)s[i] <= 0x7E)) i++;
+                if (i < s.size()) i++;
+            } else if (i < s.size() && (s[i] == ']' || s[i] == 'P' || s[i] == 'X' || s[i] == '^' || s[i] == '_')) {
+                i++;
+                while (i < s.size()) {
+                    if (s[i] == '\x07') { i++; break; }
+                    if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '\\') { i += 2; break; }
+                    i++;
+                }
+            } else if (i < s.size()) {
+                i++;
+            }
+            continue;
+        }
+        uint32_t cp = decodeUtf8(s, i);
+        w += codepointCols(cp);
+    }
+    return w;
+}
 
 // Job-count source, installed by main() so chrome can render the top-right
 // jobs widget without depending on jobs.h. Fills running/stopped by reference.
@@ -431,11 +621,10 @@ static Chip jobPill() {
     return makePill(FG_PURPLE, text, vis);
 }
 
-// Paint the jobs widget flush-right on row 1 (over the empty tail of the top
-// bar, which was just cleared+redrawn by the caller).
-static void paintJobPill(int cols) {
-    Chip jobs = jobPill();
-    if (jobs.width > 0 && jobs.width < cols)
+// Paint the jobs widget flush-right on row 1 using exact 1-based column
+// positioning so its closing rounded cap lands on column `cols` with zero gap.
+static void paintJobPill(int cols, const Chip& jobs) {
+    if (jobs.width > 0 && jobs.width <= cols)
         printf("\x1b[1;%dH%s", cols - jobs.width + 1, jobs.ansi.c_str());
 }
 
@@ -456,132 +645,284 @@ static std::string sshClientIp() {
     return sp == std::string::npos ? s : s.substr(0, sp);
 }
 
-// The top-bar content -- a rounded [dir pill][branch pill] -- as a STRING, not
-// painted to a fixed row. It's printed inline as a header above each prompt (see
-// main.cpp) so it scrolls with your output and lands in the terminal's
-// scrollback, instead of being pinned to row 1. Pinning row 1 forced the scroll
-// region to start at row 2, and terminals only feed scrollback from lines that
-// scroll off row 1 -- so the old pinned top bar silently broke scroll-back
-// entirely. Now only the BOTTOM stats bar is pinned (row N, outside a row-1..N-1
-// region), which keeps scrollback working AND the live stats.
-std::string topBar(const std::string& cwd, const std::string& gitBranch) {
-    int rows, cols;
-    if (!getTerminalSize(rows, cols)) cols = 80;
+std::string chromeTopBarForWidth(const std::string& cwd, const std::string& gitBranch,
+                                 int cols, int reservedRight) {
+    if (cols < 1) cols = 80;
+    int budget = cols - (reservedRight > 0 ? reservedRight : 0);
+    if (budget < 1) return "";
+
     if (plainChrome()) {
-        // Flat text: " ~/dir  branch" in one muted color, no pills/icons.
-        std::string line = std::string(FG_INFO) + " " + tildeAbbrev(cwd);
-        if (!gitBranch.empty()) line += "  " + gitBranch;
-        return line + RESET;
+        std::string plain = " " + tildeAbbrev(cwd);
+        if (!gitBranch.empty()) plain += "  " + gitBranch;
+        plain = truncRightCols(plain, budget);
+        return std::string(FG_INFO) + plain + RESET;
     }
-    int pillOverhead = 1 + 1 + 4; // icon + space-after-icon + 2 padding + 2 rounded caps
+
+    constexpr int pillOverhead = 1 + 1 + 4; // icon + space + 2 inner spaces + 2 rounded caps
+    if (budget <= pillOverhead) {
+        return std::string(FG_BLUE) + truncLeftCols(tildeAbbrev(cwd), budget) + RESET;
+    }
+
+    // Reserve space for the git branch pill when both fit cleanly; shorten cwd
+    // smoothly (tilde first, then left-ellipsis) instead of letting cwd push
+    // the branch pill off or collide with the top-right jobs widget.
+    std::string branchText = gitBranch;
+    int branchVis = chromeDisplayWidth(branchText);
+    bool showBranch = !branchText.empty();
+    int branchFullW = showBranch ? (branchVis + pillOverhead) : 0;
+
     std::string dirText = cwd;
-    int dirVisible = (int)cwd.size();
-    if (dirVisible + pillOverhead > cols) {
-        int room = cols - pillOverhead;
-        if (room < 0) room = 0;
-        dirText = (int)cwd.size() > room ? cwd.substr(cwd.size() - room) : cwd; // keep the tail
-        dirVisible = (int)dirText.size();
+    int dirVis = chromeDisplayWidth(dirText);
+    if (dirVis + pillOverhead + branchFullW > budget) {
+        std::string abbrev = tildeAbbrev(cwd);
+        if (chromeDisplayWidth(abbrev) < dirVis) {
+            dirText = abbrev;
+            dirVis = chromeDisplayWidth(dirText);
+        }
     }
-    Chip dirPill = makePill(FG_BLUE, std::string(ICON_FOLDER) + " " + dirText, 1 + 1 + dirVisible);
+
+    if (showBranch) {
+        constexpr int kMinDirChars = 8;
+        if (budget - branchFullW >= pillOverhead + kMinDirChars) {
+            int maxDirCols = budget - branchFullW - pillOverhead;
+            if (dirVis > maxDirCols) {
+                dirText = truncLeftCols(dirText, maxDirCols);
+                dirVis = chromeDisplayWidth(dirText);
+            }
+        } else if (budget - (pillOverhead + kMinDirChars) >= pillOverhead + 4) {
+            // Very narrow: keep both dir and truncated branch.
+            int maxBranchCols = budget - (pillOverhead + kMinDirChars) - pillOverhead;
+            branchText = truncRightCols(branchText, maxBranchCols);
+            branchVis = chromeDisplayWidth(branchText);
+            branchFullW = branchVis + pillOverhead;
+            int maxDirCols = budget - branchFullW - pillOverhead;
+            if (dirVis > maxDirCols) {
+                dirText = truncLeftCols(dirText, maxDirCols);
+                dirVis = chromeDisplayWidth(dirText);
+            }
+        } else {
+            showBranch = false;
+            branchFullW = 0;
+        }
+    }
+
+    if (dirVis + pillOverhead > budget) {
+        int room = budget - pillOverhead;
+        dirText = truncLeftCols(dirText, room);
+        dirVis = chromeDisplayWidth(dirText);
+    }
+
+    Chip dirPill = makePill(FG_BLUE, std::string(ICON_FOLDER) + " " + dirText, 1 + 1 + dirVis);
     std::string line = dirPill.ansi;
     int width = dirPill.width;
-    if (!gitBranch.empty() && width + (int)gitBranch.size() + pillOverhead <= cols) {
-        Chip branchPill = makePill(FG_GREEN, std::string(ICON_BRANCH) + " " + gitBranch,
-                                    1 + 1 + (int)gitBranch.size());
-        line += branchPill.ansi; // no gap -- caps touch, forming the divider notch
+    if (showBranch && width + branchFullW <= budget) {
+        Chip branchPill = makePill(FG_GREEN, std::string(ICON_BRANCH) + " " + branchText,
+                                    1 + 1 + branchVis);
+        line += branchPill.ansi;
+        width += branchPill.width;
+    }
+    for (const auto& cp : arkchrome::pillsForSlot("top")) {
+        int vis = chromeDisplayWidth(cp.text);
+        if (width + vis + 4 <= budget) {
+            Chip c = makePill(cp.colorAnsi.c_str(), cp.text, vis);
+            line += c.ansi;
+            width += c.width;
+        }
     }
     return line;
 }
 
-void paintChrome(const std::string& cwd, const std::string& gitBranch,
-                  double sessionSeconds, const HwStats& hw) {
+std::string topBar(const std::string& cwd, const std::string& gitBranch) {
     int rows, cols;
-    if (!getTerminalSize(rows, cols) || rows <= 2) return;
+    if (!getTerminalSize(rows, cols)) cols = 80;
+    return chromeTopBarForWidth(cwd, gitBranch, cols, 0);
+}
 
-    // ---- bottom bar: [user+session pill] ... padding ... [cpu+mem pill] ----
-    char host[256] = {0};
-    gethostname(host, sizeof(host) - 1);
-    const char* user = getenv("USER");
-    std::string userHost = std::string(user ? user : "user") + "@" + host;
-    std::string sessionStr = formatSession(sessionSeconds);
+ChromeBarLayout chromeBottomBarLayout(const std::string& userHost, const std::string& sessionStr,
+                                      const HwStats& hw, bool ssh, int cols) {
+    ChromeBarLayout lay;
+    if (cols < 1) return lay;
 
-    if (plainChrome()) {
-        // Flat one-line bottom bar: " user@host  <session>  cpu N%  mem X/YG".
-        // No pills, no right-justify -- just plain text at the last row (and the
-        // plain top bar at row 1 when pinned).
-        char hb[80];
-        snprintf(hb, sizeof(hb), "cpu %.0f%%  mem %.1f/%.1fG", hw.cpuPercent, hw.memUsedGB, hw.memTotalGB);
-        std::string line = std::string(FG_INFO) + " " + userHost + "  " + sessionStr + "  " + hb + RESET;
-        if (chromeTopPinned()) {
-            printf("\x1b[1;1H\x1b[2K%s", topBar(cwd, gitBranch).c_str());
-            paintJobPill(cols);
+    auto makeLeftFull = [&](const std::string& uh, bool withSession) -> Chip {
+        int uhW = chromeDisplayWidth(uh);
+        if (withSession && !sessionStr.empty()) {
+            int sesW = chromeDisplayWidth(sessionStr);
+            std::string txt = std::string(ssh ? ICON_SSH : ICON_USER) + " " + uh +
+                              "  " + ICON_CLOCK + " " + sessionStr;
+            return makePill(ssh ? FG_GREEN : FG_INFO, txt, 1 + 1 + uhW + 2 + 1 + 1 + sesW);
         }
-        printf("\x1b[%d;1H\x1b[2K%s", rows, line.c_str());
-        fflush(stdout);
-        return;
-    }
-
-    // In an SSH session, swap the user icon for a "server" glyph and glow the
-    // chip green -- an at-a-glance "you're on a remote box" signal. user@host
-    // is already the REMOTE's (ark reads the machine it runs on).
-    bool ssh = inSshSession();
-    std::string leftText = std::string(ssh ? ICON_SSH : ICON_USER) + " " + userHost +
-                           "  " + ICON_CLOCK + " " + sessionStr;
-    int leftVisible = 1 + 1 + (int)userHost.size() + 2 + 1 + 1 + (int)sessionStr.size();
-    Chip leftPill = makePill(ssh ? FG_GREEN : FG_INFO, leftText, leftVisible);
+        std::string txt = std::string(ssh ? ICON_SSH : ICON_USER) + " " + uh;
+        return makePill(ssh ? FG_GREEN : FG_INFO, txt, 1 + 1 + uhW);
+    };
 
     char cpubuf[16], membuf[48];
     snprintf(cpubuf, sizeof(cpubuf), "%3.0f%%", hw.cpuPercent);
     snprintf(membuf, sizeof(membuf), "  mem %.1f/%.1fG", hw.memUsedGB, hw.memTotalGB);
-    // GPU segment (macOS only; -1 = unavailable): "  gpu N%", green under load,
-    // yellow past GPU_WARN. Past GPU_DANGER it turns into a loud, explicit
-    // "  ⚡ WARNING gpu N%" in BOLD red -- the ⚡ moved off the prompt (where a
-    // wide glyph desynced the cursor) and lives here, spelled out, so a cooking
-    // GPU is unmissable. The whole pill also flips to a brighter danger red.
-    // gpuPlain tracks the on-screen COLUMN width (⚡ is a 2-cell glyph) so the
-    // pill's right-alignment math stays correct.
     std::string gpuPlain, gpuColored;
     if (hw.gpuPercent >= 0) {
         char g[24]; snprintf(g, sizeof g, "gpu %.0f%%", hw.gpuPercent);
         if (hw.gpuPercent >= GPU_DANGER) {
             std::string body = std::string("\xe2\x9a\xa1 WARNING ") + g; // ⚡ WARNING gpu N%
             gpuColored = std::string("  ") + "\x1b[1;38;2;255;70;70m" + body + "\x1b[22m" + FG_RED;
-            // width: 2 leading spaces + ⚡(2 cols) + rest of body (bytes after the
-            // 3-byte ⚡ are all single-column ASCII).
             gpuPlain = std::string("  ") + "XX" + body.substr(3);
         } else {
-            const char* col = hw.gpuPercent >= GPU_WARN ? "\x1b[38;2;224;175;104m" // yellow
-                                                        : FG_GREEN;
+            const char* col = hw.gpuPercent >= GPU_WARN ? "\x1b[38;2;224;175;104m" : FG_GREEN;
             gpuPlain = std::string("  ") + g;
             gpuColored = std::string("  ") + col + g + FG_RED;
         }
     }
-    // The bolt icon is colored blue specifically, then switches back to FG_RED
-    // (makePill's base accent) for the stats -- a per-glyph color override.
-    std::string rightText = std::string(FG_BLUE) + ICON_CPU + FG_RED + " " + cpubuf + gpuColored + membuf;
-    int rightVisible = 1 + 1 + (int)std::string(cpubuf).size() + (int)gpuPlain.size() + (int)std::string(membuf).size();
-    Chip rightPill = makePill(chromeGpuDanger() ? "\x1b[38;2;255;70;70m" : FG_RED, rightText, rightVisible);
+    const char* rightAccent = (hw.gpuPercent >= GPU_DANGER) ? "\x1b[38;2;255;70;70m" : FG_RED;
+    std::string rightTextFull = std::string(FG_BLUE) + ICON_CPU + FG_RED + " " + cpubuf + gpuColored + membuf;
+    int rightVisFull = 1 + 1 + (int)std::strlen(cpubuf) + (int)gpuPlain.size() + (int)std::strlen(membuf);
+    Chip rightPillFull = makePill(rightAccent, rightTextFull, rightVisFull);
 
-    int usedWidth = leftPill.width + rightPill.width;
-    int pad = cols - usedWidth;
-    if (pad < 1) pad = 1;
+    // Compact fallback right pill (CPU only) for very narrow windows so stats
+    // stay visible instead of vanishing into a huge empty gap.
+    std::string rightTextCompact = std::string(FG_BLUE) + ICON_CPU + FG_RED + " " + cpubuf;
+    Chip rightPillCompact = makePill(rightAccent, rightTextCompact, 1 + 1 + (int)std::strlen(cpubuf));
 
-    std::string bottomLine = leftPill.ansi + std::string(pad, ' ') + rightPill.ansi;
+    Chip leftPill = makeLeftFull(userHost, /*withSession=*/true);
+    Chip rightPill = rightPillFull;
 
-    // Pinned top bar (ARK_CHROME_TOP=pinned only): the cwd+branch header fixed
-    // at row 1, which sits OUTSIDE the 2..N-1 scroll region so output never
-    // disturbs it. In the default "inline" mode this is skipped -- the header is
-    // printed by main.cpp above each prompt so it scrolls into scrollback.
-    if (chromeTopPinned()) {
-        printf("\x1b[1;1H\x1b[2K%s", topBar(cwd, gitBranch).c_str());
-        paintJobPill(cols);
+    // Smooth responsive scaling ladder: keep BOTH left & right flush-aligned
+    // across all window sizes instead of snapping the entire right pill away.
+    if (leftPill.width + 1 + rightPill.width > cols) {
+        // Step 1: drop session timer from left pill.
+        Chip noSes = makeLeftFull(userHost, false);
+        if (noSes.width + 1 + rightPill.width <= cols) {
+            leftPill = noSes;
+        } else {
+            // Step 2: try shortening user@host to user (or truncating user@host)
+            // while keeping full right stats.
+            std::string shortUh = userHost;
+            size_t at = userHost.find('@');
+            if (at != std::string::npos && at > 0) shortUh = userHost.substr(0, at);
+            int availLeft = cols - rightPill.width - 1 - 6; // 6 = icon + space + 2 pad + 2 caps
+            if (availLeft >= 4) {
+                std::string fitUh = chromeDisplayWidth(shortUh) <= availLeft
+                                        ? shortUh
+                                        : truncRightCols(userHost, availLeft);
+                leftPill = makeLeftFull(fitUh, false);
+            } else if (cols >= rightPillCompact.width + 1 + 6 + 4) {
+                // Step 3: compact right pill (CPU%) + compact left pill.
+                rightPill = rightPillCompact;
+                int availL2 = cols - rightPill.width - 1 - 6;
+                std::string fitUh = chromeDisplayWidth(shortUh) <= availL2
+                                        ? shortUh
+                                        : truncRightCols(userHost, availL2);
+                leftPill = makeLeftFull(fitUh, false);
+            }
+        }
     }
 
-    // The pinned BOTTOM bar, absolute-positioned to the last row (outside the
-    // scroll region, so ordinary output never disturbs it). Cursor safety around
-    // this call is the caller's job (reassertChrome saves/restores).
-    printf("\x1b[%d;1H\x1b[2K%s", rows, bottomLine.c_str());
+    std::string leftAnsi = leftPill.ansi;
+    int leftTotalW = leftPill.width;
+    if (leftTotalW + 1 + rightPill.width <= cols) {
+        for (const auto& cp : arkchrome::pillsForSlot("bottom-left")) {
+            int vis = chromeDisplayWidth(cp.text);
+            if (leftTotalW + vis + 4 + 1 + rightPill.width <= cols) {
+                Chip c = makePill(cp.colorAnsi.c_str(), cp.text, vis);
+                leftAnsi += c.ansi;
+                leftTotalW += c.width;
+            }
+        }
+    }
+    std::string rightAnsi;
+    int rightTotalW = rightPill.width;
+    if (leftTotalW + 1 + rightTotalW <= cols) {
+        for (const auto& cp : arkchrome::pillsForSlot("bottom-right")) {
+            int vis = chromeDisplayWidth(cp.text);
+            if (leftTotalW + 1 + rightTotalW + vis + 4 <= cols) {
+                Chip c = makePill(cp.colorAnsi.c_str(), cp.text, vis);
+                rightAnsi += c.ansi;
+                rightTotalW += c.width;
+            }
+        }
+    }
+    rightAnsi += rightPill.ansi;
+
+    if (leftTotalW + 1 + rightTotalW <= cols) {
+        lay.leftAnsi = std::move(leftAnsi);
+        lay.leftWidth = leftTotalW;
+        lay.rightAnsi = std::move(rightAnsi);
+        lay.rightWidth = rightTotalW;
+        lay.rightCol = cols - rightTotalW + 1;
+    } else if (leftTotalW <= cols) {
+        lay.leftAnsi = std::move(leftAnsi);
+        lay.leftWidth = leftTotalW;
+    } else if (rightPill.width <= cols) {
+        lay.rightAnsi = rightPill.ansi;
+        lay.rightWidth = rightPill.width;
+        lay.rightCol = cols - rightPill.width + 1;
+    } else {
+        std::string shortText = truncRightCols(" " + userHost, cols);
+        lay.leftAnsi = std::string(FG_INFO) + shortText + RESET;
+        lay.leftWidth = chromeDisplayWidth(shortText);
+    }
+    return lay;
+}
+
+static void paintChromeForSize(int rows, int cols, const std::string& cwd,
+                               const std::string& gitBranch, double sessionSeconds,
+                               const HwStats& hw) {
+    if (rows <= 2 || cols <= 0) return;
+
+    char host[256] = {0};
+    gethostname(host, sizeof(host) - 1);
+    const char* user = getenv("USER");
+    std::string userHost = std::string(user ? user : "user") + "@" + host;
+    std::string sessionStr = formatSession(sessionSeconds);
+
+    // Disable auto-wrap (DECAWM, ?7l) for the duration of bar painting so
+    // writing up to exact column `cols` on row 1 and row `rows` NEVER triggers
+    // pending-wrap scrolling on any terminal (macOS/Linux/Windows ConPTY) and
+    // leaves ZERO gap at the right edge across every window width.
+    fputs("\x1b[?7l", stdout);
+
+    if (plainChrome()) {
+        char hb[80];
+        snprintf(hb, sizeof(hb), "cpu %.0f%%  mem %.1f/%.1fG", hw.cpuPercent, hw.memUsedGB, hw.memTotalGB);
+        std::string plainBot = truncRightCols(" " + userHost + "  " + sessionStr + "  " + hb, cols);
+        std::string line = std::string(FG_INFO) + plainBot + RESET;
+        if (chromeTopPinned()) {
+            Chip jobs = jobPill();
+            int resR = (jobs.width > 0 && jobs.width + 2 <= cols) ? (jobs.width + 1) : 0;
+            printf("\x1b[1;1H\x1b[2K%s", chromeTopBarForWidth(cwd, gitBranch, cols, resR).c_str());
+            if (resR > 0 || (jobs.width > 0 && jobs.width <= cols)) paintJobPill(cols, jobs);
+        }
+        printf("\x1b[%d;1H\x1b[2K%s", rows, line.c_str());
+        fputs("\x1b[?7h", stdout);
+        fflush(stdout);
+        return;
+    }
+
+    ChromeBarLayout bot = chromeBottomBarLayout(userHost, sessionStr, hw, inSshSession(), cols);
+
+    if (chromeTopPinned()) {
+        Chip jobs = jobPill();
+        int resR = (jobs.width > 0 && jobs.width + 2 <= cols) ? (jobs.width + 1) : 0;
+        std::string topLeft = chromeTopBarForWidth(cwd, gitBranch, cols, resR);
+        printf("\x1b[1;1H\x1b[2K%s", topLeft.c_str());
+        if (resR > 0) paintJobPill(cols, jobs);
+    }
+
+    // Paint the bottom bar with absolute cursor positioning for the right-hand
+    // stats pill so left-side glyph rendering can never shift the right edge
+    // or create a 1-column gap at any window size.
+    printf("\x1b[%d;1H\x1b[2K", rows);
+    if (!bot.leftAnsi.empty()) fputs(bot.leftAnsi.c_str(), stdout);
+    if (!bot.rightAnsi.empty() && bot.rightCol >= 1)
+        printf("\x1b[%d;%dH%s", rows, bot.rightCol, bot.rightAnsi.c_str());
+
+    fputs("\x1b[?7h", stdout);
     fflush(stdout);
+}
+
+void paintChrome(const std::string& cwd, const std::string& gitBranch,
+                  double sessionSeconds, const HwStats& hw) {
+    int rows, cols;
+    if (!getTerminalSize(rows, cols) || rows <= 2) return;
+    paintChromeForSize(rows, cols, cwd, gitBranch, sessionSeconds, hw);
 }
 
 // ── Startup banner ("the zsh thing" + the ⚡ logo) ───────────────────────────
@@ -620,8 +961,35 @@ std::string osReleaseField(const std::string& text, const char* key) {
 }
 #endif
 
+#ifdef _WIN32
+std::string regReadStr(HKEY root, const char* subkey, const char* valueName) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExA(root, subkey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) return "";
+    char buf[256] = {0};
+    DWORD type = 0, sz = sizeof(buf) - 1;
+    std::string out;
+    if (RegQueryValueExA(hKey, valueName, nullptr, &type, (LPBYTE)buf, &sz) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        out = rtrim(std::string(buf));
+    }
+    RegCloseKey(hKey);
+    return out;
+}
+
+DWORD regReadDword(HKEY root, const char* subkey, const char* valueName, DWORD fallback = 0) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExA(root, subkey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) return fallback;
+    DWORD val = fallback, type = 0, sz = sizeof(val);
+    if (RegQueryValueExA(hKey, valueName, nullptr, &type, (LPBYTE)&val, &sz) != ERROR_SUCCESS || type != REG_DWORD) {
+        val = fallback;
+    }
+    RegCloseKey(hKey);
+    return val;
+}
+#endif
+
 // ── Banner system-info (per-platform; each returns display text, "" unknown) ─
-std::string biOsName() {           // "macOS 26.3.1" / "Ubuntu 22.04.3 LTS"
+std::string biOsName() {           // "macOS 26.3.1" / "Ubuntu 22.04.3 LTS" / "Windows 11 Pro 24H2"
 #if defined(__APPLE__)
     return "macOS " + sysctlStr("kern.osproductversion");
 #elif defined(__linux__)
@@ -630,14 +998,37 @@ std::string biOsName() {           // "macOS 26.3.1" / "Ubuntu 22.04.3 LTS"
     if (!pretty.empty()) return pretty;
     std::string n = osReleaseField(os, "NAME="), v = osReleaseField(os, "VERSION_ID=");
     return n.empty() ? "Linux" : n + (v.empty() ? "" : " " + v);
+#elif defined(_WIN32)
+    const char* kCV = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    std::string prod = regReadStr(HKEY_LOCAL_MACHINE, kCV, "ProductName");
+    std::string disp = regReadStr(HKEY_LOCAL_MACHINE, kCV, "DisplayVersion");
+    std::string bld  = regReadStr(HKEY_LOCAL_MACHINE, kCV, "CurrentBuildNumber");
+    int buildNum = bld.empty() ? 0 : std::atoi(bld.c_str());
+    if (buildNum >= 22000) {
+        size_t pos = prod.find("Windows 10");
+        if (pos != std::string::npos) prod.replace(pos, 10, "Windows 11");
+    }
+    if (prod.empty()) prod = (buildNum >= 22000) ? "Windows 11" : "Windows";
+    if (!disp.empty()) prod += " " + disp;
+    return prod;
 #else
     return "";
 #endif
 }
-std::string biKernel() {           // "Darwin 27.0.0" / "Linux 6.5.0" (uname is POSIX)
+std::string biKernel() {           // "Darwin 27.0.0" / "Linux 6.5.0" / "Windows NT 10.0.26300"
+#ifdef _WIN32
+    const char* kCV = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    DWORD maj = regReadDword(HKEY_LOCAL_MACHINE, kCV, "CurrentMajorVersionNumber", 10);
+    DWORD min = regReadDword(HKEY_LOCAL_MACHINE, kCV, "CurrentMinorVersionNumber", 0);
+    std::string bld = regReadStr(HKEY_LOCAL_MACHINE, kCV, "CurrentBuildNumber");
+    std::string k = "Windows NT " + std::to_string(maj) + "." + std::to_string(min);
+    if (!bld.empty()) k += "." + bld;
+    return k;
+#else
     struct utsname u;
     if (uname(&u) == 0) return std::string(u.sysname) + " " + u.release;
     return "";
+#endif
 }
 std::string biModel() {
 #if defined(__APPLE__)
@@ -646,6 +1037,11 @@ std::string biModel() {
     std::string m = rtrim(readWholeFile("/sys/devices/virtual/dmi/id/product_name"));
     if (!m.empty()) return m;
     struct utsname u; return uname(&u) == 0 ? u.machine : "";
+#elif defined(_WIN32)
+    std::string m = regReadStr(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\BIOS", "SystemProductName");
+    if (!m.empty() && m != "System Product Name") return m;
+    const char* arch = getenv("PROCESSOR_ARCHITECTURE");
+    return arch ? arch : "x86_64";
 #else
     return "";
 #endif
@@ -662,11 +1058,21 @@ std::string biCpu() {
     size_t colon = ci.find(':', p), nl = ci.find('\n', p);
     if (colon == std::string::npos || nl == std::string::npos || colon > nl) return "";
     return rtrim(ci.substr(colon + 1, nl - colon - 1)).erase(0, ci[colon + 1] == ' ' ? 1 : 0);
+#elif defined(_WIN32)
+    return regReadStr(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString");
 #else
     return "";
 #endif
 }
-long biCores() { return sysconf(_SC_NPROCESSORS_ONLN); } // POSIX on both
+long biCores() {
+#ifdef _WIN32
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    return (long)si.dwNumberOfProcessors;
+#else
+    return sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+}
 
 std::string formatUptime() {
     long up = -1;
@@ -678,6 +1084,8 @@ std::string formatUptime() {
 #elif defined(__linux__)
     std::string u = readWholeFile("/proc/uptime");     // "<seconds>.<frac> <idle>"
     if (!u.empty()) up = (long)strtod(u.c_str(), nullptr);
+#elif defined(_WIN32)
+    up = (long)(GetTickCount64() / 1000ULL);
 #endif
     if (up < 0) return "";
     int d = up / 86400, h = (up % 86400) / 3600, m = (up % 3600) / 60;
@@ -895,11 +1303,13 @@ bool queryCursorPos(int& outRow, int& outCol) {
                 break;
             case WantBracket:
                 if (c == '[') { pending += c; st = WantRow; }
+                else if (c == '\x1b') { flushPending(); pending = c; st = WantBracket; }
                 else { flushPending(); arkinput::enqueue(&c, 1); } // ESC then non-'[': user input
                 break;
             case WantRow:
                 if (isdigit((unsigned char)c)) { rowStr += c; pending += c; }
                 else if (c == ';' && !rowStr.empty()) { pending += c; st = WantCol; }
+                else if (c == '\x1b') { flushPending(); pending = c; st = WantBracket; }
                 else { flushPending(); arkinput::enqueue(&c, 1); }
                 break;
             case WantCol:
@@ -909,6 +1319,7 @@ bool queryCursorPos(int& outRow, int& outCol) {
                     outCol = std::atoi(colStr.c_str());
                     return true;
                 }
+                else if (c == '\x1b') { flushPending(); pending = c; st = WantBracket; }
                 else { flushPending(); arkinput::enqueue(&c, 1); }
                 break;
         }
@@ -926,21 +1337,21 @@ bool chromeConsumeResizeRepaint() {
 
 void reassertChrome(const std::string& cwd, const std::string& gitBranch,
                      double sessionSeconds, const HwStats& hw, CursorPolicy policy) {
-    // Config toggle: ARK_CHROME=0 disables the pinned top/bottom bars. When
-    // off, reset the scroll region to the full screen (\x1b[r) so the whole
-    // terminal scrolls normally, and paint nothing. Cheap to check each call.
-    static bool chromeOffReset = false;
-    if (const char* c = getenv("ARK_CHROME"); c && std::string(c) == "0") {
-        // Chrome disabled: drop any scroll region ONCE, then do nothing further.
-        // Emitting \x1b[r on EVERY call (before/after each command AND the ~1Hz
-        // idle tick) was a real bug -- DECSTBM-reset homes the cursor to (1,1),
-        // so a tick firing while the user paused mid-typing yanked the cursor to
-        // the top-left and the line redrew there, making the prompt and commands
-        // appear to nest and glitch. Reset once, then leave the terminal alone.
-        if (!chromeOffReset) { printf("\x1b[r"); fflush(stdout); chromeOffReset = true; }
+    // Config toggle: ARK_CHROME=0 (or ARK_FULL_CUSTOM=1) disables all Ark chrome.
+    // Only reset DECSTBM if WE actually set a scroll region earlier, and wrap in
+    // DECSC/DECRC (\0337 ... \0338) so resetting the region NEVER homes the cursor
+    // to (1,1) on top of a prompt!
+    const char* fc = getenv("ARK_FULL_CUSTOM");
+    bool fullCustom = fc && (std::string(fc) == "1" || std::string(fc) == "true" || std::string(fc) == "on");
+    const char* c = getenv("ARK_CHROME");
+    if (fullCustom || (c && std::string(c) == "0")) {
+        if (g_chromeRegionActive) {
+            printf("\0337\x1b[r\0338");
+            fflush(stdout);
+            g_chromeRegionActive = false;
+        }
         return;
     }
-    chromeOffReset = false; // chrome is on; re-arm the one-shot for a later disable
 
     // Resize handling. A terminal resize REFLOWS the screen -- the terminal
     // moves the previously-visible content (including our pinned top/bottom
@@ -966,8 +1377,8 @@ void reassertChrome(const std::string& cwd, const std::string& gitBranch,
         printf("\x1b[?2026h"); // begin synchronized update (no flicker)
         printf("\x1b[r");      // drop the scroll region so 2J clears everything
         printf("\x1b[2J");     // erase the whole visible screen -- ghosts and all
-        setScrollRegion();     // re-establish the top/bottom margins
-        paintChrome(cwd, gitBranch, sessionSeconds, hw);
+        setScrollRegionForSize(rows, cols);     // re-establish the top/bottom margins
+        paintChromeForSize(rows, cols, cwd, gitBranch, sessionSeconds, hw);
         printf("\x1b[%d;1H", chromeHomeRow()); // fresh cursor home (row 2 if a
                                                // pinned top bar owns row 1)
         printf("\x1b[?2026l"); // end synchronized update
@@ -977,6 +1388,8 @@ void reassertChrome(const std::string& cwd, const std::string& gitBranch,
                                // no meaningful prior cursor position to restore
                                // after a full clear
     }
+
+    if (!haveSize) return;
 
     // Real bug found live: DECSTBM (sent by setScrollRegion()) has a
     // documented side effect -- it moves the cursor to absolute row 1, col 1
@@ -995,14 +1408,15 @@ void reassertChrome(const std::string& cwd, const std::string& gitBranch,
         printf("\x1b" "7"); // DECSC: save the TRUE cursor position, before
                              // DECSTBM's cursor-reset side effect
     }
-    setScrollRegion();
-    paintChrome(cwd, gitBranch, sessionSeconds, hw);
+    setScrollRegionForSize(rows, cols);
+    paintChromeForSize(rows, cols, cwd, gitBranch, sessionSeconds, hw);
     if (policy == CursorPolicy::ForceReseed) {
-        printf("\x1b[%d;1H", chromeHomeRow()); // no valid prior position to
-                                               // protect (startup); row 2 if a
-                                               // pinned top bar owns row 1
+        printf("\x1b[%d;1H\x1b[?25h", chromeHomeRow()); // no valid prior position to
+                                                       // protect (startup); row 2 if a
+                                                       // pinned top bar owns row 1
     } else {
         printf("\x1b" "8"); // DECRC: restore to the TRUE original position
+        if (policy == CursorPolicy::VerifyAndCorrect) printf("\x1b[?25h");
     }
     printf("\x1b[?2026l"); // end synchronized update
     fflush(stdout);

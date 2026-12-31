@@ -1,0 +1,58 @@
+# PowerShell compatibility layer (ARK_COMPAT_PWSH)
+tmp=/tmp/ark_pwsh_test_$$
+rm -rf "$tmp"
+New-Item -ItemType Directory -Path "$tmp" >/dev/null
+
+# $env:VAR assignment, append, expansion, ${env:VAR}, and removal
+$env:ARK_PS_DEMO = "hello"
+echo "env1:$env:ARK_PS_DEMO"
+$env:ARK_PS_DEMO += "_world"
+echo "env2:${env:ARK_PS_DEMO}"
+Test-Path Env:ARK_PS_DEMO
+Remove-Item Env:ARK_PS_DEMO
+Test-Path Env:ARK_PS_DEMO || true
+echo "env3:$env:ARK_PS_DEMO"
+
+# PowerShell scalar assignment, automatic vars, and leading `&` call operator
+$ps_val = "forty_two"
+echo "sc:$ps_val"
+& Write-Output "call_op_ok"
+echo "bools:$true:$false:$null"
+false || true
+(exit 7) || echo "lrc:$LASTEXITCODE"
+
+# Filesystem & text pipeline cmdlets (case-insensitive)
+Set-Content -Path "$tmp/notes.txt" -Value "banana"
+Add-Content -Path "$tmp/notes.txt" -Value "apple"
+Add-Content -Path "$tmp/notes.txt" -Value "cherry"
+Add-Content -Path "$tmp/notes.txt" -Value "apple"
+get-content -Path "$tmp/notes.txt" -TotalCount 2
+Get-Content "$tmp/notes.txt" | Sort-Object -Unique | Select-Object -First 2
+Get-Content "$tmp/notes.txt" | Select-String -Pattern "err"
+Get-Content "$tmp/notes.txt" | Measure-Object -Line
+Test-Path "$tmp/notes.txt" -PathType Leaf
+Test-Path "$tmp" -PathType Container
+Split-Path -Leaf "$tmp/notes.txt"
+Split-Path -Extension "$tmp/notes.txt"
+Join-Path "base" "sub" "file.txt"
+
+# Copy, Rename, Move, Remove
+Copy-Item "$tmp/notes.txt" "$tmp/copy.txt"
+Rename-Item -Path "$tmp/copy.txt" -NewName "renamed.txt"
+Test-Path "$tmp/renamed.txt"
+Get-ChildItem "$tmp" -Name
+Remove-Item -Recurse -Force "$tmp"
+Test-Path "$tmp" || true
+
+# Variables & aliases via cmdlets
+Set-Variable -Name ps_v -Value "ok_var"
+Get-Variable -Name ps_v -ValueOnly
+Remove-Variable ps_v
+Set-Alias -Name ps_greet -Value "echo"
+ps_greet "alias_ok"
+
+# $SHELL is populated
+test -n "$SHELL" && echo "shell_set:yes"
+
+# Disabling ARK_COMPAT_PWSH=0 disables cmdlet & $env: handling cleanly
+ARK_COMPAT_PWSH=0 ./ark -c 'type Write-Output >/dev/null 2>&1 || echo pwsh_disabled'

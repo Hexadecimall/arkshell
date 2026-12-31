@@ -2,16 +2,16 @@
 
 # ⚡ ark
 
-**A from-scratch interactive shell — the best of bash, zsh, fish, and nushell, in one C++20 binary.**
+**A from-scratch cross-platform interactive shell — blending Bash, Zsh, Fish, PowerShell, and Nushell in one C++20 binary.**
 
-No bash or zsh underneath. ark has its *own* lexer, parser, expander, globber, job control, and line editor — plus fish-style autosuggestions, live syntax highlighting, a pinned status bar, and the ability to run itself over SSH on a box that's never heard of it.
+No bash or zsh underneath. ark has its *own* lexer, parser, expander, globber, job control, completion engine, and line editor — plus fish-style autosuggestions, live syntax highlighting, a responsive pinned status bar, multi-shell compatibility (Bash, Zsh, Fish, PowerShell), native JSON-RPC plugins, and the ability to run itself over SSH on a box that's never heard of it.
 
-[![CI](https://github.com/Eclipser9-20/Ark-shell/actions/workflows/ci.yml/badge.svg)](https://github.com/Eclipser9-20/Ark-shell/actions/workflows/ci.yml)
-[![release](https://img.shields.io/github/v/tag/Eclipser9-20/Ark-shell?label=release&sort=semver)](https://github.com/Eclipser9-20/Ark-shell/releases)
+[![CI](https://github.com/Hexadecimall/arkshell/actions/workflows/ci.yml/badge.svg)](https://github.com/Hexadecimall/arkshell/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/tag/Hexadecimall/arkshell?label=release&sort=semver)](https://github.com/Hexadecimall/arkshell/releases)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C)](https://en.cppreference.com/w/cpp/20)
-[![platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)](#install)
-[![stars](https://img.shields.io/github/stars/Eclipser9-20/Ark-shell?style=social)](https://github.com/Eclipser9-20/Ark-shell/stargazers)
+[![platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](#install)
+[![stars](https://img.shields.io/github/stars/Hexadecimall/arkshell?style=social)](https://github.com/Hexadecimall/arkshell/stargazers)
 
 <br>
 
@@ -21,7 +21,7 @@ No bash or zsh underneath. ark has its *own* lexer, parser, expander, globber, j
 
 <br>
 
-⭐ **If ark makes you smile, star it** — it's how a from-scratch shell earns the notability to reach `brew install ark-shell` from Homebrew core.
+⭐ **If ark makes you smile, star it** — it's how a from-scratch shell earns the notability to reach `brew install arkshell` from Homebrew core.
 
 </div>
 
@@ -30,16 +30,20 @@ No bash or zsh underneath. ark has its *own* lexer, parser, expander, globber, j
 **macOS / Linux — Homebrew:**
 
 ```sh
-brew install eclipser9-20/ark-shell/ark-shell
+brew install hexadecimall/arkshell/arkshell
 ```
 
 **Any Unix — one-line installer** (builds from source, no Homebrew needed):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Eclipser9-20/Ark-shell/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Hexadecimall/arkshell/main/install.sh | sh
 ```
 
-<sub>Prebuilt binaries for each release are on the [Releases](https://github.com/Eclipser9-20/Ark-shell/releases) page. From source: see [Building](#building). Arch/AUR: `yay -S ark-shell` (coming soon).</sub>
+**Windows (native `ark.exe`, ConPTY + PowerShell & Git Bash support):**
+
+Download `ark.exe` from the [Releases](https://github.com/Hexadecimall/arkshell/releases) page (or build via `make windows`), place it on your `PATH` (for example `%USERPROFILE%\.local\bin\ark.exe`), and point a Windows Terminal profile at it.
+
+<sub>Prebuilt binaries for macOS, Linux (`x86_64` / `aarch64`), and Windows (`x86_64`) are on the [Releases](https://github.com/Hexadecimall/arkshell/releases) page. From source: see [Building](#building). Arch/AUR: `yay -S arkshell` (coming soon).</sub>
 
 ## 60-second tour
 
@@ -54,108 +58,71 @@ for f in *.md; do echo "$f"; done | wc -l
 # the stuff bash makes you install plugins for — built in:
 #  · dim ghost-text autosuggestions from your history + the current dir (→ to accept)
 #  · live syntax highlighting; unknown commands flash red before you hit Enter
-#  · Tab completes flags straight from a command's man page
+#  · Tab completes flags straight from a command's man page + fish/bash/zsh completions
+
+# mix shell syntaxes seamlessly, or lock one on with ARK_SYNTAX_*
+ARK_SYNTAX_ZSH=1 ark -c 'a=(one two); echo ${a[1]}'       # one (1-indexed Zsh arrays)
+ARK_SYNTAX_FISH=1 ark -c 'set x hi; echo $x (echo fish)'  # hi fish
+ARK_SYNTAX_PWSH=auto ark -c '1..4 | Where-Object { $_ -gt 2 } | ForEach-Object { $_ * 10 }'
 
 ARK_NU_MODE=1 ark -c 'ls'        # nushell-style bordered table
 uvar EDITOR nvim                 # a variable that persists across windows AND reboots
 assh you@server                  # your shell + editing on a box with nothing installed
 ```
 
-Everything above is one static binary. No runtime, no plugin manager, no framework.
+Everything above is one native binary. No runtime, no plugin manager, no framework.
 
 ## Why ark?
 
 Most "modern shells" are a config layer on top of zsh. **ark isn't.** It's a real shell written from zero in C++20 — which means it can do things a plugin can't:
 
 - **`assh user@host` — your shell, on any box, with nothing installed there.** ark ships the matching prebuilt binary over SSH, runs it as your interactive shell, and deletes it on exit. No install, no config left behind on the remote. Your fish-style editing, your prompt, everywhere.
-- **A pinned status bar that survives scrolling** — cwd + git branch up top, `user@host` + session time + live CPU/memory down bottom, held in place with a real scroll region. Or go fully plain with one setting.
-- **It's one static-ish binary.** `make && make install`. No runtime, no plugin manager, no framework.
+- **Responsive pinned status bar with clean TUI handoff** — cwd + git branch + jobs up top, `user@host` + session time + live CPU/memory/GPU down bottom, flush-aligned across all window widths with automatic full-screen handoff for editors, pagers, and TUIs. Or disable all chrome with `ARK_CHROME=0` / `ARK_FULL_CUSTOM=1`.
+- **Use your existing configs and plugins across shells** — Bash, Zsh (including Oh My Zsh, ZLE, `setopt`, `zstyle`), Fish, and PowerShell syntax/cmdlets can be enabled individually or together, alongside JSON-RPC binary plugins in any language (Rust, Go, C/C++, Python).
+- **One native binary across macOS, Linux, and Windows.** `make && make install`. No runtime, no framework.
 
 ## Features
 
-- **Full POSIX-ish language** — pipelines, `&&`/`||`/`;`, subshells, `if`/`for`/`while`/`case`, functions, `local`, `break`/`continue`/`return`, here-docs (`<<`, `<<-`, `<<'EOF'`), redirections, background jobs + real job control (Ctrl-Z/`fg`/`bg`).
-- **Rich expansion** — `${VAR:-def}` `${VAR#pfx}` `${VAR%sfx}` `${VAR/a/b}` `${VAR:off:len}`, `$(cmd)`, arithmetic `$(( ))`, brace expansion `{a,b}`/`{1..9}`, recursive `**` globs, tilde.
+- **Full POSIX / Bash / Zsh / Fish / PowerShell language** — pipelines, `&&`/`||`/`;`, subshells, `if`/`for`/`while`/`until`/`case`/`select`, functions, `local`, `break`/`continue`/`return`, here-docs (`<<`, `<<-`, `<<'EOF'`), here-strings (`<<<`), process substitution (`<(...)` / `>(...)`), sparse & associative arrays, redirections, and background jobs with real job control (Ctrl-Z/`fg`/`bg`).
+- **Rich expansion** — `${VAR:-def}` `${VAR#pfx}` `${VAR%sfx}` `${VAR/a/b}` `${VAR:off:len}`, Zsh expansion flags & modifiers, `$(cmd)`, arithmetic `$(( ))` / `(( ))`, brace expansion `{a,b}`/`{1..9}`, recursive `**` globs, tilde, and `$env:VAR` (PowerShell).
+- **Per-shell compatibility & syntax toggles** — enable any combination of Bash, Zsh, Fish, and PowerShell (`ARK_COMPAT="bash,zsh,fish,pwsh"` / `ARK_COMPAT_*`), and control per-shell syntax activation with `ARK_SYNTAX_BASH`, `ARK_SYNTAX_ZSH`, `ARK_SYNTAX_FISH`, and `ARK_SYNTAX_PWSH` (`auto`, `1`/`always`, or `0`/`off`, also via `--syntax-<shell>=...`).
+- **Native PowerShell support** — 40+ native in-process cmdlets (`Get-ChildItem`, `Get-Content`, `Set-Content`, `Test-Path`, `Select-String`, `Where-Object`, `ForEach-Object`, `Sort-Object`, `Measure-Object`, `ConvertFrom-Json`, `ConvertTo-Json`, `New-Guid`, etc.), `$env:VAR` / `$var = val`, `&` call operator, `.ps1` execution, and automatic full PowerShell syntax detection (`ARK_SYNTAX_PWSH=auto`) with bidirectional CWD/env/variable sync to `pwsh`/`powershell` (plus a built-in native fallback when `pwsh` is not installed).
+- **Full-custom mode (`ARK_FULL_CUSTOM=1`)** — ditches all Ark HUD, chrome, banner, and prompt so your own config (`ARK_CUSTOM_CONFIG=~/.zshrc`, Oh My Zsh, custom prompts, etc.) owns the entire shell experience, while respecting `HISTFILE`.
 - **fish-style autosuggestions** — dim ghost text from history + files, context-aware (a match from the current directory wins). Accept with →/Ctrl-F/Tab.
 - **Real-time syntax highlighting** — commands, flags, strings, variables colored as you type; unknown commands flagged before you hit Enter.
-- **Powerful Tab completion** — commands, paths, a background index of your whole home tree, and flags pulled straight from a command's **man page**.
+- **Multi-engine Tab completion** — native `.ark` completions, Fish `.fish` completions, lazy Bash (`COMPREPLY`) and Zsh (`compadd`) completion bridges, a background home-tree index, man-page flag scraping, and custom completion folders (`ARK_COMPLETIONS_DIR`, `ARK_COMPLETION_DIRS`, `ark-completions`).
+- **Native & JSON-RPC plugin system** — load `.ark`, `.zsh`, `.bash`, `.fish`, `.ps1`, or external JSON-RPC executable plugins (Rust, Go, etc.) with custom commands, hooks, ghost-text providers, and status-bar pills (`ark-plugin`, `ark-bridge`).
 - **Metadata globbing** — `*.log(.mh-1)` (modified in the last hour), `*(/)` (dirs), `*(.L+1000)` (files over 1000 bytes), `*(x)` (executable), and more.
-- **Universal variables** — `uvar NAME VALUE` persists across every window *and* survives reboot.
-- **Shared history** — live across all tabs/panes; `private` mode pauses it.
-- **Spelling correction & install hints** — `gti` → "did you mean `git`?"; an unknown-but-real tool offers to install it via your package manager (brew/apt/dnf/pacman…), one keypress.
-- **nushell mode** — `ls` as a bordered, colorized table (`ARK_NU_MODE=1`).
-- **Colorized `ls`**, spelling autocorrect, an embedded startup banner, and a fully-commented config where **every** feature is one uncomment away.
-- **`arky` — an IDE inside the shell.** Tabs, file explorer, mouse, Python + C/C++ (clangd when you have it). See below.
+- **Universal variables & live shared history** — `uvar NAME VALUE` persists across every window *and* survives reboot; history syncs live across tabs/panes (`private` pauses it).
+- **Spelling correction & install hints** — `gti` → "did you mean `git`?"; an unknown-but-real tool offers to install it via your package manager (`brew`/`apt`/`dnf`/`pacman`/`winget`/`scoop`…), one keypress.
+- **nushell mode** — `ls` and JSON output as bordered, colorized tables (`ARK_NU_MODE=1`).
 
-## arky
+## Multi-shell syntax & custom config examples
 
-`arky [file]` is ark's editor as a full IDE: a menu bar, tabs, a file explorer, and the mouse — all in the terminal, all built into the one binary. `arky` is a symlink to `ark`, so it works from any shell, not just from inside ark. `arky-settings` opens its own config.
+```sh
+# Lock a shell's syntax always-on (in ~/.config/ark/ark.config or CLI flags)
+export ARK_SYNTAX_ZSH=1           # always Zsh syntax (1-indexed arrays, Zsh expansions)
+export ARK_SYNTAX_BASH=1          # always Bash syntax (0-indexed arrays, extglob)
+export ARK_SYNTAX_FISH=1          # always Fish syntax (`set`, `(cmd)`, `end`, `and`/`or`)
+export ARK_SYNTAX_PWSH=auto       # auto-switch on full PowerShell syntax when seen (1 = always)
 
-- **Explorer** — `^E` focuses it: `↑↓` move, `Enter` opens, `←`/`Backspace` go up, letters jump by first character, `[` and `]` resize it, `^E` returns to the editor.
-- **Tabs** — `^T` next, `^Y` previous, `Ctrl+PageUp`/`Ctrl+PageDown` either way. Opening a file from the explorer opens a tab.
-- **Command palette** — `^P`. Everything reachable by key is reachable here by name, so nothing hides behind a chord you have to already know.
-- **Mouse** — click to place the cursor, click a tab to switch, click a file to open, wheel to scroll.
-
-### C and C++
-
-The file extension picks the toolchain. `^R` compiles and runs; `^B` builds — and if the file sits anywhere inside a CMake project, `^B` builds the *project*, not the one file.
-
-If `clangd` is installed, arky speaks LSP to it: real diagnostics from a real compiler front end, and semantic colour that knows your own types from your functions. Without clangd you still get a full C/C++ lexer, so nothing looks broken while it indexes — or if you never install it.
-
-```ini
-cc     = cc          # your compilers; cc/c++ are the defaults
-cxx    = c++
-cflags = -O2 -Wall -Wextra -std=c++20
-cmake  = on          # a buffer inside a CMake project builds the project
-clangd = on          # keep build/compile_commands.json fresh
-
-menu = on            # arky chrome — each of these can be turned off,
-tabs = on            # or turned ON for plain ark-py
-explorer = on
-explorer_width = 24
-mouse = on
-dialog = off         # prompts as a centered box with the page dimmed
+# Or run from the command line without editing ark.config:
+ark --syntax-pwsh=auto
+ark --syntax-zsh=1
+ark --full-custom=1 --custom-config=~/.zshrc
 ```
-
-## ark-py
-
-`ark-py [file.py]` is the same editor with none of the chrome — just the buffer. It opens a full editor in the terminal — no language server, no Node, no plugins. The Python intelligence is a from-scratch analyzer built into ark.
-
-- **Live diagnostics** — errors appear inline, to the right of the offending line, as you type.
-- **Completion** — scope-aware, with signatures. It indexes what you actually `import`: the stdlib, site-packages, and your own modules sitting next to the file. Nothing is executed, only parsed.
-- **Inline suggestions** — dim ghost text ahead of the cursor. **Tab** takes the whole thing, **shift+Tab** one word, **^N** opens the list instead.
-- **Run and build** — `^R` runs the buffer (`^G` sets `sys.argv`); `^B` compiles, to bytecode or natively via your own toolchain.
-- `^O` open · `^S` save · `^A` select all · `^X`/`^C`/`^V` cut/copy/paste via the system clipboard · `^K` hover · `^]` go to definition · `^Q` quit.
-
-Settings live in `~/.config/ark/arkpy.config`, written fully commented on first run:
-
-```ini
-ghost      = on     # inline suggestions
-min_prefix = 2      # characters before one appears
-args       = --verbose in.txt    # passed to your program as sys.argv[1:]
-python     = python3
-model_port = 1234   # optional completion server, see below
-```
-
-**Optional completion server.** Point `model_port` at anything that speaks one JSON line each way, and ark-py will ask it for a suggestion — but *only* when its own analyzer has nothing, so the editor never waits on it:
-
-```
-->  {"prefix":"pri","path":"x.py","line":3,"col":4,"before":"...","after":"..."}
-<-  {"completion":"nt()"}
-```
-
-A bare line of text works as a reply too, so a useful server can be a dozen lines of Python. Requests run on a worker thread and are matched back to the prefix that asked, so a slow server degrades to *no suggestion* — never a wrong one.
 
 ## ark vs. the field
 
-| | ark | bash | zsh | fish |
-|---|:--:|:--:|:--:|:--:|
-| From-scratch (no bash/zsh under it) | ✅ | — | — | ✅ |
-| POSIX-style scripting | ✅ | ✅ | ✅ | ✕ |
-| Autosuggestions out of the box | ✅ | ✕ | plugin | ✅ |
-| Syntax highlighting out of the box | ✅ | ✕ | plugin | ✅ |
-| Pinned status bar (built in) | ✅ | ✕ | ✕ | ✕ |
-| Run your shell over SSH, zero remote install | ✅ | ✕ | ✕ | ✕ |
-| Single binary, no framework | ✅ | ✅ | ✅ | ✅ |
+| | ark | bash | zsh | fish | pwsh |
+|---|:--:|:--:|:--:|:--:|:--:|
+| From-scratch native binary | ✅ | ✅ | ✅ | ✅ | ✕ |
+| macOS + Linux + native Windows | ✅ | MSYS/WSL | MSYS/WSL | MSYS/WSL | ✅ |
+| Bash + Zsh + Fish + PowerShell compat | ✅ | Bash | Zsh | Fish | PowerShell |
+| Autosuggestions out of the box | ✅ | ✕ | plugin | ✅ | plugin |
+| Syntax highlighting out of the box | ✅ | ✕ | plugin | ✅ | ✅ |
+| Pinned status bar (built in) | ✅ | ✕ | ✕ | ✕ | ✕ |
+| Run your shell over SSH, zero remote install | ✅ | ✕ | ✕ | ✕ | ✕ |
 
 ## Use ark as your login shell
 
@@ -166,18 +133,23 @@ chsh -s "$(brew --prefix)/bin/ark"
 
 ## Configuration
 
-On first run ark writes `~/.config/ark/ark.config` — a fully commented catalogue of every setting, ready to uncomment. Edit it with `ark-settings`, reload live with `ark-reload`. Every feature is an `ARK_*` toggle documented there. Want it to look like a stock shell? `export ARK_DEFAULT_TERMINAL=1`.
+On first run ark writes `~/.config/ark/ark.config` — a fully commented catalogue of every setting, ready to uncomment. Edit it with `ark-settings`, reload live with `ark-reload`, and inspect active compatibility/syntax modes with `ark-plugin compat`. Every feature is an `ARK_*` toggle documented there. Want it to look like a stock shell? `export ARK_DEFAULT_TERMINAL=1`. Want to hand complete control over to an existing `~/.zshrc` or custom config? `export ARK_FULL_CUSTOM=1` and `export ARK_CUSTOM_CONFIG="$HOME/.zshrc"`.
 
 When a new ark release adds settings, they're **appended** to your existing config — your own aliases and functions are never rewritten, even when a shipped example shares their name. A backup is written first, and deleting a suggestion you don't want makes it stay gone. Anything you actively set that ark no longer understands is reported at startup, with a nearest-match hint if it looks like a typo.
 
 ## Building
 
-Requires a C++20 compiler (clang++ or g++).
+Requires a C++20 compiler (`clang++` or `g++`); cross-compilation uses `zig c++`.
 
 ```sh
-make            # -> ./ark
-make test       # integration tests
-make install    # -> /usr/local/bin/ark   (PREFIX overridable)
+make                # -> ./ark (native host binary)
+make check          # integration tests + settings/spawn guards + C++ unit tests
+make install        # -> /usr/local/bin/ark + assh  (PREFIX overridable)
+
+# Cross-compile targets (using zig c++)
+make linux          # -> ./ark-linux-x86_64
+make linux-arm64    # -> ./ark-linux-aarch64
+make windows        # -> ./ark.exe
 ```
 
 ## License

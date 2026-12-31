@@ -22,12 +22,15 @@ struct ParseError : std::runtime_error {
 
 class Parser {
 public:
-    explicit Parser(std::vector<Token> toks) : toks_(std::move(toks)) {}
+    explicit Parser(std::vector<Token> toks, std::string rawSrc = "")
+        : toks_(std::move(toks)), rawSrc_(std::move(rawSrc)) {}
     std::unique_ptr<Node> parse();
 
 private:
     std::vector<Token> toks_;
+    std::string rawSrc_;
     size_t pos_ = 0;
+    int braceGroupDepth_ = 0;
 
     // Bounds-safe: past the end, return the trailing End sentinel instead of
     // reading OOB. The lexer always appends an End token, so toks_ is never
@@ -66,7 +69,8 @@ private:
     }
     bool atStatementEnd() const {
         TokKind k = peek().kind;
-        return k == TokKind::Newline || k == TokKind::Semi || k == TokKind::DSemi || k == TokKind::End;
+        return k == TokKind::Newline || k == TokKind::Semi || k == TokKind::DSemi ||
+               k == TokKind::SemiAmp || k == TokKind::DSemiAmp || k == TokKind::End;
     }
 
     std::unique_ptr<Node> parseCommand();
@@ -75,10 +79,12 @@ private:
     std::unique_ptr<Node> parsePipelineElement();
     std::unique_ptr<Node> parsePipeline();
     std::unique_ptr<Node> parseStatement();
-    std::unique_ptr<Node> parseStatementList(std::initializer_list<TokKind> stopTokens);
+    std::unique_ptr<Node> parseStatementList(std::initializer_list<TokKind> stopTokens, bool stopOnCloseBrace = false);
     std::unique_ptr<Node> parseIf(bool isElif = false);
-    std::unique_ptr<Node> parseWhile();
+    std::unique_ptr<Node> parseWhile(bool isUntil = false);
     std::unique_ptr<Node> parseFor();
+    std::unique_ptr<Node> parseSelect();
     std::unique_ptr<Node> parseCase();
     std::unique_ptr<Node> parseFunctionDef();
+    std::unique_ptr<Node> parseFunctionBody();
 };

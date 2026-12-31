@@ -145,8 +145,8 @@ class VT:
             return params[idx] if idx < len(params) and params[idx] != 0 else default
 
         if priv:
-            # ?1049h/l -- alternate screen buffer. Full-screen programs (ark-py,
-            # vim, less) switch to it and expect the primary buffer restored
+            # ?1049h/l -- alternate screen buffer. Full-screen programs (vim,
+            # less, htop) switch to it and expect the primary buffer restored
             # untouched on exit. Ignoring it made every post-exit assertion
             # meaningless: the editor's painted rows stayed on the grid and the
             # shell's output landed on top of them.

@@ -2,13 +2,20 @@
 # Binaries produced by `make` (never commit build artifacts; the Homebrew
 # formula and CI build these from source).
 /ark
+/ark.exe
+/ark-linux-*
 /ark-asan
 /arky
 /assh
 /pistin
+/pistin.exe
+/pistin-linux-*
 /pistin.d
 /build/
+/build-win/
+/build-linux-*/
 /build-asan/
+*.exe
 *.o
 *.d
 *.dSYM/
@@ -43,6 +50,9 @@
 # keep these out of git entirely as a first line of defense.
 *.local
 *.secret
+*.pfx
+*.pem
+*.key
 .env
 # Personal multi-machine build helper: contains REMOTE_HOSTS with private
 # hostnames/usernames. Local only, must never be tracked or shipped.

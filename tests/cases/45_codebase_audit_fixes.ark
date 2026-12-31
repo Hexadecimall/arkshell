@@ -1,0 +1,136 @@
+# Codebase audit regression tests (lexer, parser, expand, exec, builtins, hooks, zsh/fish compat)
+
+# 1. Lexer & parser: [[ ... ]] POSIX classes, grouping, negation, quotes, func chain, redirects
+[[ 123 =~ ^[[:digit:]]+$ ]] && echo "re_posix:1"
+[[ (a == a) ]] && echo "dbrk_grp:1"
+[[ !(a == b) ]] && echo "dbrk_not:1"
+[[ -f == -f ]] && echo "dbrk_litop:1"
+[[ "a\"b" == 'a"b' ]] && echo "dbrk_esc:1"
+! [[ -f /nonexistent_ark_audit_xyz ]] && echo "neg_dbrk:1"
+f_chain() { echo "func_chain:1"; } && f_chain
+echo silent >& /dev/null && echo "redir_both:1"
+( echo "sub_redir:1" ) > /tmp/ark_audit_sub_$$ && cat /tmp/ark_audit_sub_$$ && rm -f /tmp/ark_audit_sub_$$
+{ echo "fd3_redir:1" >&3; } 3>/tmp/ark_audit_fd3_$$ && cat /tmp/ark_audit_fd3_$$ && rm -f /tmp/ark_audit_fd3_$$
+{ echo secret > /nonexistent_dir_ark_audit_xyz/x; } 2>/dev/null
+echo "redir_fail:$?"
+
+# 2. Scoping, prefix env, command-sub status, set -e, arithmetic short-circuit, case quoting, procsub
+f_local() { local lx; lx=leaked; }
+f_local
+echo "local_clean:${lx:-clean}"
+export AEV=old
+AEV=new sh -c 'echo "prefix_child:$AEV"'
+AEV=new echo "prefix_arg:$AEV"
+echo "prefix_after:$AEV"
+x=$(false)
+echo "cmdsub_rc:$?"
+set -e
+{ false; } || echo "errexit_or:1"
+set +e
+a=0
+(( 1 ? (a=1) : (a=2) ))
+echo "arith_ternary:$a"
+b=0
+(( 0 && (b=9) ))
+(( 1 || (b=8) ))
+echo "arith_short:$b"
+case foo in
+    '*') echo "case_bad" ;;
+    *)   echo "case_quote:1" ;;
+esac
+cat <(inner_fn() { echo "procsub_fn:1"; }; echo "$(inner_fn)")
+
+# 3. Traps: ERR trap running a failing command must not recurse infinitely
+trap 'false' ERR
+false
+trap - ERR
+echo "trap_err:1"
+
+# 4. Builtins: emulate -L restores nounset, printf negative * width, declare -i +=, typeset -T empty sep, read -ra, getopts
+f_emul_u() {
+    emulate -L zsh
+    setopt nounset
+}
+f_emul_u
+echo "emul_restore:${definitely_unset_audit_var}ok"
+printf 'pad:[%*s]\n' -6 hi
+declare -i di=10
+declare -i di+=5
+echo "int_add:$di"
+typeset -T TSPEC=a:b tspec ""
+echo "empty_sep:$TSPEC"
+emulate bash
+read -ra rarr <<< "one two three"
+echo "read_ra:${#rarr[@]}:${rarr[1]}"
+f_go() {
+    OPTIND=1
+    local opt out=""
+    while getopts "ab:" opt; do
+        out="${out}${opt}:${OPTARG},"
+    done
+    echo "go:$out"
+}
+f_go -a -b val
+f_go -b z -a
+
+# 5. Fish compat: math div0 & unary precedence, string replace -i
+math "1/0" 2>/dev/null
+echo "math_div0:$?"
+echo "math_negpow:$(math -- '-2^2')"
+echo "str_icase:$(string replace -i foo bar 'FOO baz')"
+
+# 6. Zsh expansions: nested subscript, (on) sort with dups, (Pk) indirect, ${?}, quoted default, path=()
+emulate zsh
+s="a:b:c"
+echo "nested_idx:${${(s/:/)s}[2]}"
+arr=(10 2 10 1 2 20 1 10)
+echo "sort_on:${(j:,:)${(on)arr}}"
+typeset -A am=(k1 v1)
+amref=am
+echo "indirect_k:${(Pk)amref}"
+[[ -v am ]] && echo "var_assoc:1"
+true
+echo "braced_q:${?}"
+xv=""
+echo "quoted_def:${xv:-'$HOME'}"
+path_saved="$PATH"
+path=(/tmp/ark_audit_p $path)
+[[ "$PATH" == /tmp/ark_audit_p:* ]] && echo "path_prepend:1"
+PATH="$path_saved"
+
+# 7. Native Zsh / Oh My Zsh syntax & runtime features
+echo "clobber_ok" >| /tmp/ark_audit_clob_$$
+cat /tmp/ark_audit_clob_$$ && rm -f /tmp/ark_audit_clob_$$
+{ echo "brace_nosemi:1" }
+case "plugin::enable" in
+    plugin::(disable|enable|load)) echo "case_zsh_alt:1" ;;
+    *) echo "case_zsh_alt:0" ;;
+esac
+function z_fn_a z_fn_b {
+    echo "multifn:$0:$1"
+}
+z_fn_a one
+z_fn_b two
+mv_out=""
+for mk mv (k1 v1 k2 v2); do mv_out+="${mk}=${mv};"; done
+echo "multifor:$mv_out"
+echo "emul_mode:$(emulate)"
+flines=("${(@f)$(printf 'L1\nL2\nL3\n')}")
+echo "flag_f:${#flines}:${flines[2]}:${flines[-1]}"
+PROMPT="zsh_prompt_sync"
+echo "ps1_sync:$PS1"
+zarr=(alpha beta gamma)
+echo "sub_Ie:${zarr[(Ie)beta]}:${zarr[(Ie)missing]}"
+noglob_hit=(/tmp/definitely_missing_ark_qual_xyz_$$(N))
+echo "qual_N:${#noglob_hit}"
+mkdir -p /tmp/ark_audit_qdir_$$/subA
+qsubs=(/tmp/ark_audit_qdir_$$/*(-/N:t))
+echo "qual_t:${qsubs[1]}"
+rm -rf /tmp/ark_audit_qdir_$$
+exec {zfd}< <(echo "dynfd_ok")
+read -r -u "$zfd" zfd_val
+exec {zfd}<&-
+echo "dynfd:$zfd_val"
+cd -q /tmp && echo "cd_q:1"
+[[ -n "${sysparams[pid]}" ]] && echo "sysparams:1"
+

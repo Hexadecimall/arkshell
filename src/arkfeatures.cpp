@@ -1,5 +1,7 @@
 #include "arkfeatures.h"
 #include "builtins.h"
+#include "platform.h"
+#include "win_compat.h"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -7,16 +9,20 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <chrono>
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
 #include <mutex>
 #include <sys/stat.h>
+#include <csignal>
+#include <unordered_set>
+#ifndef _WIN32
+#include <pthread.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <poll.h>
-#include <csignal>
-#include <unordered_set>
+#endif
 
 // Run a command DIRECTLY (fork + execvp) and capture its stdout; stderr is
 // discarded. No shell is involved -- ark is meant to be the only shell on the
@@ -28,11 +34,32 @@
 // forever ("periodically ark hangs on command not found"); now it can't.
 static std::string captureCommand(const std::vector<std::string>& argv, int timeoutMs = -1) {
     if (argv.empty()) return "";
+#ifdef _WIN32
+    std::string out;
+    if (!platform::runCapture(argv, timeoutMs, out)) return "";
+    return out;
+#else
     int pipefd[2];
     if (pipe(pipefd) != 0) return "";
+    sigset_t chldMask, oldMask;
+    sigemptyset(&chldMask);
+    sigaddset(&chldMask, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &chldMask, &oldMask);
     pid_t pid = fork();
-    if (pid < 0) { close(pipefd[0]); close(pipefd[1]); return ""; }
+    if (pid < 0) {
+        sigprocmask(SIG_SETMASK, &oldMask, nullptr);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return "";
+    }
     if (pid == 0) {
+        sigprocmask(SIG_SETMASK, &oldMask, nullptr);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        setpgid(0, 0);
+        int din = open("/dev/null", O_RDONLY);
+        if (din >= 0) { dup2(din, STDIN_FILENO); close(din); }
         dup2(pipefd[1], STDOUT_FILENO);
         int dn = open("/dev/null", O_WRONLY);
         if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
@@ -44,30 +71,33 @@ static std::string captureCommand(const std::vector<std::string>& argv, int time
         execvp(c[0], c.data());
         _exit(127);
     }
+    setpgid(pid, pid);
     close(pipefd[1]);
     std::string out;
     char buf[4096];
     bool killed = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs >= 0 ? timeoutMs : 0);
     for (;;) {
         if (timeoutMs >= 0) {
+            auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           deadline - std::chrono::steady_clock::now()).count();
+            if (rem <= 0) { kill(-pid, SIGKILL); kill(pid, SIGKILL); killed = true; break; }
             struct pollfd pfd { pipefd[0], POLLIN, 0 };
-            int pr = poll(&pfd, 1, timeoutMs);
-            if (pr == 0) { kill(pid, SIGKILL); killed = true; break; } // stalled -> never hang
-            if (pr < 0) { if (errno == EINTR) continue; break; }       // (the timeout resets on
-        }                                                              //  each read, so a slow-but-
-        ssize_t n = read(pipefd[0], buf, sizeof(buf));                 //  progressing child is fine)
+            int pr = poll(&pfd, 1, (int)rem);
+            if (pr == 0) { kill(-pid, SIGKILL); kill(pid, SIGKILL); killed = true; break; }
+            if (pr < 0) { if (errno == EINTR) continue; break; }
+        }
+        ssize_t n = read(pipefd[0], buf, sizeof(buf));
         if (n > 0) { out.append(buf, (size_t)n); continue; }
-        if (n < 0 && errno == EINTR) continue; // ark's 1Hz SIGALRM idle ticker (no
-                                                // SA_RESTART) or SIGCHLD interrupts the
-                                                // read -- retry, don't treat as EOF, or
-                                                // `brew formulae` output gets truncated
-                                                // and cached wrong for 7 days.
+        if (n < 0 && errno == EINTR) continue;
         break; // real EOF (0) or error
     }
     close(pipefd[0]);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {} // don't leak a zombie
+    sigprocmask(SIG_SETMASK, &oldMask, nullptr);
     return killed ? std::string() : out;
+#endif
 }
 
 // Strip terminal backspace-overstrike (what `col -b` does): a byte followed by
@@ -113,12 +143,13 @@ void writeUvarFile(const std::unordered_map<std::string, std::string>& m) {
     std::vector<std::string> keys;
     for (auto& kv : m) keys.push_back(kv.first);
     std::sort(keys.begin(), keys.end());
-    std::string tmp = uvar::path() + ".tmp";
+    std::string tmp = uvar::path() + ".tmp." + std::to_string((long)getpid());
     { std::ofstream out(tmp);
       for (auto& k : keys) out << k << "=" << m.at(k) << "\n"; }
     rename(tmp.c_str(), uvar::path().c_str()); // atomic replace
 }
 std::string g_uvarSignature; // last-seen "size:mtime" to detect changes cheaply
+std::unordered_set<std::string> g_lastUvarKeys;
 } // namespace
 
 std::string uvar::path() { return configDir() + "/universal"; }
@@ -130,9 +161,18 @@ bool uvar::loadInto(std::unordered_map<std::string, std::string>& vars) {
         sig = std::to_string(st.st_size) + ":" + std::to_string((long long)st.st_mtime);
     if (sig == g_uvarSignature) return false; // unchanged since last load
     g_uvarSignature = sig;
-    for (auto& kv : readUvarFile()) {
+    auto cur = readUvarFile();
+    for (const auto& prevKey : g_lastUvarKeys) {
+        if (!cur.count(prevKey)) {
+            vars.erase(prevKey);
+            unsetenv(prevKey.c_str());
+        }
+    }
+    g_lastUvarKeys.clear();
+    for (auto& kv : cur) {
         vars[kv.first] = kv.second;
         setenv(kv.first.c_str(), kv.second.c_str(), 1);
+        g_lastUvarKeys.insert(kv.first);
     }
     return true;
 }
@@ -181,98 +221,148 @@ int levenshtein(const std::string& a, const std::string& b) {
 }
 
 namespace {
-// Every command name reachable right now: builtins + one entry per executable
-// in each $PATH dir. Built lazily; cheap enough since it's only consulted when
-// a command has ALREADY failed (a rare, human-speed event).
-const std::vector<std::string>& allCommandNames() {
-    static std::vector<std::string> names;
+std::mutex g_cmdCacheMu;
+std::string g_cmdPathOverride;
+std::vector<std::string> g_cmdNames;
+std::unordered_set<std::string> g_cmdSet;
+bool g_cmdCacheBuilt = false;
+std::atomic<bool> g_cmdCacheWarming{false};
+
+bool isExecutableRegularFile(const std::string& full) {
+    return platform::isExecutablePath(full);
+}
+
+#ifdef _WIN32
+// Fast name-only prefilter for Windows PATH scans: skip .dll/.mui/.lib/.pdb/...
+// without touching disk so scanning System32 + Visual Studio takes milliseconds.
+bool winNameCouldBeCommand(const std::string& name, std::string& stemOut) {
+    stemOut.clear();
+    size_t dot = name.rfind('.');
+    if (dot == std::string::npos || dot == 0) return true; // extensionless (#! script)
+    std::string ext = name.substr(dot);
+    for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+    if (ext == ".exe" || ext == ".cmd" || ext == ".bat" || ext == ".com" || ext == ".ps1") {
+        stemOut = name.substr(0, dot);
+        return true;
+    }
+    return false;
+}
+#endif
+
+void installCmdCacheAtfork() {
+#ifndef _WIN32
     static std::once_flag once;
     std::call_once(once, [] {
-        std::unordered_set<std::string> seen;
-        for (auto& kv : builtinRegistry())
-            if (seen.insert(kv.first).second) names.push_back(kv.first);
-        const char* pathEnv = getenv("PATH");
-        if (pathEnv) {
-            std::string p = pathEnv;
-            size_t pos = 0;
-            while (pos <= p.size()) {
-                size_t colon = p.find(':', pos);
-                std::string dir = colon == std::string::npos ? p.substr(pos) : p.substr(pos, colon - pos);
-                if (!dir.empty()) {
-                    if (DIR* d = opendir(dir.c_str())) {
-                        struct dirent* e;
-                        while ((e = readdir(d)) != nullptr) {
-                            std::string name = e->d_name;
-                            if (name == "." || name == "..") continue;
-                            if (seen.count(name)) continue;
-                            // Must be actually RUNNABLE: access(X_OK) follows the
-                            // symlink and returns false for a dangling one -- so a
-                            // dead Homebrew symlink (fc-scan -> ../Cellar/gone) is
-                            // skipped instead of being suggested as a real command.
-                            if (access((dir + "/" + name).c_str(), X_OK) != 0) continue;
-                            seen.insert(name);
-                            names.push_back(name);
-                        }
-                        closedir(d);
-                    }
-                }
-                if (colon == std::string::npos) break;
-                pos = colon + 1;
-            }
-        }
+        pthread_atfork(
+            [] { g_cmdCacheMu.lock(); },
+            [] { g_cmdCacheMu.unlock(); },
+            [] { g_cmdCacheMu.unlock(); });
     });
-    return names;
+#endif
+}
+
+void buildCommandCacheInto(const std::string& pathStr,
+                           std::unordered_set<std::string>& outSet,
+                           std::vector<std::string>& outNames) {
+    outSet.clear();
+    outNames.clear();
+    for (auto& kv : builtinRegistry()) {
+        if (outSet.insert(kv.first).second) outNames.push_back(kv.first);
+    }
+    if (!pathStr.empty()) {
+        std::unordered_set<std::string> visitedDirs;
+        char sep = platform::pathListSep();
+        size_t pos = 0;
+        while (pos <= pathStr.size()) {
+            size_t colon = pathStr.find(sep, pos);
+            std::string dir = colon == std::string::npos ? pathStr.substr(pos) : pathStr.substr(pos, colon - pos);
+            if (!dir.empty() && visitedDirs.insert(dir).second) {
+                if (DIR* d = opendir(dir.c_str())) {
+                    struct dirent* e;
+                    while ((e = readdir(d)) != nullptr) {
+                        std::string name = e->d_name;
+                        if (name == "." || name == "..") continue;
+#ifdef _WIN32
+                        std::string stem;
+                        if (!winNameCouldBeCommand(name, stem)) continue;
+                        if (!isExecutableRegularFile(dir + "\\" + name)) continue;
+                        if (outSet.insert(name).second) outNames.push_back(name);
+                        if (!stem.empty() && outSet.insert(stem).second) outNames.push_back(stem);
+#else
+                        if (!isExecutableRegularFile(dir + "/" + name)) continue;
+                        if (outSet.insert(name).second) outNames.push_back(name);
+#endif
+                    }
+                    closedir(d);
+                }
+            }
+            if (colon == std::string::npos) break;
+            pos = colon + 1;
+        }
+    }
+}
+
+void ensureCommandCacheLocked() {
+    if (g_cmdCacheBuilt) return;
+    const char* pathEnv = getenv("PATH");
+    buildCommandCacheInto(pathEnv ? std::string(pathEnv) : g_cmdPathOverride, g_cmdSet, g_cmdNames);
+    g_cmdCacheBuilt = true;
 }
 } // namespace
 
+void warmupCommandCache(const std::string& pathSnapshot) {
+    installCmdCacheAtfork();
+    g_cmdCacheWarming.store(true, std::memory_order_release);
+    std::unordered_set<std::string> localSet;
+    std::vector<std::string> localNames;
+    buildCommandCacheInto(pathSnapshot, localSet, localNames);
+    {
+        std::lock_guard<std::mutex> lk(g_cmdCacheMu);
+        if (!pathSnapshot.empty()) g_cmdPathOverride = pathSnapshot;
+        g_cmdSet = std::move(localSet);
+        g_cmdNames = std::move(localNames);
+        g_cmdCacheBuilt = true;
+    }
+    g_cmdCacheWarming.store(false, std::memory_order_release);
+}
+
 bool commandExists(const std::string& name) {
     if (name.empty()) return false;
-    static std::once_flag once;
-    static std::unordered_set<std::string> set;
-    std::call_once(once, [] {
-        for (const auto& n : allCommandNames()) set.insert(n);
-    });
-    if (set.count(name) > 0) return true;
+    if (builtinRegistry().count(name) > 0) return true;
+    installCmdCacheAtfork();
+    // If background warmup is still running, don't stall the UI thread on a
+    // duplicate full $PATH scan — fall straight through to a direct O(1) lookup.
+    if (!g_cmdCacheWarming.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(g_cmdCacheMu);
+        ensureCommandCacheLocked();
+        if (g_cmdSet.count(name) > 0) return true;
+    } else {
+        std::lock_guard<std::mutex> lk(g_cmdCacheMu);
+        if (g_cmdCacheBuilt && g_cmdSet.count(name) > 0) return true;
+    }
 
-    // A MISS IS NOT PROOF OF ABSENCE. `set` is a snapshot of $PATH taken once,
-    // at the first keystroke of the session -- so anything installed after ark
-    // started (`brew install foo`) stayed "nonexistent" for the rest of that
-    // session: the highlighter painted it red forever, and autocorrect /
-    // auto-path ignored it. `ark-reindex` never helped because it rebuilds the
-    // file index and the completion cache -- different caches from this one.
-    // So verify against the real filesystem before saying no, and memoize the
-    // hit: the snapshot self-heals, and the walk costs a handful of access()
-    // calls only on the miss path.
-    if (name.find('/') != std::string::npos)  // explicit path: just ask the fs
-        return access(name.c_str(), X_OK) == 0;
-    const char* pathEnv = getenv("PATH");
-    if (!pathEnv) return false;
-    std::string p = pathEnv;
-    size_t pos = 0;
-    while (pos <= p.size()) {
-        size_t colon = p.find(':', pos);
-        std::string dir = colon == std::string::npos ? p.substr(pos) : p.substr(pos, colon - pos);
-        if (!dir.empty() && access((dir + "/" + name).c_str(), X_OK) == 0) {
-            set.insert(name);
-            return true;
+    if (!platform::resolveExecutable(name).empty()) {
+        if (name.find('/') == std::string::npos && name.find('\\') == std::string::npos) {
+            std::lock_guard<std::mutex> lk(g_cmdCacheMu);
+            if (g_cmdSet.insert(name).second) g_cmdNames.push_back(name);
         }
-        if (colon == std::string::npos) break;
-        pos = colon + 1;
+        return true;
     }
     return false;
 }
 
 std::string suggestCommand(const std::string& typo) {
     if (typo.empty()) return "";
-    // Allowed edit distance: 1 for very short names, 2 otherwise. Capped at 2 on
-    // purpose -- distance 3 lets nonsense through (arp-scan -> fc-scan share only
-    // the "-scan" tail), which reads as the shell inventing commands. Real typos
-    // are almost always 1-2 edits; sl->ls, gti->git, gerp->grep all stay.
     int budget = typo.size() <= 3 ? 1 : 2;
+    std::vector<std::string> namesCopy;
+    {
+        std::lock_guard<std::mutex> lk(g_cmdCacheMu);
+        ensureCommandCacheLocked();
+        namesCopy = g_cmdNames;
+    }
     std::string best;
     int bestDist = budget + 1;
-    for (const auto& name : allCommandNames()) {
-        // Cheap length gate before the O(nm) distance.
+    for (const auto& name : namesCopy) {
         if ((int)name.size() - (int)typo.size() > budget ||
             (int)typo.size() - (int)name.size() > budget) continue;
         int d = levenshtein(typo, name);
@@ -348,135 +438,113 @@ std::string brewPath() {
         if (access(p, X_OK) == 0) return p;
     return "";
 }
-// The full set of Homebrew formula names. `brew formulae` takes several SECONDS
-// (Ruby startup + listing), so the result is cached to disk
-// (~/.config/ark/brew_formulae.cache) and reused across sessions -- only the
-// very first unknown-command lookup on a machine (or after the 7-day refresh
-// window) pays the cost; everything after is an instant file read.
-const std::unordered_set<std::string>& brewFormulaeSet(const std::string& brew) {
-    static std::unordered_set<std::string> set;
-    static bool loaded = false;
-    if (loaded) return set;
-    loaded = true;
+// Command-not-found must never launch Homebrew. Its own API name files are
+// already maintained by brew update/install; older Ark caches remain useful
+// offline fallbacks, even after their former seven-day expiry.
+struct BrewNamesFile {
+    std::unordered_set<std::string> names;
+    struct stat stamp{};
+    bool loaded = false;
 
-    std::string cachePath = configDir() + "/brew_formulae.cache";
-    struct stat st;
-    bool fresh = stat(cachePath.c_str(), &st) == 0 &&
-                 (long long)(time(nullptr) - st.st_mtime) < 7 * 86400 && st.st_size > 0;
-    std::string out;
-    if (fresh) {
-        std::ifstream in(cachePath);
-        out.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    } else {
-        out = captureCommand({brew, "formulae"}, 20000);
-        if (!out.empty()) { // atomic write so a concurrent reader never sees a half file
-            std::string tmp = cachePath + ".tmp";
-            { std::ofstream o(tmp); o << out; }
-            rename(tmp.c_str(), cachePath.c_str());
+    bool contains(const std::string& path, const std::string& token) {
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+            loaded = false;
+            names.clear();
+            return false;
         }
-    }
-    std::string line;
-    for (char c : out) {
-        if (c == '\n') { if (!line.empty()) set.insert(line); line.clear(); }
-        else line += c;
-    }
-    if (!line.empty()) set.insert(line);
-    return set;
-}
-
-// Same as brewFormulaeSet but for CASK tokens (`brew casks`) -- GUI apps and
-// tools like wine that are NOT formulae. Cached to disk for 7 days.
-const std::unordered_set<std::string>& brewCasksSet(const std::string& brew) {
-    static std::unordered_set<std::string> set;
-    static bool loaded = false;
-    if (loaded) return set;
-    loaded = true;
-    std::string cachePath = configDir() + "/brew_casks.cache";
-    struct stat st;
-    bool fresh = stat(cachePath.c_str(), &st) == 0 &&
-                 (long long)(time(nullptr) - st.st_mtime) < 7 * 86400 && st.st_size > 0;
-    std::string out;
-    if (fresh) {
-        std::ifstream in(cachePath);
-        out.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    } else {
-        // `brew casks` is empty on current Homebrew; `brew search --cask ''`
-        // lists every cask token (~7700).
-        out = captureCommand({brew, "search", "--cask", ""}, 20000);
-        if (!out.empty()) {
-            std::string tmp = cachePath + ".tmp";
-            { std::ofstream o(tmp); o << out; }
-            rename(tmp.c_str(), cachePath.c_str());
+#if defined(__APPLE__)
+        bool sameTime = st.st_mtimespec.tv_sec == stamp.st_mtimespec.tv_sec &&
+                        st.st_mtimespec.tv_nsec == stamp.st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+        bool sameTime = st.st_mtime == stamp.st_mtime;
+#else
+        bool sameTime = st.st_mtim.tv_sec == stamp.st_mtim.tv_sec &&
+                        st.st_mtim.tv_nsec == stamp.st_mtim.tv_nsec;
+#endif
+        if (!loaded || !sameTime || st.st_size != stamp.st_size || st.st_ino != stamp.st_ino) {
+            names.clear();
+            std::ifstream in(path);
+            std::string line;
+            while (std::getline(in, line)) {
+                size_t first = line.find_first_not_of(" \t\r");
+                if (first == std::string::npos) continue;
+                line = line.substr(first, line.find_last_not_of(" \t\r") - first + 1);
+                // Ignore section headers/diagnostics in legacy brew output.
+                bool valid = std::all_of(line.begin(), line.end(), [](unsigned char c) {
+                    return std::isalnum(c) || c == '-' || c == '_' || c == '.' ||
+                           c == '+' || c == '@' || c == '/';
+                });
+                if (valid) names.insert(std::move(line));
+            }
+            stamp = st;
+            loaded = !in.bad();
         }
+        return names.count(token) != 0;
     }
-    std::string line;
-    auto add = [&](std::string s) {
-        // skip `==> Casks` section headers that brew prints
-        if (!s.empty() && s.rfind("==>", 0) != 0) set.insert(std::move(s));
-    };
-    for (char c : out) {
-        if (c == '\n') { add(line); line.clear(); }
-        else line += c;
-    }
-    add(line);
-    return set;
-}
+};
 std::mutex g_brewMu;
-std::unordered_map<std::string, std::string> g_brewCache;
+std::unordered_map<std::string, BrewNamesFile> g_brewFiles;
+
+std::string brewApiCache() {
+    if (const char* cache = getenv("HOMEBREW_CACHE"); cache && *cache)
+        return std::string(cache) + "/api";
+    const char* home = getenv("HOME");
+#if defined(__APPLE__)
+    return home ? std::string(home) + "/Library/Caches/Homebrew/api" : "";
+#else
+    if (const char* cache = getenv("XDG_CACHE_HOME"); cache && *cache)
+        return std::string(cache) + "/Homebrew/api";
+    return home ? std::string(home) + "/.cache/Homebrew/api" : "";
+#endif
+}
+
+// Caller holds g_brewMu. Stat on each lookup notices updates in a running
+// session without maintaining stale per-command positive/negative results.
+bool brewCatalogContains(const std::string& token, bool cask) {
+    std::string api = brewApiCache();
+    std::vector<std::string> paths;
+    if (!api.empty()) {
+        paths.push_back(api + (cask ? "/cask_names.txt" : "/formula_names.txt"));
+        if (!cask) paths.push_back(api + "/formula_aliases.txt");
+    }
+    paths.push_back(configDir() + (cask ? "/brew_casks.cache" : "/brew_formulae.cache"));
+    for (const auto& path : paths)
+        if (g_brewFiles[path].contains(path, token)) return true;
+    // Without local metadata, omit the offer instead of stalling on a
+    // subprocess/network lookup. A later brew update supplies the catalogs.
+    return false;
+}
 } // namespace
 
-// True if `token` is an available Homebrew CASK (so it installs with --cask).
-bool brewIsCask(const std::string& token) {
-    if (token.empty()) return false;
-    std::string brew = brewPath();
-    return !brew.empty() && brewCasksSet(brew).count(token) > 0;
+bool brewIsCask(const std::string& token, const std::string& brew) {
+    if (token.empty() || (brew.empty() ? brewPath().empty() : access(brew.c_str(), X_OK) != 0)) return false;
+    std::lock_guard<std::mutex> lk(g_brewMu);
+    // Formulae take precedence, matching brewFormulaFor and brew install.
+    // A known formula never needs a cask lookup merely to print its offer.
+    return !brewCatalogContains(token, false) && brewCatalogContains(token, true);
 }
 
-std::string brewFormulaFor(const std::string& cmd) {
+std::string brewFormulaFor(const std::string& cmd, const std::string& brew) {
     if (cmd.empty()) return "";
     if (const char* off = getenv("ARK_BREW_SUGGEST"); off && std::string(off) == "0") return "";
-    // Only safe command-name characters ever reach the shell below.
     for (char c : cmd)
         if (!(std::isalnum((unsigned char)c) || c == '-' || c == '_' || c == '.' || c == '+'))
             return "";
-    {
-        std::lock_guard<std::mutex> lk(g_brewMu);
-        auto it = g_brewCache.find(cmd);
-        if (it != g_brewCache.end()) return it->second;
-    }
-    // Well-known command -> FORMULA mismatches, where the command name differs
-    // from the formula that provides it. Kept as a tiny in-memory map so `rg` &co
-    // resolve INSTANTLY -- replacing the slow per-command `brew which-formula`
-    // fork (~1.4s of Ruby startup) that used to lag every command-not-found,
-    // typos included. Extend as needed.
+    if (brew.empty() ? brewPath().empty() : access(brew.c_str(), X_OK) != 0) return "";
     static const std::unordered_map<std::string, std::string> kCmdToFormula = {
         {"rg", "ripgrep"}, {"http", "httpie"}, {"convert", "imagemagick"},
         {"magick", "imagemagick"}, {"gsed", "gnu-sed"}, {"gtar", "gnu-tar"},
         {"grealpath", "coreutils"}, {"exa", "exa"}, {"pygmentize", "pygments"},
     };
-
-    std::string brew = brewPath();
-    std::string result;
-    if (!brew.empty()) {
-        // Known mismatch first (rg -> ripgrep), confirmed against the formula set.
-        if (auto m = kCmdToFormula.find(cmd);
-            m != kCmdToFormula.end() && brewFormulaeSet(brew).count(m->second))
-            result = m->second;
-        // A formula literally named `cmd` -- the common case (git, curl, htop, jq,
-        // wget, bat, fzf...) -- is an instant in-memory set lookup.
-        if (result.empty() && brewFormulaeSet(brew).count(cmd)) result = cmd;
-        // Not a formula? Try CASKS -- GUI apps and tools like wine that brew only
-        // ships as casks. Exact token first, then the common versioned forms so a
-        // plain command name still resolves (`wine` -> `wine-stable`).
-        if (result.empty()) {
-            const auto& casks = brewCasksSet(brew);
-            for (const std::string& cand : {cmd, cmd + "-stable", cmd + "@stable", cmd + "-lts"})
-                if (casks.count(cand)) { result = cand; break; }
-        }
-    }
     std::lock_guard<std::mutex> lk(g_brewMu);
-    g_brewCache[cmd] = result;
-    return result;
+    if (auto m = kCmdToFormula.find(cmd);
+        m != kCmdToFormula.end() && brewCatalogContains(m->second, false))
+        return m->second;
+    if (brewCatalogContains(cmd, false)) return cmd;
+    for (const std::string& candidate : {cmd, cmd + "-stable", cmd + "@stable", cmd + "-lts"})
+        if (brewCatalogContains(candidate, true)) return candidate;
+    return "";
 }
 
 std::vector<std::string> manPageFlags(const std::string& cmd, const std::string& prefix) {

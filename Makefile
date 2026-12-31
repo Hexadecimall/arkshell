@@ -1,8 +1,15 @@
+ifeq ($(OS),Windows_NT)
+BIN := ark.exe
+SRC := $(filter-out src/platform_posix.cpp,$(wildcard src/*.cpp))
+CXX ?= g++
+LDLIBS += -lws2_32 -ladvapi32
+else
 BIN := ark
-SRC := $(wildcard src/*.cpp)
+SRC := $(filter-out src/platform_windows.cpp,$(wildcard src/*.cpp))
+CXX ?= $(shell command -v clang++ >/dev/null 2>&1 && echo clang++ || echo g++)
+endif
 OBJ := $(SRC:src/%.cpp=build/%.o)
 DEP := $(OBJ:.o=.d)
-CXX := clang++
 # -MMD -MP emit a per-object .d file listing every header the object depends
 # on, so editing a header (e.g. a struct layout in token.h/ast.h) triggers a
 # rebuild of everything that includes it. Without this, a stale .o compiled
@@ -13,25 +20,20 @@ CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Isrc -MMD -MP
 
 # GPU telemetry (chrome's HwStats) reads IOKit/IOAccelerator on macOS -- link the
 # frameworks there only, so the Linux build is unaffected.
-ifeq ($(shell uname),Darwin)
+ifneq ($(OS),Windows_NT)
+UNAME_S := $(shell uname)
+ifeq ($(UNAME_S),Darwin)
 LDLIBS += -framework IOKit -framework CoreFoundation
+else ifeq ($(UNAME_S),Linux)
+LDLIBS += -lutil -lpthread
+endif
 endif
 
-# `make` builds ark alone. The editor is no longer a separate binary: arky is
-# built INTO ark (`arky` is a builtin, and an argv[0] symlink runs it directly),
-# so a clean install has an editor out of the box with nothing extra to ship.
 .DEFAULT_GOAL := all
-all: $(BIN) pistin
+all: $(BIN)
 
 $(BIN): $(OBJ)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDLIBS)
-
-# pistin: the bundled from-scratch terminal editor (vendor/pistin.cpp, single
-# self-contained C++20 file, no deps). The Homebrew formula does `bin.install
-# "pistin"`, so `make` MUST produce it -- otherwise `brew install` fails at the
-# install step with "No such file or directory - pistin".
-pistin: vendor/pistin.cpp
-	$(CXX) $(CXXFLAGS) -o $@ vendor/pistin.cpp
 
 build/%.o: src/%.cpp
 	@mkdir -p build
@@ -39,9 +41,74 @@ build/%.o: src/%.cpp
 
 -include $(DEP)
 
-.PHONY: clean test unittest check install
+# ── Cross-compiling native Windows x86_64 binaries (`make windows`) ──────────
+# Auto-detects MinGW-w64 (`x86_64-w64-mingw32-g++`) or Zig (`zig c++ -target
+# x86_64-windows-gnu`). Override with `make windows WIN_CXX=...`.
+WIN_CXX ?= $(shell if command -v x86_64-w64-mingw32-g++ >/dev/null 2>&1; then echo x86_64-w64-mingw32-g++; else echo "zig c++ -target x86_64-windows-gnu"; fi)
+WIN_CXXFLAGS := -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Isrc -MMD -MP
+WIN_LDFLAGS := -s
+WIN_LDLIBS := -lws2_32 -ladvapi32
+WIN_SRC := $(filter-out src/platform_posix.cpp,$(wildcard src/*.cpp))
+WIN_OBJ := $(WIN_SRC:src/%.cpp=build-win/%.o)
+WIN_DEP := $(WIN_OBJ:.o=.d)
+
+windows: ark.exe
+
+ark.exe: $(WIN_OBJ)
+	$(WIN_CXX) $(WIN_CXXFLAGS) $(WIN_LDFLAGS) -o $@ $^ $(WIN_LDLIBS)
+
+build-win/%.o: src/%.cpp
+	@mkdir -p build-win
+	$(WIN_CXX) $(WIN_CXXFLAGS) -c -o $@ $<
+
+-include $(WIN_DEP)
+
+# Optional Authenticode signing (`make windows-sign WIN_SIGN_CERT=... WIN_SIGN_KEY=...`
+# or `WIN_SIGN_PKCS12=... WIN_SIGN_PASS=...`). Requires `osslsigncode`.
+WIN_SIGN_URL ?= https://github.com/Hexadecimall/arkshell
+WIN_SIGN_TSA ?= http://timestamp.digicert.com
+windows-sign: windows
+	@command -v osslsigncode >/dev/null 2>&1 || { echo "windows-sign: osslsigncode not found"; exit 1; }
+	@if [ -n "$(WIN_SIGN_PKCS12)" ]; then \
+	  osslsigncode sign -pkcs12 "$(WIN_SIGN_PKCS12)" -pass "$(WIN_SIGN_PASS)" \
+	    -n "Ark Shell" -i "$(WIN_SIGN_URL)" -t "$(WIN_SIGN_TSA)" -h sha256 \
+	    -in "ark.exe" -out "ark.exe.signed" && mv "ark.exe.signed" "ark.exe" || exit 1; \
+	elif [ -n "$(WIN_SIGN_CERT)" ] && [ -n "$(WIN_SIGN_KEY)" ]; then \
+	  osslsigncode sign -certs "$(WIN_SIGN_CERT)" -key "$(WIN_SIGN_KEY)" \
+	    -n "Ark Shell" -i "$(WIN_SIGN_URL)" -t "$(WIN_SIGN_TSA)" -h sha256 \
+	    -in "ark.exe" -out "ark.exe.signed" && mv "ark.exe.signed" "ark.exe" || exit 1; \
+	else \
+	  echo "windows-sign: set WIN_SIGN_CERT + WIN_SIGN_KEY (or WIN_SIGN_PKCS12)"; exit 1; \
+	fi
+
+# ── Cross-compiling native Linux binaries (`make linux`, `make linux-arm64`) ──
+LINUX_ARCH ?= x86_64
+LINUX_GLIBC ?= 2.28
+LINUX_CXX ?= zig c++ -target $(LINUX_ARCH)-linux-gnu.$(LINUX_GLIBC)
+LINUX_CXXFLAGS := -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Isrc -MMD -MP
+LINUX_LDFLAGS := -s
+LINUX_LDLIBS := -lutil -lpthread
+LINUX_SRC := $(filter-out src/platform_windows.cpp,$(wildcard src/*.cpp))
+LINUX_OBJ := $(LINUX_SRC:src/%.cpp=build-linux-$(LINUX_ARCH)/%.o)
+LINUX_DEP := $(LINUX_OBJ:.o=.d)
+
+linux: ark-linux-$(LINUX_ARCH)
+
+linux-arm64:
+	$(MAKE) linux LINUX_ARCH=aarch64
+
+ark-linux-$(LINUX_ARCH): $(LINUX_OBJ)
+	$(LINUX_CXX) $(LINUX_CXXFLAGS) $(LINUX_LDFLAGS) -o $@ $^ $(LINUX_LDLIBS)
+
+build-linux-$(LINUX_ARCH)/%.o: src/%.cpp
+	@mkdir -p build-linux-$(LINUX_ARCH)
+	$(LINUX_CXX) $(LINUX_CXXFLAGS) -c -o $@ $<
+
+-include $(LINUX_DEP)
+
+.PHONY: clean test unittest check install windows windows-sign linux linux-arm64
 clean:
-	rm -rf build $(BIN) pistin
+	rm -rf build build-win build-linux-* $(BIN) ark.exe ark-linux-* pistin pistin.exe pistin-linux-*
 
 # Install to a stable path so it can be a login shell that survives rebuilds.
 # Re-run after `make` to update the installed copy.
@@ -58,30 +125,28 @@ install: all
 	@cp $(BIN) $(PREFIX)/bin/ark
 	@chmod u+rwx,go+rx $(PREFIX)/bin/ark
 	@codesign --force --sign - $(PREFIX)/bin/ark 2>/dev/null || true
-	@# arky: the editor. Not a second binary -- a symlink to ark, which checks
-	@# argv[0] and goes straight into the IDE. Nothing extra to build or sign.
-	@rm -f $(PREFIX)/bin/arky
-	@ln -s ark $(PREFIX)/bin/arky
+	@# Remove legacy editor installs if present (ark is focused on being a shell).
+	@rm -f $(PREFIX)/bin/arky $(PREFIX)/bin/pistin
 	@# assh: the "ark over SSH" companion (a plain script, no signing needed).
 	@rm -f $(PREFIX)/bin/assh
 	@cp assh $(PREFIX)/bin/assh && chmod u+rwx,go+rx $(PREFIX)/bin/assh
-	@# pistin: the bundled terminal editor.
-	@rm -f $(PREFIX)/bin/pistin
-	@cp pistin $(PREFIX)/bin/pistin && chmod u+rwx,go+rx $(PREFIX)/bin/pistin
-	@codesign --force --sign - $(PREFIX)/bin/pistin 2>/dev/null || true
-	@echo "installed ark -> $(PREFIX)/bin/ark (signed)  +  arky (symlink)  +  assh + pistin"
+	@echo "installed ark -> $(PREFIX)/bin/ark (signed)  +  assh"
 
-test: $(BIN)
+build/brew_suggestions_test: tests/brew_suggestions_test.cpp $(filter-out build/main.o,$(OBJ))
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDLIBS)
+
+test: $(BIN) build/brew_suggestions_test
 	bash tests/run_tests.sh
+	./build/brew_suggestions_test
 
 # Per-module unit tests: each tests/*_test.cpp links against every non-main
 # source (main.cpp excluded -- it has the real main()). Kept as a target so
 # the link list stays correct as cross-module dependencies grow.
-UNIT_SRC := $(filter-out src/main.cpp,$(SRC))
-unittest:
+UNIT_OBJ := $(filter-out build/main.o,$(OBJ))
+unittest: $(OBJ)
 	@for t in tests/*_test.cpp; do \
 	  name=$$(basename $$t .cpp); \
-	  $(CXX) $(CXXFLAGS) $$t $(UNIT_SRC) -o build/$$name 2>/dev/null && ./build/$$name || echo "FAIL: $$name"; \
+	  $(CXX) $(CXXFLAGS) $$t $(UNIT_OBJ) $(LDLIBS) -o build/$$name && ./build/$$name || exit 1; \
 	done
 
 check: test unittest

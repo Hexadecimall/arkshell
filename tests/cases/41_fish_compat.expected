@@ -1,0 +1,32 @@
+fvar:hello fish
+q_yes
+q_no
+flist:z a b c
+erased
+posix_set:p1:p2
+len:5
+up:HELLO
+lo:world
+trim:[hi]
+join:a,b,c
+split:x|y|z|
+sub:bcd
+rep:bar-bar
+rrep:a#b#
+match:ok
+math1:14
+math2:7
+math3:2.50
+idx:2
+cnt:3
+abbr:ok
+fap:ok
+fish_if:ok
+fish_for:alpha
+fish_for:beta
+sw:beta_ok
+fn_fish:world
+fish_and:ok
+fish_or:ok
+fish_ev:fired
+fn_q:ok

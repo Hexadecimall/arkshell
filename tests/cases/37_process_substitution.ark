@@ -1,0 +1,30 @@
+bash <(printf 'printf "launch-ok\n"\n')
+diff <(printf 'same\n') <(printf 'same\n')
+echo diff:$?
+cat <(cat <(echo nested))
+cat <(printf '%s\n' ') with spaces' \) \()
+cat <(echo {a,b})
+cat <(echo streamed) | tr a-z A-Z
+cat < <(echo redirected)
+read value < <(echo variable)
+echo $value
+echo '<(echo literal)' ">(echo literal)"
+echo $(cat <(echo captured))
+cat <(case x in x) echo case;; esac)
+cat <(echo before # ) ignored
+echo after
+)
+cat <(yes x | head -n 1)
+cat <(seq 1 30000) | wc -l | tr -d ' '
+echo $(printf 'output\n' > >(cat))
+echo $(echo builtin > >(cat))
+echo $(echo pipeline | cat > >(cat))
+printf x | tee >(cat) | wc -c | tr -d ' '
+f() { cat <(cat "$1"); }
+f <(echo function)
+for stream in <(echo loop); do cat $stream; done
+x=outside
+cat <(x=inside; echo $x)
+echo $x
+false <(echo unused)
+echo status:$?

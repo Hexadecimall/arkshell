@@ -1,0 +1,62 @@
+status_preserve:1:1:ok
+empty_count:0
+empty_query:0
+empty_cart:0
+unset_cart:0
+list_idx:alpha:delta:beta,gamma:delta,gamma,beta,alpha:alpha,gamma
+list_set_idx:alpha,BETA,gamma,delta
+list_erase_idx:alpha,BETA,delta
+idx3_exists:1
+idx9_missing:1
+cartesian:x1,x2,y1,y2
+cart_prefix:pre_x,pre_y
+quoted_list:x y
+indirect:hello_indirect
+sq_esc:it's a \slash
+cmdsub_cnt:3:second=three four
+cmdsub_slice:r2 cmdsub_slice:r3
+and_begin:ok
+or_if_float:ok
+switch_var:ok
+fn_greet:world:INITIAL
+Greets user
+fn_greet:mars:INITIAL
+ev1:outer_ok
+ev2:nested_ok
+ev2:unblocked_ok
+str_len_vis:5
+str_sub_end:bcd
+str_pad:00042:hi___
+str_shorten:ab...
+str_rep:abcabca
+str_esc_url:a%20b%2Fc
+str_unesc_url:a b/c
+str_rep_filter:bar1,bar2
+str_named:port:8080
+str_match_idx:4 3
+str_match_glob:a5z
+p1|p 2|p3
+x,y,z
+str_collect_empty:rc=1
+math_hex:0xff:20
+math_xmul:21
+math_funcs:1:9:120:10:6:3:3
+path_ops:file.tar:/a/b:.txt:/a/b/doc.md:/a/c/d
+path_sort:/z/a.txt,/m/b.txt,/a/c.txt
+path_is_dir:ok
+ap:v=-v:n=42:rem=foo,bar
+rand_range:ok
+rand_choice:ok
+echo_s:abc
+psub_out:from_psub
+prompt_pwd:/u/l/s/doc
+prevd_ok:1
+nextd_ok:1
+cmd_q:ok
+builtin_q:ok
+status_sub:yes
+fish_ver:4.0.0
+piped_src:from_stdin_source
+eval_fish:ok
+comp_C:alpha
+abbr_renamed:ok

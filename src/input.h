@@ -21,6 +21,13 @@ namespace arkinput {
     // order enqueued, ahead of anything still on the fd.
     void enqueue(const char* data, size_t n);
 
+    // Prepend bytes to the FRONT of the FIFO (in order data[0..n-1]), ahead of
+    // any already-buffered bytes or stdin. Used by GNU Readline key macros.
+    void pushFront(const char* data, size_t n);
+
+    // True if the internal FIFO already has buffered bytes ready immediately.
+    bool hasBuffered();
+
     // True if a byte can be had immediately: FIFO non-empty, or stdin readable
     // within timeoutMs (0 = just poll).
     bool available(int timeoutMs);

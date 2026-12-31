@@ -1,0 +1,83 @@
+# Core POSIX/Bash builtins
+: && echo "colon:ok"
+true && echo "true:ok"
+! false && echo "false:ok"
+
+# eval
+eval "ev_x=42; echo eval:\$ev_x"
+
+# command & builtin bypass
+echo() { builtin echo "SHADOWED:$*"; }
+echo hi
+builtin echo "DIRECT"
+command echo "CMD_BYPASS"
+unset -f echo
+echo "RESTORED"
+command -v printf
+
+# shift
+shifty() {
+    echo "s1:$1:$#"
+    shift
+    echo "s2:$1:$#"
+    shift 2
+    echo "s3:$1:$#"
+}
+shifty a b c d
+
+# printf (formatting, -v, repeat, %q, %b)
+printf 'fmt:%04d:%x:%s\n' 7 255 ok
+printf -v pbuf 'buf:%s-%d' hi 9
+echo "$pbuf"
+printf '[%s]' x y z
+echo ""
+printf 'q:%q\n' "a b"
+
+# readonly
+readonly RO_VAR=locked
+RO_VAR=changed 2>/dev/null
+echo "ro:$RO_VAR:rc=$?"
+
+# export without = and export -n
+exv=exported_val
+export exv
+sh -c 'echo env1:$exv'
+export -n exv
+sh -c 'echo env2:$exv'
+
+# local array scoping
+outer_a=(g1 g2)
+loc_fn() {
+    local -a outer_a=(l1 l2 l3)
+    echo "loc:${#outer_a[@]}:${outer_a[2]}"
+}
+loc_fn
+echo "glob:${#outer_a[@]}:${outer_a[1]}"
+
+# read -a & mapfile -t
+read -a rwords <<< "alpha beta gamma"
+echo "reada:${#rwords[@]}:${rwords[1]}"
+mapfile -t mlines <<'EOF'
+line1
+line2
+line3
+EOF
+echo "mapfile:${#mlines[@]}:${mlines[0]}:${mlines[2]}"
+
+# shopt nullglob
+shopt -s nullglob
+ng=(/tmp/definitely_no_such_ark_file_xyz_*)
+echo "nullglob:${#ng[@]}"
+shopt -u nullglob
+
+# getopts
+parse_opts() {
+    local OPTIND=1 opt
+    while getopts "ab:c" opt "$@"; do
+        echo "opt:$opt:${OPTARG:-none}"
+    done
+}
+parse_opts -a -b val -c
+
+# trap EXIT
+trap 'echo trap:exit_ok' EXIT

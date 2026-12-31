@@ -1,12 +1,18 @@
 #include "nucapture.h"
+#include "input.h"
+#include "platform.h"
+#include "scrollback_session.h"
 #include "value.h"
 #include "jobs.h"   // BlockSigchld -- the global SIGCHLD handler must not reap our child
+#include "win_compat.h"
+#include <cctype>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
+#ifndef _WIN32
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/wait.h>
@@ -17,14 +23,13 @@
 #else
 #include <pty.h>    // openpty (glibc/Linux)
 #endif
+#endif
 
 namespace nucapture {
 namespace {
 
 void termSize(int& rows, int& cols) {
-    struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) { rows = ws.ws_row; cols = ws.ws_col; }
-    else { rows = 24; cols = 80; }
+    if (!platform::terminalSize(rows, cols) || rows <= 0) { rows = 24; cols = 80; }
 }
 
 void writeAll(int fd, const char* p, size_t n) {
@@ -36,6 +41,7 @@ void writeAll(int fd, const char* p, size_t n) {
     }
 }
 
+#ifndef _WIN32
 // Propagate a terminal resize to the captured child. The 1Hz idle ticker
 // (SIGALRM) and SIGWINCH both interrupt this loop's select()/read() with EINTR
 // (both handlers run without SA_RESTART); on any such wakeup we compare the live
@@ -52,6 +58,7 @@ bool propagateResize(int master, pid_t pid, struct winsize& last) {
     kill(-pid, SIGWINCH);
     return true;
 }
+#endif
 
 // First non-whitespace byte of s, or 0 if s is empty/all whitespace so far.
 char firstNonWs(const std::string& s) {
@@ -68,39 +75,151 @@ bool enabled() {
 
 bool isInteractiveCommand(const std::string& name) {
     std::string b = name;
-    auto sl = b.find_last_of('/');
+    auto sl = b.find_last_of("/\\");
     if (sl != std::string::npos) b = b.substr(sl + 1);
+#ifdef _WIN32
+    for (char& c : b) c = (char)std::tolower((unsigned char)c);
+    if (b.size() > 4 && b.compare(b.size() - 4, 4, ".exe") == 0) b.resize(b.size() - 4);
+#endif
     // Editors, pagers, full-screen TUIs, REPLs, long-lived streamers -- anything
     // that owns the terminal or runs indefinitely. These keep the plain spawn
     // path (real tty + working Ctrl-Z), and would never emit a JSON doc anyway.
     static const std::set<std::string> kInteractive = {
         "vim","vi","nvim","view","nano","pico","emacs","ne","micro","kak","helix","hx",
-        // NOTE: pagers (less/more/most/man/info/bat) are deliberately NOT here.
-        // They go through the captured relay path so (a) a FAILING pager's plain
-        // error line (e.g. "No manual entry for ...") gets recorded into the ring
-        // and the failed-command badge lands correctly, and (b) a SUCCEEDING
-        // pager's alt-screen open/quit is handled by relay's alt-screen handoff.
-        "top","htop","btop","btop++","glances","watch","tail","journalctl",
-        "ssh","tmux","screen","mosh","telnet","nc","ncat",
-        "lazygit","tig","gitui","ranger","vifm","nnn","lf","ncdu","fzf","sk","yazi",
+        // NOTE: pagers (less/more/most/man/info/bat) are deliberately NOT here
+        // when owned scrollback is on: they go through relay() so a failing
+        // pager's plain error line is captured, while a succeeding pager's
+        // alt-screen entry immediately drops DECSTBM + resizes PTY to full rows.
+        "top","htop","btop","btop++","btm","bottom","glances","nvtop","bandwhich",
+        "procs","trippy","watch","tail","journalctl",
+        "ssh","tmux","screen","zellij","mosh","telnet","nc","ncat",
+        "lazygit","lazydocker","lazykube","tig","gitui","ranger","vifm","nnn","lf",
+        "mc","ncdu","fzf","sk","yazi","broot","superfile","spf","k9s","kdash",
+        "oxker","atuin","aerc","atac","posting","harlequin","serpl","scooter",
+        "spotify_player","cmatrix","gum","glow","vhs",
         "mutt","neomutt","w3m","lynx","links","irssi","weechat","newsboat",
         "ping","python","python3","node","irb","ipython","psql","mysql","sqlite3",
         "redis-cli","mongo","bc","gdb","lldb","R","julia","ghci","iex","clj",
         // Password / credential prompts: read stdin with echo off and expect the
-        // real tty. Keep them on the plain direct-tty path. (Package managers like
-        // brew/apt/pip are NOT here on purpose: they're line-oriented and now
-        // capture cleanly -- the scroll-region clamp in the relay keeps ark's
-        // pinned bars intact even when they reset DECSTBM, so their output is
-        // scrollable like any other command.)
+        // real tty.
         "sudo","doas","su",
     };
     return kInteractive.count(b) > 0;
+}
+
+bool needsFullScreenDirectly(const std::string& name) {
+    if (isInteractiveCommand(name)) return true;
+    std::string b = name;
+    auto sl = b.find_last_of("/\\");
+    if (sl != std::string::npos) b = b.substr(sl + 1);
+#ifdef _WIN32
+    for (char& c : b) c = (char)std::tolower((unsigned char)c);
+    if (b.size() > 4 && b.compare(b.size() - 4, 4, ".exe") == 0) b.resize(b.size() - 4);
+#endif
+    static const std::set<std::string> kPagers = {
+        "less","more","most","man","info","pinfo","bat","moar","ov","delta",
+    };
+    return kPagers.count(b) > 0;
 }
 
 int run(const std::vector<std::string>& argv, char** env) {
     (void)env; // the child inherits ark's environ across fork(), like posix_spawnp
     if (argv.empty()) return -1;
 
+#ifdef _WIN32
+    int rows = 24, cols = 80;
+    termSize(rows, cols);
+    platform::Pty* pty = platform::ptyOpen(argv, rows, cols);
+    if (!pty) return -1;
+
+    void* savedRaw = platform::enterRawMode();
+    (void)!write(STDOUT_FILENO, "\x1b[?1000l\x1b[?1006l", 16);
+
+    enum { DECIDING, JSON, PASS } mode = DECIDING;
+    std::string buf;
+    bool altSeen = false;
+    const size_t kCap = 16u * 1024u * 1024u;
+    char rb[16384];
+    int lastR = rows, lastC = cols;
+    int exitStatus = 0;
+
+    auto handleChunk = [&](const char* data, size_t k) {
+        if (mode == PASS) { writeAll(STDOUT_FILENO, data, k); return; }
+        std::string chunk(data, k);
+        if (!altSeen && (chunk.find("\x1b[?1049h") != std::string::npos ||
+                         chunk.find("\x1b[?1047h") != std::string::npos ||
+                         chunk.find("\x1b[?47h") != std::string::npos)) {
+            altSeen = true;
+            writeAll(STDOUT_FILENO, "\x1b[r", 3);
+            if (!buf.empty()) writeAll(STDOUT_FILENO, buf.data(), buf.size());
+            writeAll(STDOUT_FILENO, data, k);
+            buf.clear();
+            mode = PASS;
+            return;
+        }
+        buf.append(data, k);
+        if (mode == DECIDING) {
+            char c = firstNonWs(buf);
+            if (c == 0 && buf.size() < 65536) return;
+            if (c == '{' || c == '[') mode = JSON;
+            else { mode = PASS; writeAll(STDOUT_FILENO, buf.data(), buf.size()); buf.clear(); return; }
+        }
+        if (mode == JSON && buf.size() > kCap) {
+            mode = PASS;
+            writeAll(STDOUT_FILENO, buf.data(), buf.size());
+            buf.clear();
+        }
+    };
+
+    for (;;) {
+        int curR = 0, curC = 0;
+        if (platform::terminalSize(curR, curC) && (curR != lastR || curC != lastC)) {
+            lastR = curR; lastC = curC;
+            platform::ptyResize(pty, curR, curC);
+        }
+        if (platform::ptyPollReadable(pty, 20)) {
+            long k = platform::ptyRead(pty, rb, sizeof(rb));
+            if (k > 0) { handleChunk(rb, (size_t)k); continue; }
+            if (k <= 0) break;
+        }
+        while (arkinput::available(0)) {
+            char ch = 0;
+            if (arkinput::readRawTimed(ch, 0) == 1) platform::ptyWrite(pty, &ch, 1);
+            else break;
+        }
+        if (platform::ptyTryWait(pty, exitStatus)) {
+            while (platform::ptyPollReadable(pty, 10)) {
+                long k = platform::ptyRead(pty, rb, sizeof(rb));
+                if (k <= 0) break;
+                handleChunk(rb, (size_t)k);
+            }
+            break;
+        }
+    }
+
+    platform::leaveRawMode(savedRaw);
+    if (scrollback::enabled()) (void)!write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h", 16);
+
+    if (mode == JSON) {
+        std::string j;
+        j.reserve(buf.size());
+        for (char c : buf) if (c != '\r') j += c;
+        Value v;
+        if (fromJson(j, v)) {
+            std::string out = renderText(v);
+            writeAll(STDOUT_FILENO, out.data(), out.size());
+            if (out.empty() || out.back() != '\n') { const char nl = '\n'; writeAll(STDOUT_FILENO, &nl, 1); }
+        } else {
+            writeAll(STDOUT_FILENO, buf.data(), buf.size());
+        }
+    } else if (mode == DECIDING && !buf.empty()) {
+        writeAll(STDOUT_FILENO, buf.data(), buf.size());
+    }
+
+    platform::ptyWait(pty, exitStatus);
+    platform::ptyClose(pty);
+    return exitStatus;
+#else
     int master = -1, slave = -1;
     if (openpty(&master, &slave, nullptr, nullptr, nullptr) != 0) return -1;
 
@@ -204,7 +323,9 @@ int run(const std::vector<std::string>& argv, char** env) {
             if (mode == PASS) { writeAll(STDOUT_FILENO, rb, (size_t)k); continue; }
 
             std::string chunk(rb, (size_t)k);
-            if (!altSeen && chunk.find("\x1b[?1049h") != std::string::npos) {
+            if (!altSeen && (chunk.find("\x1b[?1049h") != std::string::npos ||
+                             chunk.find("\x1b[?1047h") != std::string::npos ||
+                             chunk.find("\x1b[?47h") != std::string::npos)) {
                 // Full-screen TUI: give it the whole screen and stop capturing.
                 altSeen = true;
                 const char* reset = "\x1b[r";
@@ -231,9 +352,10 @@ int run(const std::vector<std::string>& argv, char** env) {
     }
 
     if (haveSaved) tcsetattr(STDIN_FILENO, TCSANOW, &saved);
-    // Child is gone; restore ark's own SGR mouse reporting so the wheel drives
-    // scroll-back again (idempotent with the next prompt's own re-enable).
-    (void)!write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h", 16);
+    // Child is gone; restore ark's own SGR mouse reporting ONLY when owned
+    // scrollback is actually enabled (never leak mouse reporting when off).
+    if (scrollback::enabled())
+        (void)!write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h", 16);
 
     // Flush whatever we were holding.
     if (mode == JSON) {
@@ -258,6 +380,7 @@ int run(const std::vector<std::string>& argv, char** env) {
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return 1;
+#endif
 }
 
 } // namespace nucapture

@@ -1,14 +1,20 @@
 #include "complete.h"
 #include "builtins.h"
+#include "platform.h"
+#include "win_compat.h"
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <mutex>
+#ifndef _WIN32
+#include <pthread.h>
+#include <unistd.h>
+#endif
 #include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 #include <unordered_set>
 
 std::pair<size_t, std::string> wordUnderCursor(const std::string& buf, size_t cursor) {
@@ -140,7 +146,7 @@ std::string longestCommonPrefix(const std::vector<std::string>& items) {
 }
 
 std::string expandHome(const std::string& path) {
-    if (!path.empty() && path[0] == '~') {
+    if (!path.empty() && path[0] == '~' && (path.size() == 1 || path[1] == '/')) {
         const char* home = getenv("HOME");
         if (home) return std::string(home) + path.substr(1);
     }
@@ -173,9 +179,10 @@ std::vector<std::string> completeInSearchDirs(const std::string& prefix, bool ex
     const char* sd = getenv("ARK_SEARCH_DIRS");
     if (!sd) return results;
     std::string dirs = sd;
+    char sep = platform::pathListSep();
     size_t pos = 0;
     while (pos <= dirs.size()) {
-        size_t colon = dirs.find(':', pos);
+        size_t colon = dirs.find(sep, pos);
         std::string dir = (colon == std::string::npos) ? dirs.substr(pos) : dirs.substr(pos, colon - pos);
         if (!dir.empty()) {
             std::string real = expandHome(dir);
@@ -187,7 +194,7 @@ std::vector<std::string> completeInSearchDirs(const std::string& prefix, bool ex
                     if (name == "." || name == "..") continue;
                     if (name.rfind(prefix, 0) != 0) continue;
                     std::string full = real + "/" + name;
-                    if (execOnly && access(full.c_str(), X_OK) != 0) continue;
+                    if (execOnly && !platform::isExecutablePath(full)) continue;
                     results.push_back(abbreviateHome(full));
                 }
                 closedir(d);
@@ -229,8 +236,14 @@ void walkIndex(const std::string& dir, std::vector<std::string>& out, size_t cap
         if (name == "." || name == "..") continue;
         std::string full = dir + "/" + name;
         out.push_back(full);
-        bool isDir = e->d_type == DT_DIR;
-        if (e->d_type == DT_UNKNOWN) { struct stat st; if (stat(full.c_str(), &st) == 0) isDir = S_ISDIR(st.st_mode); }
+        bool isDir = false;
+#ifdef _WIN32
+        struct stat st{};
+        if (lstat(full.c_str(), &st) == 0) isDir = S_ISDIR(st.st_mode);
+#else
+        isDir = e->d_type == DT_DIR;
+        if (e->d_type == DT_UNKNOWN) { struct stat st; if (lstat(full.c_str(), &st) == 0) isDir = S_ISDIR(st.st_mode); }
+#endif
         if (isDir && !skipIndexDir(name)) walkIndex(full, out, cap, depth + 1);
     }
     closedir(d);
@@ -238,11 +251,12 @@ void walkIndex(const std::string& dir, std::vector<std::string>& out, size_t cap
 
 std::vector<std::string> indexRoots() {
     std::vector<std::string> roots;
-    const char* r = getenv("ARK_INDEX_ROOTS"); // colon-separated override
+    const char* r = getenv("ARK_INDEX_ROOTS"); // path-list-separated override
     if (r && *r) {
         std::string s = r; size_t pos = 0;
+        char sep = platform::pathListSep();
         while (pos <= s.size()) {
-            size_t colon = s.find(':', pos);
+            size_t colon = s.find(sep, pos);
             std::string one = colon == std::string::npos ? s.substr(pos) : s.substr(pos, colon - pos);
             if (!one.empty()) roots.push_back(expandHome(one));
             if (colon == std::string::npos) break;
@@ -256,11 +270,25 @@ std::vector<std::string> indexRoots() {
 }
 } // namespace
 
+std::atomic<uint64_t> g_indexGen{0};
+
 static void spawnIndexWorker() {
-    std::thread([]{
+#ifndef _WIN32
+    static std::once_flag once;
+    std::call_once(once, [] {
+        pthread_atfork(
+            [] { g_indexMu.lock(); },
+            [] { g_indexMu.unlock(); },
+            [] { g_indexMu.unlock(); });
+    });
+#endif
+    auto roots = indexRoots(); // snapshot env on main thread (safe vs setenv)
+    uint64_t gen = g_indexGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    std::thread([roots = std::move(roots), gen] {
         std::vector<std::string> idx;
         const size_t cap = 400000; // hard ceiling so a giant tree can't run away
-        for (const auto& root : indexRoots()) walkIndex(root, idx, cap, 0);
+        for (const auto& root : roots) walkIndex(root, idx, cap, 0);
+        if (g_indexGen.load(std::memory_order_acquire) != gen) return; // superseded
         {
             std::lock_guard<std::mutex> lk(g_indexMu);
             g_index = std::move(idx);
@@ -397,21 +425,37 @@ static const std::vector<std::string>& commandNameCache() {
         if (seen.insert(kv.first).second) g_cmdNames.push_back(kv.first);
     const char* pathEnv = getenv("PATH");
     if (pathEnv) {
+        std::unordered_set<std::string> visitedDirs;
         std::string pathStr = pathEnv;
+        char sep = platform::pathListSep();
         size_t pos = 0;
         while (pos <= pathStr.size()) {
-            size_t colon = pathStr.find(':', pos);
+            size_t colon = pathStr.find(sep, pos);
             std::string dir = (colon == std::string::npos) ? pathStr.substr(pos) : pathStr.substr(pos, colon - pos);
-            if (!dir.empty()) {
+            if (!dir.empty() && visitedDirs.insert(dir).second) {
                 if (DIR* d = opendir(dir.c_str())) {
                     struct dirent* entry;
                     while ((entry = readdir(d)) != nullptr) {
                         std::string name = entry->d_name;
                         if (name == "." || name == "..") continue;
-                        if (seen.count(name)) continue;
-                        if (access((dir + "/" + name).c_str(), X_OK) != 0) continue;
-                        seen.insert(name);
-                        g_cmdNames.push_back(name);
+#ifdef _WIN32
+                        std::string stem;
+                        if (size_t dot = name.rfind('.'); dot != std::string::npos && dot > 0) {
+                            std::string ext = name.substr(dot);
+                            for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+                            if (ext != ".exe" && ext != ".cmd" && ext != ".bat" && ext != ".com" && ext != ".ps1")
+                                continue;
+                            stem = name.substr(0, dot);
+                        }
+                        std::string full = dir + "\\" + name;
+                        if (!platform::isExecutablePath(full)) continue;
+                        if (seen.insert(name).second) g_cmdNames.push_back(name);
+                        if (!stem.empty() && seen.insert(stem).second) g_cmdNames.push_back(stem);
+#else
+                        std::string full = dir + "/" + name;
+                        if (!platform::isExecutablePath(full)) continue;
+                        if (seen.insert(name).second) g_cmdNames.push_back(name);
+#endif
                     }
                     closedir(d);
                 }

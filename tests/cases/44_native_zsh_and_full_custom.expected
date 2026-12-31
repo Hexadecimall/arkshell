@@ -1,0 +1,43 @@
+colors:5:5:8
+OK 0
+ERR 1
+cmd_sh:1
+cmd_none:1
+fn_ok:1
+al_ok:1
+bi_ok:1
+uniq:b,10,a,2,1
+num_asc:1,2,10,20
+num_desc:20,10,2,1
+rev:20,1,2,10
+kv:k1,v1,k2,v2
+filt_out:foo.txt
+filt_in:bar.zsh,baz.zsh
+sub:3:2:bar.zsh
+slice:foo.txt,bar.zsh:baz.zsh
+mods:bin:demo.tar:gz:app.tar.gz
+anon:alpha:beta:2
+try_ok
+always_ok
+ZZZ
+abc
+eqsub:temp_procsub
+*.definitely_no_such_glob_xyz
+pre global_expanded
+tied1:3:x:y:z
+tied2:4:x:y:z:w
+tied3:5:head:x:y:z:w
+ver:ok
+ver:high
+zstyle:(%b)
+echo: builtin
+int:12
+setA:p:r
+zpo:-a,-b,val:rest1
+local_zsh:one
+after_bash:zero
+numrange:1
+numrange_neg:1
+icase:1
+alt:1
+fc:1:0:0:0:loaded_from_custom

@@ -2,12 +2,12 @@
 # ark installer — build ark, install it, and provision its config, on macOS or
 # Linux (Arch, Debian, etc.). Run it from a checkout:
 #
-#     git clone https://github.com/Eclipser9-20/Ark-shell.git
-#     cd Ark-shell && ./install.sh
+#     git clone https://github.com/Hexadecimall/arkshell.git
+#     cd arkshell && ./install.sh
 #
 # or straight from the web (it fetches the source itself):
 #
-#     curl -fsSL https://raw.githubusercontent.com/Eclipser9-20/Ark-shell/main/install.sh | sh
+#     curl -fsSL https://raw.githubusercontent.com/Hexadecimall/arkshell/main/install.sh | sh
 #
 # Installs to /usr/local by default (uses sudo if that needs root, or falls back
 # to ~/.local). Override with:  PREFIX=~/.local ./install.sh
@@ -23,8 +23,8 @@ else
     command -v git >/dev/null 2>&1 || { echo "ark: git is required to fetch the source" >&2; exit 1; }
     TMP="$(mktemp -d)"
     echo "==> Fetching ark source into $TMP ..."
-    git clone --depth 1 https://github.com/Eclipser9-20/Ark-shell.git "$TMP/Ark-shell"
-    SRC="$TMP/Ark-shell"
+    git clone --depth 1 https://github.com/Hexadecimall/arkshell.git "$TMP/arkshell"
+    SRC="$TMP/arkshell"
 fi
 cd "$SRC"
 

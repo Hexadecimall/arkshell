@@ -24,6 +24,10 @@ bool enabled();
 // these the caller uses the plain spawn path; nucapture is skipped.
 bool isInteractiveCommand(const std::string& name);
 
+// True for interactive commands OR pagers (less/more/man/bat/...) that need
+// the full screen when running outside the scrollback relay.
+bool needsFullScreenDirectly(const std::string& name);
+
 // Run argv as a foreground command through a PTY. If the whole output parses
 // as one JSON value, render it as a nu table; otherwise stream it through
 // unchanged. A full-screen TUI (alt-screen) is detected and passed straight

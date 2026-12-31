@@ -1,0 +1,44 @@
+# Multi-folder completions & MAX configurability tests
+troot=/tmp/ark_comp_dirs_$$
+mkdir -p "$troot/primary" "$troot/extra1" "$troot/extra2" "$troot/vendor"
+
+cat > "$troot/primary/mycli.ark" <<'EOF'
+complete -c mycli -f -a "build test deploy"
+EOF
+cat > "$troot/extra1/othercli.fish" <<'EOF'
+# comment with apostrophe: tool's options
+set -l subcmds "alpha beta"
+complete -c othercli -n "not __fish_seen_subcommand_from $subcmds" -a "$subcmds"
+EOF
+cat > "$troot/extra2/_ztool" <<'EOF'
+#compdef ztool
+_ztool() { compadd -- --fast --full; }
+EOF
+cat > "$troot/vendor/vendortool.fish" <<'EOF'
+complete -c vendortool -l version -d "Show version"
+EOF
+cat > "$troot/vendor/git-prompt.sh" <<'EOF'
+# non-completion helper, must be skipped by sync
+EOF
+
+ark-completions set-dir "$troot/primary" >/dev/null
+ark-completions external off
+ark-completions which mycli | sed "s|$troot|ROOT|g"
+ark-completions which othercli >/dev/null 2>&1 || echo "othercli:absent"
+
+ark-completions add-dir "$troot/extra1" >/dev/null
+ark-completions add-dir "$troot/extra2" >/dev/null
+ark-completions which othercli | sed "s|$troot|ROOT|g"
+ark-completions which ztool | sed "s|$troot|ROOT|g"
+
+ark-completions list | sed "s|$troot|ROOT|g"
+
+ark-completions rm-dir "$troot/extra2" >/dev/null
+ark-completions which ztool >/dev/null 2>&1 || echo "ztool:removed"
+
+ark-completions sync "$troot/vendor" | sed "s|$troot|ROOT|g"
+ark-completions which vendortool | sed "s|$troot|ROOT|g"
+test ! -e "$troot/primary/git-prompt.sh" && echo "helper_skipped:ok"
+
+ark-completions external on
+rm -rf "$troot"

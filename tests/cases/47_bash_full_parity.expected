@@ -1,0 +1,57 @@
+sparse_count:3
+sparse_keys:5 10 1000000
+sparse_vals:five:ten:41:41
+sparse_arith:42
+mut_sub:alpha:beta:2
+sparse_after_unset:5 1000000
+base_arith:42:255:63:35:63
+bit64:1099511627776
+rec_arith:30
+arr_inc:8
+ext_at:1
+ext_not:1
+ext_plus:1
+ext_star:1
+ext_q:1
+ext_case:1
+ext_subst:aXbXc
+tr_U:HELLO WORLD
+tr_u:Hello world
+tr_L:hello
+tr_tilde:Hello world:HELLO WORLD
+tr_E:a	b
+tr_a:i
+tr_Q:'hello world'
+indir:indirect_ok:yes
+pfx:pfx_one pfx_two
+pos_slice:p2 p3
+arr_assign:filled:filled
+patsub:f[o][o] bar
+utf8:4:λ:ab
+case_decl:mixed:MIXED
+local_nosplit:one   two   three
+unset_local:ok
+unset_local_def:is_unset
+set_local:ok:now_set
+unlocal_in:LOCAL_X
+unlocal_after:GLOBAL_X
+unlocal_out:GLOBAL_X
+fn_ran:99
+ABOTHER
+rw_fd:hello
+noclob:ok
+clobber:forced
+bare_redir:ok
+noglob_star:1:*
+bash_ver_major:5
+stack:stack_inner:stack_outer:caller=stack_inner
+printf_v_arr:val:7
+printf_T:1970
+mapfile_nul:3:two three:four
+shopt_q:ok
+pre_alpha_suf,
+bind_v:ok
+coproc:pong:ping
+time_p:ok
+[/one][/two]
+src_args:argA:argB:src_ok=1

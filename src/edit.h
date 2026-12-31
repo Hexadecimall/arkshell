@@ -1,5 +1,6 @@
 #pragma once
 #include "history.h"
+#include "shell_state.h"
 #include <functional>
 #include <optional>
 #include <string>
@@ -46,4 +47,7 @@ void installIdleTicker();
 std::optional<std::string> readLine(const std::string& prompt, History& history,
                                      const std::function<void()>& onIdleTick = {},
                                      const std::function<bool(const std::string&)>& isValidCommand = {},
-                                     const std::function<void()>& onJobsPanel = {});
+                                     const std::function<void()>& onJobsPanel = {},
+                                     ShellState* state = nullptr,
+                                     const std::string& rightPrompt = "",
+                                     const std::function<std::pair<std::string, std::string>()>& rebuildPrompt = {});

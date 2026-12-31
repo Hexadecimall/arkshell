@@ -1,0 +1,97 @@
+# Native Zsh parity + OMZ idioms + ARK_FULL_CUSTOM & ARK_CUSTOM_CONFIG
+
+# 1. Zsh colors + unbraced assoc + prompt expansion (OMZ robbyrussell style)
+autoload -U colors && colors
+print -r -- "colors:${#reset_color}:${#fg[cyan]}:${#fg_bold[green]}"
+PROMPT="%(?:OK:ERR) %?"
+print -P "$PROMPT"
+false
+print -P "$PROMPT"
+
+# 2. Live Zsh special assoc arrays + (( $+... ))
+zdemo_fn() { echo ok; }
+alias zdemo_al='echo hi'
+(( $+commands[sh] )) && echo "cmd_sh:1"
+(( $+commands[nonexistent_bin_xyz_99] )) || echo "cmd_none:1"
+(( $+functions[zdemo_fn] )) && echo "fn_ok:1"
+(( $+aliases[zdemo_al] )) && echo "al_ok:1"
+(( $+builtins[echo] )) && echo "bi_ok:1"
+
+# 3. Parameter flags, sorting, filtering, subscripts, slices, modifiers
+emulate zsh
+arr=(b 10 a 2 b 1)
+print -r -- "uniq:${(j:,:)${(u)arr}}"
+nums=(10 2 1 20)
+print -r -- "num_asc:${(j:,:)${(on)nums}}"
+print -r -- "num_desc:${(j:,:)${(On)nums}}"
+print -r -- "rev:${(j:,:)${(Oa)nums}}"
+typeset -A mp=(k1 v1 k2 v2)
+print -r -- "kv:${(j:,:)${(kv)mp}}"
+items=(foo.txt bar.zsh baz.zsh)
+print -r -- "filt_out:${(j:,:)items:#*.zsh}"
+print -r -- "filt_in:${(j:,:)${(M)items:#*.zsh}}"
+print -r -- "sub:${items[(I)*.zsh]}:${items[(i)*.zsh]}:${items[(r)*.zsh]}"
+print -r -- "slice:${(j:,:)items[1,2]}:${items[-1]}"
+p=/usr/local/bin/demo.tar.gz
+print -r -- "mods:${p:h:t}:${p:t:r}:${p:e}:${p:t:s/demo/app/}"
+
+# 4. Zsh grammar: anon func, always, repeat, short for, =(cmd), noglob, alias -g, tied vars
+() { echo "anon:$1:$2:$#"; } alpha beta
+{ echo "try_ok"; } always { echo "always_ok"; }
+repeat 3 { echo -n "Z"; }; echo ""
+for x (a b c) { echo -n "$x"; }; echo ""
+echo "eqsub:$(cat =(echo temp_procsub))"
+noglob echo *.definitely_no_such_glob_xyz
+alias -g MYG='global_expanded'
+echo pre MYG
+typeset -T MYTIED mytied :
+MYTIED="x:y:z:x"
+typeset -U mytied
+echo "tied1:${#mytied}:${MYTIED}"
+mytied+=(w y)
+echo "tied2:${#mytied}:${MYTIED}"
+# Regression: bare `$arr` in Zsh mode must expand ALL elements (not just arr[0]),
+# e.g. `path=(/dir $path)` must preserve every existing entry!
+mytied=(head $mytied)
+echo "tied3:${#mytied}:${MYTIED}"
+
+# 5. Zsh builtins & extended globs
+is-at-least 5.0 && echo "ver:ok"
+is-at-least 99.0 || echo "ver:high"
+zstyle ':vcs_info:*' formats '(%b)'
+zstyle -s ':vcs_info:git:default:-all-' formats zf
+echo "zstyle:$zf"
+whence -w echo
+integer n=5
+(( n += 7 ))
+echo "int:$n"
+set -A sa p q r
+echo "setA:${sa[1]}:${sa[3]}"
+test_zpo() {
+  local -a opts
+  zparseopts -D -E a=opts b:=opts
+  echo "zpo:${(j:,:)opts}:$*"
+}
+test_zpo -a -b val rest1
+test_emul_local() {
+  emulate -L zsh
+  local a=(one two)
+  echo "local_zsh:${a[1]}"
+}
+emulate bash
+test_emul_local
+outer=(zero one)
+echo "after_bash:${outer[0]}"
+[[ "42" == <-> ]] && echo "numrange:1"
+[[ "abc" != <-> ]] && echo "numrange_neg:1"
+[[ "Hello" == (#i)hello ]] && echo "icase:1"
+[[ "cat" == (dog|cat|bird) ]] && echo "alt:1"
+
+# 6. ARK_FULL_CUSTOM=1 + ARK_CUSTOM_CONFIG boot test
+cfg=/tmp/ark_custom_cfg_$$.zshrc
+cat > "$cfg" <<'EOF'
+export MY_CUSTOM_MARK=loaded_from_custom
+PROMPT='custom%# '
+EOF
+./ark --full-custom=1 --custom-config="$cfg" -c 'echo "fc:$ARK_FULL_CUSTOM:$ARK_CHROME:$ARK_BANNER:$ARK_EXIT_CODE:$MY_CUSTOM_MARK"'
+rm -f "$cfg"

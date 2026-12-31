@@ -1,13 +1,13 @@
 # Launch-day checklist
 
 Goal: a clean, honest launch that earns real stars — the notability that later
-unlocks `brew install ark-shell` from Homebrew **core** (no tap).
+unlocks `brew install arkshell` from Homebrew **core** (no tap).
 
 ## Before you post (do these first — a broken first impression is fatal)
 
 - [ ] `main` builds green in CI on macOS + Linux (badge is green in the README)
 - [ ] Tag `v0.2.0` pushed; the Release workflow attached prebuilt binaries
-- [ ] `brew install eclipser9-20/ark-shell/ark-shell` works from a clean machine
+- [ ] `brew install hexadecimall/arkshell/arkshell` works from a clean machine
 - [ ] `curl -fsSL .../install.sh | sh` works on a fresh macOS **and** a fresh Linux box
 - [ ] `demo/ark.gif` recorded and visible at the top of the README
 - [ ] **Set the GitHub repo description + topics** (see `pitch.md` → they drive search/discovery; the description is currently empty)

@@ -1,0 +1,13 @@
+ARK_COMPLETE_EXTERNAL_DIRS=0
+ark   ROOT/primary/mycli.ark
+othercli:absent
+fish  ROOT/extra1/othercli.fish
+zsh   ROOT/extra2/_ztool
+mycli	ark	ROOT/primary/mycli.ark
+othercli	fish	ROOT/extra1/othercli.fish
+ztool	zsh	ROOT/extra2/_ztool
+ztool:removed
+ark-completions: synced 1 completion file(s) into ROOT/primary
+fish  ROOT/primary/vendortool.fish
+helper_skipped:ok
+ARK_COMPLETE_EXTERNAL_DIRS=1

@@ -1,0 +1,37 @@
+len:3 a0:one a1:two words last:three
+after:4:TWO:four
+keys:0 1 2 3
+slice:TWO three
+argc:3|a b|c d|e
+argc:0|||
+argc:0|||
+map:1|two words|3|len:3
+mkeys:alpha beta gamma
+append:hello world
+int:15
+ref:orig
+target:updated
+assign:created:created
+quote:'hello world'
+upper:HELLO WORLD
+indirect:updated
+nested:nested_ok
+tab:	OK
+herestring hello world
+err1
+out1
+p_err
+p_out
+012
+c1
+c2
+c3
+a,b,
+in:sub_only
+out:outer
+rematch:ver-12.34|12|34
+zshmatch:ver-12.34|12|34
+zflags:HELLO WORLD|Hello World
+zjoin:one,TWO,three,four
+zpath:/usr/local/bin|demo.tar.gz|/usr/local/bin/demo.tar|gz
+ps:1,0,1

@@ -1,0 +1,153 @@
+# Full native Fish 3.x/4.x parity test suite (Stage 3)
+
+cat > /tmp/ark_fish_full_$$.fish << 'EOF'
+# 1. Lists, empty lists, status preservation across set, indexing, slicing, reverse slice, Cartesian product, indirect $$
+false
+set status_before $status
+set preserved_val ok
+echo "status_preserve:$status:$status_before:$preserved_val"
+
+set empty_list
+echo "empty_count:"(count $empty_list)
+set -q empty_list; and echo "empty_query:0"
+echo "empty_cart:"(count pre_$empty_list)
+echo "unset_cart:"(count pre_$no_such_fish_var_xyz)
+
+set items alpha beta gamma delta
+echo "list_idx:$items[1]:$items[-1]:"(string join , $items[2..3])":"(string join , $items[-1..1])":"(string join , $items[1 3])
+set items[2] BETA
+echo "list_set_idx:"(string join , $items)
+set -e items[3]
+echo "list_erase_idx:"(string join , $items)
+set -q items[3]; and echo "idx3_exists:1"
+set -q items[9]; or echo "idx9_missing:1"
+
+set a x y
+set b 1 2
+echo "cartesian:"(string join , $a$b)
+echo "cart_prefix:"(string join , pre_$a)
+echo "quoted_list:$a"
+
+set target_name secret_var
+set secret_var hello_indirect
+echo "indirect:$$target_name"
+
+# 2. Fish single-quote escapes (\' and \\), newline-only cmdsub, (cmd)[slice]
+echo 'sq_esc:it\'s a \\slash'
+set lines (printf 'one two\nthree four\nfive six\n')
+echo "cmdsub_cnt:"(count $lines)":second=$lines[2]"
+echo "cmdsub_slice:"(printf 'r1\nr2\nr3\n')[2..3]
+
+# 3. Block-stacking (and begin/end, or if/end) + $var/glob-aware switch/case
+true
+and begin
+  echo "and_begin:ok"
+end
+false
+or if test 1.5 -lt 2.3
+  echo "or_if_float:ok"
+end
+
+set pat 'foo*'
+switch foobar
+  case $pat
+    echo "switch_var:ok"
+  case '*'
+    echo "switch_var:bad"
+end
+
+# 4. Functions: -d description, -V inherit-variable, -a argument-names, nested emit, block -l
+set captured_v INITIAL
+function greet_fish -d 'Greets user' -V captured_v -a who
+  echo "fn_greet:$who:$captured_v"
+end
+set captured_v CHANGED
+greet_fish world
+functions -D greet_fish | tail -n 1
+functions -c greet_fish greet_copy
+greet_copy mars
+
+function on_ev2 --on-event ev_two
+  echo "ev2:$argv[1]"
+end
+function on_ev1 --on-event ev_one
+  echo "ev1:$argv[1]"
+  emit ev_two nested_ok
+end
+emit ev_one outer_ok
+
+block -l
+emit ev_two should_not_fire
+block -e
+emit ev_two unblocked_ok
+
+# 5. Complete `string` subcommands
+echo "str_len_vis:"(string length -V (set_color red)"hello"(set_color normal))
+echo "str_sub_end:"(string sub -s 2 -e 4 "abcdef")
+echo "str_pad:"(string pad -w 5 -c 0 "42")":"(string pad -r -w 5 -c _ "hi")
+echo "str_shorten:"(string shorten -m 5 -c "..." "abcdefghij")
+echo "str_rep:"(string repeat -n 3 -m 7 "abc")
+echo "str_esc_url:"(string escape --style=url "a b/c")
+echo "str_unesc_url:"(string unescape --style=url "a%20b%2Fc")
+echo "str_rep_filter:"(string replace -f foo bar foo1 baz foo2 | string join ,)
+string match -rq '(?<k>[a-z]+)=(?<v>[0-9]+)' "port=8080"
+echo "str_named:$k:$v"
+echo "str_match_idx:"(string match -rn '[0-9]+' "abc123def")
+echo "str_match_glob:"(string match 'a[0-9]z' a5z aXz | string join ,)
+printf 'p1\0p 2\0p3\0' | string split0 | string join '|'
+string join0 x y z | string split0 | string join ','
+echo "str_collect_empty:"(printf '' | string collect; echo "rc=$status")
+
+# 6. Complete `math`
+echo "math_hex:"(math --base=hex 255)":"(math 0x10 + 4)
+echo "math_xmul:"(math 3 x 7)
+echo "math_funcs:"(math 'min(5,2,9,1)')":"(math 'max(5,2,9,1)')":"(math 'fac(5)')":"(math 'ncr(5,2)')":"(math 'bitand(15,6)')":"(math 'log2(8)')":"(math 'trunc(3.9)')
+
+# 7. `path` builtin
+echo "path_ops:"(path basename -E /a/b/file.tar.gz)":"(path dirname /a/b/file.txt)":"(path extension /a/b/file.txt)":"(path change-extension md /a/b/doc.txt)":"(path normalize /a/b/../c//d)
+echo "path_sort:"(path sort --key=basename /z/a.txt /a/c.txt /m/b.txt | string join ,)
+path is -d /tmp; and echo "path_is_dir:ok"
+
+# 8. `argparse` + `fish_opt`
+function test_ap
+  set -l opt_n (fish_opt -s n -l num -r)
+  argparse 'v/verbose' $opt_n -- $argv
+  echo "ap:v=$_flag_verbose:n=$_flag_num:rem="(string join , $argv)
+end
+test_ap -v --num=42 foo bar
+
+# 9. `random`, `set_color`, `psub`, `isatty`, `echo -s`, `prompt_pwd`, `prevd`/`nextd`, `command -q`, `builtin -q`, `status`
+random 12345
+set r1 (random 10 20)
+set r2 (random choice apple banana cherry)
+test $r1 -ge 10; and test $r1 -le 20; and echo "rand_range:ok"
+contains $r2 apple banana cherry; and echo "rand_choice:ok"
+echo -s "echo_s:" a b c
+echo "psub_out:"(cat (echo "from_psub" | psub))
+echo "prompt_pwd:"(prompt_pwd /usr/local/share/doc)
+set orig_dir (pwd)
+cd /tmp
+prevd
+echo "prevd_ok:"(test (pwd) = "$orig_dir"; and echo 1; or echo 0)
+nextd
+echo "nextd_ok:"(test (pwd) = (path resolve /tmp); and echo 1; or echo 0)
+cd $orig_dir
+command -q ls; and echo "cmd_q:ok"
+builtin -q string; and echo "builtin_q:ok"
+echo "status_sub:"(status is-command-substitution; and echo yes; or echo no)
+echo "fish_ver:$FISH_VERSION"
+
+# 10. `source -` (pipe into source) + `eval` with Fish syntax + `complete -C`
+echo 'set piped_var from_stdin_source; echo "piped_src:$piped_var"' | source
+eval 'if true; echo "eval_fish:ok"; end'
+complete -c myfishcmd -f -a "alpha beta"
+echo "comp_C:"(complete -C "myfishcmd al" | string join ,)
+
+# 11. `abbr` full flags (--position=anywhere, --set-cursor, --rename, --list)
+abbr -a --position=anywhere --set-cursor=% myab "echo '%'"
+abbr --rename myab myab2
+abbr -q myab2; and echo "abbr_renamed:ok"
+EOF
+
+source /tmp/ark_fish_full_$$.fish
+rm -f /tmp/ark_fish_full_$$.fish

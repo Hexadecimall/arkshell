@@ -30,8 +30,8 @@ not yet a 100% drop-in for every zsh script. Everything's tested in CI on macOS
 
 [GIF]
 
-Repo (MIT): https://github.com/Eclipser9-20/Ark-shell
-Install: `brew install eclipser9-20/ark-shell/ark-shell` or `curl -fsSL .../install.sh | sh`
+Repo (MIT): https://github.com/Hexadecimall/arkshell
+Install: `brew install hexadecimall/arkshell/arkshell` or `curl -fsSL .../install.sh | sh`
 
 Would love feedback from people who live in the terminal — especially where it
 feels un-shell-like or where scripting breaks.

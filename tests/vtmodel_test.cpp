@@ -60,6 +60,10 @@ static void test_alt_screen_events() {
     VtModel m(80);
     assert(m.feed("\x1b[?1049h", 8) == VtEvent::EnterAltScreen);
     assert(m.feed("\x1b[?1049l", 8) == VtEvent::LeaveAltScreen);
+    assert(m.feed("\x1b[?1047h", 8) == VtEvent::EnterAltScreen);
+    assert(m.feed("\x1b[?1047l", 8) == VtEvent::LeaveAltScreen);
+    assert(m.feed("\x1b[?25l\x1b[?1049;2004h", 19) == VtEvent::EnterAltScreen);
+    assert(m.feed("\x1b[?1049;2004l", 13) == VtEvent::LeaveAltScreen);
     assert(m.feed("plain", 5) == VtEvent::None);
 }
 

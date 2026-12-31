@@ -1,0 +1,30 @@
+# Per-shell syntax toggles (ARK_SYNTAX_BASH / ZSH / FISH / PWSH) & full PowerShell auto-detection
+
+# 1. ARK_SYNTAX_ZSH=1 always toggles Zsh 1-indexed array syntax on
+ARK_SYNTAX_ZSH=1 ./ark -c 'a=(alpha beta gamma); echo "zsh1:${a[1]}:${a[2]}"'
+
+# 2. ARK_SYNTAX_BASH=1 always toggles Bash 0-indexed array syntax on
+ARK_SYNTAX_BASH=1 ./ark -c 'a=(alpha beta gamma); echo "bash0:${a[0]}:${a[1]}"'
+
+# 3. ARK_SYNTAX_FISH=1 always toggles Fish syntax on (even bare `set` & `(cmd)`)
+ARK_SYNTAX_FISH=1 ./ark -c 'set fvar fish_on; echo "fish:$fvar:"(echo sub)'
+
+# 4. ARK_SYNTAX_PWSH=auto automatically switches on full PowerShell syntax when seen
+./ark --syntax-pwsh=auto -c '1..4 | Where-Object { $_ -gt 2 } | ForEach-Object { $_ * 10 }'
+./ark --syntax-pwsh=auto -c '"hello".ToUpper()'
+./ark --syntax-pwsh=auto -c '[math]::Sqrt(16)'
+./ark --syntax-pwsh=auto -c '"Hi {0}!" -f "Ark"'
+./ark --syntax-pwsh=auto -c '@{ a = 1; b = "two" } | ConvertTo-Json -Compress'
+./ark --syntax-pwsh=auto -c 'if (5 -eq 5) { Write-Output "ps_if_ok" }'
+./ark --syntax-pwsh=auto -c 'foreach ($i in 1..3) { Write-Output "loop:$i" }'
+
+# 5. Native PowerShell pipeline cmdlets (Get-Unique, Group-Object, ConvertFrom-Json, New-Guid)
+printf 'a\na\nb\nb\na\n' | Get-Unique
+printf '{"k":"v"}' | ConvertFrom-Json | Select-String -Pattern "k" -Quiet
+New-Guid | Select-String -Pattern '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' -Quiet
+
+# 6. ARK_SYNTAX_PWSH=1 always switches PowerShell syntax on (keeping Ark control cmds working)
+./ark --syntax-pwsh=1 -c '"always_ps".ToUpper()'
+
+# 7. ARK_SYNTAX_PWSH=0 disables auto PowerShell syntax switching
+ARK_SYNTAX_PWSH=0 ./ark -c 'ark-plugin compat' | grep -o 'pwsh=off'

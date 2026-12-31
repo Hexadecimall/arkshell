@@ -1,0 +1,26 @@
+launch-ok
+diff:0
+nested
+) with spaces
+)
+(
+a b
+STREAMED
+redirected
+variable
+<(echo literal) >(echo literal)
+captured
+case
+before
+after
+x
+30000
+output
+builtin
+pipeline
+2
+function
+loop
+inside
+outside
+status:1

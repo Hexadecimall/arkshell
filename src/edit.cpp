@@ -1,12 +1,20 @@
 #include "edit.h"
+#include "compat.h"
+#include "completer.h"
+#include "hooks.h"
 #include "platform.h"
 #include "scrollback_session.h"
 #include "chrome.h"
 #include "complete.h"
 #include "arkfeatures.h"
+#include "exec.h"
 #include "highlight.h"
 #include "input.h"
+#include "win_compat.h"
+#include <regex>
+#include <unordered_map>
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cstdlib>
 #include <atomic>
@@ -15,11 +23,15 @@
 #include <csignal>
 #include <cstring>
 #include <iostream>
+#include <thread>
+#ifndef _WIN32
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/time.h>
 #include <termios.h>
 #include <unistd.h>
+#endif
 
 // Current terminal width in columns (fallback 80 if unknown). Read fresh each
 // redraw so a resize is handled without restarting the line. Routed through the
@@ -37,6 +49,29 @@ RawMode::~RawMode() { platform::leaveRawMode(saved); }
 static std::atomic<bool> g_tick{false};
 
 void installIdleTicker() {
+#ifdef _WIN32
+    static std::atomic<bool> started{false};
+    if (started.exchange(true)) return;
+    std::thread([]() {
+        int lastR = 0, lastC = 0;
+        platform::terminalSize(lastR, lastC);
+        int quarterTicks = 0;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            int r = 0, c = 0;
+            if (platform::terminalSize(r, c) && (r != lastR || c != lastC)) {
+                lastR = r; lastC = c;
+                g_tick.store(true, std::memory_order_relaxed);
+                quarterTicks = 0;
+                continue;
+            }
+            if (++quarterTicks >= 4) {
+                quarterTicks = 0;
+                g_tick.store(true, std::memory_order_relaxed);
+            }
+        }
+    }).detach();
+#else
     struct sigaction sa;
     std::memset(&sa, 0, sizeof(sa));
     sa.sa_handler = [](int) { g_tick.store(true, std::memory_order_relaxed); };
@@ -67,6 +102,7 @@ void installIdleTicker() {
     timer.it_interval.tv_sec = 1;
     timer.it_interval.tv_usec = 0;
     setitimer(ITIMER_REAL, &timer, nullptr);
+#endif
 }
 
 // Reads exactly one byte, transparently retrying on EINTR (SIGALRM/SIGWINCH
@@ -132,18 +168,63 @@ static int searchHistoryBackward(const std::vector<std::string>& lines, const st
 std::optional<std::string> readLine(const std::string& prompt, History& history,
                                      const std::function<void()>& onIdleTick,
                                      const std::function<bool(const std::string&)>& isValidCommand,
-                                     const std::function<void()>& onJobsPanel) {
+                                     const std::function<void()>& onJobsPanel,
+                                     ShellState* state,
+                                     const std::string& rightPromptInit,
+                                     const std::function<std::pair<std::string, std::string>()>& rebuildPrompt) {
     RawMode raw;
-    // Optional raw-byte trigger for the jobs panel on terminals that can't send
-    // a distinct Ctrl+Shift+J: ARK_JOBS_KEY=<decimal control code> (e.g. 0 for
-    // Ctrl+Space, 7 for Ctrl+G). 0..31 only; ignored otherwise.
+    std::string rightPrompt = rightPromptInit;
     int jobsKeyByte = -1;
     if (const char* jk = getenv("ARK_JOBS_KEY")) { int v = atoi(jk); if (v >= 0 && v < 32) jobsKeyByte = v; }
     std::string buf;
     size_t cursor = 0;
-    int histIndex = (int)history.lines().size(); // one-past-the-end = "not browsing history"
-    std::string pendingLine; // the in-progress line, stashed when you ↑ into history
-    std::string killBuffer; // last text erased by Ctrl-K/U/W, pastable with Ctrl-Y
+    int histIndex = (int)history.lines().size();
+    std::string pendingLine;
+    std::string killBuffer;
+
+    std::string prefixSearchAnchor;
+    int prefixSearchCursor = -1;
+    arkedit::LiveEditorContext liveCtx{&buf, &cursor, &killBuffer, state, false, false, false, false, false, "",
+        [&](bool backward) {
+            const auto& lines = history.lines();
+            if (lines.empty()) return;
+            // Prefix = text before cursor (when starting a fresh search)
+            if (prefixSearchCursor < 0 || prefixSearchCursor != histIndex) {
+                prefixSearchAnchor = buf.substr(0, cursor);
+                if (histIndex == (int)lines.size()) pendingLine = buf;
+            }
+            const std::string& pfx = prefixSearchAnchor;
+            if (backward) {
+                for (int k = histIndex - 1; k >= 0; k--) {
+                    if (pfx.empty() || lines[(size_t)k].rfind(pfx, 0) == 0) {
+                        histIndex = k;
+                        prefixSearchCursor = k;
+                        buf = lines[(size_t)k];
+                        cursor = pfx.empty() ? buf.size() : std::min(pfx.size(), buf.size());
+                        return;
+                    }
+                }
+            } else {
+                for (int k = histIndex + 1; k < (int)lines.size(); k++) {
+                    if (pfx.empty() || lines[(size_t)k].rfind(pfx, 0) == 0) {
+                        histIndex = k;
+                        prefixSearchCursor = k;
+                        buf = lines[(size_t)k];
+                        cursor = pfx.empty() ? buf.size() : std::min(pfx.size(), buf.size());
+                        return;
+                    }
+                }
+                histIndex = (int)lines.size();
+                prefixSearchCursor = -1;
+                buf = pendingLine;
+                cursor = std::min(pfx.size(), buf.size());
+            }
+        }};
+    struct LiveCtxGuard {
+        arkedit::LiveEditorContext* prev;
+        explicit LiveCtxGuard(arkedit::LiveEditorContext* c) : prev(arkedit::liveContext()) { arkedit::setLiveContext(c); }
+        ~LiveCtxGuard() { arkedit::setLiveContext(prev); }
+    } liveCtxGuard(&liveCtx);
     // Live-autocorrect (ARK_LIVE_AUTOCORRECT=1) state: when the command word is
     // a confident typo and you press space, it's fixed in place. justCorrected is
     // true only for the ONE keystroke after a fix, so a single backspace then
@@ -166,7 +247,92 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
     std::string curCwd;
     { char cb[4096]; if (getcwd(cb, sizeof(cb))) curCwd = cb; }
 
-    std::cout << prompt << std::flush;
+    // Split multi-line prompts (e.g. Starship/Pure/custom 2-line prompts) into
+    // `promptLead` (printed once before editing) and `promptTail` (the active
+    // editing line that participates in redraw and cursor-column math).
+    std::string promptLead, promptTail = prompt;
+    if (size_t nl = prompt.rfind('\n'); nl != std::string::npos) {
+        std::string rawLead = prompt.substr(0, nl + 1);
+        for (size_t k = 0; k < rawLead.size(); k++) {
+            if (rawLead[k] == '\n' && (k == 0 || rawLead[k - 1] != '\r')) promptLead += "\r\n";
+            else promptLead += rawLead[k];
+        }
+        promptTail = prompt.substr(nl + 1);
+    }
+
+    // Display width of a string: skip ANSI CSI & OSC escape sequences (0 columns)
+    // and count UTF-8 code points (1 column each).
+    auto dispWidth = [](const std::string& s) -> int {
+        int w = 0;
+        for (size_t i = 0; i < s.size();) {
+            if (s[i] == '\x1b') {
+                i++;
+                if (i < s.size() && s[i] == '[') { // CSI: ESC [ ... <final @-~>
+                    i++;
+                    while (i < s.size() && !(s[i] >= '@' && s[i] <= '~')) i++;
+                    if (i < s.size()) i++;
+                } else if (i < s.size() && s[i] == ']') { // OSC: ESC ] ... (BEL | ESC \)
+                    i++;
+                    while (i < s.size()) {
+                        if (s[i] == '\x07') { i++; break; }
+                        if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '\\') { i += 2; break; }
+                        i++;
+                    }
+                } else if (i < s.size()) {
+                    i++;
+                }
+                continue;
+            }
+            if (((unsigned char)s[i] & 0xC0) != 0x80) w++; // count non-continuation bytes
+            i++;
+        }
+        return w;
+    };
+    auto utf8Prev = [](const std::string& s, size_t pos) -> size_t {
+        if (pos == 0) return 0;
+        size_t p = pos - 1;
+        while (p > 0 && (((unsigned char)s[p] & 0xC0) == 0x80)) p--;
+        return p;
+    };
+    auto utf8Next = [](const std::string& s, size_t pos) -> size_t {
+        if (pos >= s.size()) return s.size();
+        size_t p = pos + 1;
+        while (p < s.size() && (((unsigned char)s[p] & 0xC0) == 0x80)) p++;
+        return p;
+    };
+    auto utf8TruncCols = [](const std::string& s, int maxCols) -> std::string {
+        if (maxCols <= 0) return "";
+        int colsSeen = 0;
+        size_t i = 0;
+        while (i < s.size()) {
+            size_t next = i + 1;
+            while (next < s.size() && (((unsigned char)s[next] & 0xC0) == 0x80)) next++;
+            if (colsSeen + 1 > maxCols) break;
+            colsSeen++;
+            i = next;
+        }
+        return s.substr(0, i);
+    };
+    int plen = dispWidth(promptTail);    // active prompt line width
+    int rplen = dispWidth(rightPrompt);  // optional right-aligned RPROMPT width
+
+    // When an interactive Readline plugin (like a custom line editor) redirects
+    // FD 2 or FD 1 away from the TTY to silence built-in Readline rendering while
+    // it draws directly to a saved TTY FD, honor that mute cleanly.
+    auto rlMuted = []() -> bool { return !isatty(STDERR_FILENO) || !isatty(STDOUT_FILENO); };
+
+    if (!rlMuted()) {
+        std::string initOut = promptLead + promptTail;
+        if (rplen > 0) {
+            int cols = terminalCols();
+            int rcol = cols - rplen - 1;
+            if (rcol > plen + 1) {
+                initOut += "\r\x1b[" + std::to_string(rcol) + "C" + rightPrompt + "\x1b[0m\r";
+                if (plen > 0) initOut += "\x1b[" + std::to_string(plen) + "C";
+            }
+        }
+        std::cout << initOut << std::flush;
+    }
 
     // fish-style autosuggestion: the tail of the most recent history entry
     // that starts with the current buffer, shown as dimmed ghost text after
@@ -189,7 +355,13 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 if (fallback.empty()) fallback = lines[i].substr(buf.size());
             }
         }
+        if (!liveCtx.postDisplay.empty()) return liveCtx.postDisplay;
         if (!fallback.empty()) return fallback;
+        // Pluggable ghost-text providers (plugins / local AI completion worker).
+        if (state) {
+            std::string prov = arkedit::queryGhostProviders(buf, cursor, *state);
+            if (!prov.empty()) return prov;
+        }
         // No history match -> fall back to a filesystem/command completion, but
         // ONLY when there's a single candidate that EXTENDS the typed word
         // (ghost text is an append; a cross-directory replacement like
@@ -209,92 +381,47 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         return "";
     };
 
-    // Display width of a string: skip ANSI escape sequences (0 columns) and
-    // count UTF-8 code points (1 column each; wide CJK/emoji are an accepted
-    // approximation). Used to reason about line WRAPPING for the redraw.
-    auto dispWidth = [](const std::string& s) -> int {
-        int w = 0;
-        for (size_t i = 0; i < s.size();) {
-            if (s[i] == '\x1b') { // ESC [ ... <final @-~>  (or a short 2-byte escape)
-                i++;
-                if (i < s.size() && s[i] == '[') { i++; while (i < s.size() && !(s[i] >= '@' && s[i] <= '~')) i++; if (i < s.size()) i++; }
-                else if (i < s.size()) i++;
-                continue;
-            }
-            if (((unsigned char)s[i] & 0xC0) != 0x80) w++; // count non-continuation bytes
-            i++;
-        }
-        return w;
-    };
-    int plen = dispWidth(prompt);       // prompt is fixed for this readLine call
-    int lastRows = 1;                    // rows the previous refresh occupied (incl. ghost)
-    int lastCurRow = 0;                  // cursor's 0-indexed ROW within the previous
-                                         // refresh -- needed to clear a MULTILINE
-                                         // render (recalled `while/do/done`) upward
-                                         // without leaving orphaned continuation rows.
-                                         // Display widths (dispWidth) are used
-                                         // throughout, never byte offsets, so non-ASCII
-                                         // input (é=2 bytes, emoji=4) counts as its true
-                                         // on-screen width.
+    int initCols = terminalCols();
+    if (initCols < 1) initCols = 80;
+    int lastRows = (plen > 0) ? ((plen + initCols - 1) / initCols) : 1;
+    if (plen > 0 && plen % initCols == 0) lastRows++;
+    int lastCurRow = (plen > 0) ? (plen / initCols) : 0;
+    bool lastHadGhost = false;           // whether the previous render drew ghost/tabHint text
 
-    // Multi-line-aware refresh (linenoise-style). The old naive "\r\x1b[K" only
-    // cleared ONE row, so a line + ghost that WRAPPED past the terminal width
-    // smeared on every keystroke. Now we track how many rows the last render
-    // used and where the cursor was, clear exactly those rows, reprint, and
-    // reposition -- correct for arbitrarily long / wrapped input.
-    auto redraw = [&]() {
+    // Multi-line-aware refresh (linenoise-style).
+    auto redraw = [&](bool suppressGhost = false) {
+        if (rlMuted()) return;
         int cols = terminalCols();
         const char* hl = getenv("ARK_SYNTAX_HIGHLIGHT");
         bool highlight = !(hl && std::string(hl) == "0");
         const char* vv = getenv("ARK_VALIDATE");
         bool validate = isValidCommand && !(vv && std::string(vv) == "0");
         if (cols < 1) cols = 80;
-        // Split the buffer on embedded '\n'. Normal input has NONE -- one segment,
-        // and every formula below reduces to the original single-line geometry. A
-        // multiline construct recalled from history ("while true\ndo\ndone")
-        // arrives as one buffer WITH newlines; each logical line then wraps on its
-        // own (prompt only on the first, ghost only on the last). Treating the
-        // whole thing as one wrapped line undercounted the rows, so the
-        // continuation lines were never cleared and every keystroke stacked a
-        // fresh copy of the block down the screen.
         std::vector<std::string> segs;
         { size_t st = 0; for (size_t i = 0; i <= buf.size(); ++i)
             if (i == buf.size() || buf[i] == '\n') { segs.push_back(buf.substr(st, i - st)); st = i + 1; } }
         int nseg = (int)segs.size();
 
-        // Ghost suggestion (dim inline completion), shown only when the cursor is
-        // at the very end of the buffer. It MAY be multiline -- a recalled
-        // `while true; do\necho ...\ndone`: its first line continues the cursor's
-        // line, the rest render as their OWN lines below. We display it in full,
-        // newline-aware, so it redraws in place; accepting it still inserts the
-        // whole command (the accept handlers re-read currentSuggestion()).
-        std::string sug = (cursor == buf.size()) ? currentSuggestion() : "";
-        if (!tabHint.empty()) sug = tabHint;   // transient "Tab again to list" hint
+        std::string sug = (!suppressGhost && cursor == buf.size()) ? currentSuggestion() : "";
+        if (!suppressGhost && !tabHint.empty()) sug = tabHint;   // transient "Tab again to list" hint
         std::vector<std::string> gseg;
         if (!sug.empty()) { size_t st = 0; for (size_t i = 0; i <= sug.size(); ++i)
             if (i == sug.size() || sug[i] == '\n') { gseg.push_back(sug.substr(st, i - st)); st = i + 1; } }
         int ng = (int)gseg.size();
         int lastBufPrefix = (nseg == 1) ? plen : 0;
         int lastBufW = dispWidth(segs.back());
-        // Anti-balloon: cap a SINGLE-line ghost so it can't wrap the cursor's row
-        // (a huge one-line history match with trailing spaces used to balloon the
-        // redraw). A MULTILINE ghost is shown in full -- the point is to preview
-        // the recalled block.
+        // Anti-balloon: cap a SINGLE-line ghost UTF-8 safely so it can't wrap the
+        // cursor's row or overwrite RPROMPT (when there is still room before RPROMPT).
         if (ng == 1) {
-            int room = cols - ((lastBufPrefix + lastBufW) % cols) - 1;
+            int rcol = (rplen > 0 && nseg == 1) ? (cols - rplen - 1) : -1;
+            int endCol = lastBufPrefix + lastBufW;
+            int room = cols - (endCol % cols) - 1;
+            if (rcol > endCol + 1) room = std::min(room, rcol - endCol - 1);
             if (room < 1) { gseg.clear(); ng = 0; }
-            else if ((int)gseg[0].size() > room) gseg[0] = gseg[0].substr(0, room);
+            else if (dispWidth(gseg[0]) > room) gseg[0] = utf8TruncCols(gseg[0], room);
         }
         int glen0 = ng > 0 ? dispWidth(gseg[0]) : 0;     // ghost width ON the cursor's line
 
-        // Geometry: total rows + cursor (row,col). Each buf segment is a visual
-        // line (prompt on the first); the ghost's FIRST line rides the last buf
-        // segment's line, its remaining lines are extra visual lines below. The
-        // cursor is always within buf (the ghost only shows at buf end). DEFERRED
-        // WRAP is handled on the very LAST visual line: writing the final column
-        // leaves a pending-wrap cell that does not advance the row, so when that
-        // line's width is an exact multiple of cols we force the wrap ourselves
-        // (step 2) and count the extra row, keeping every relative move honest.
         auto ceilRows = [&](int t){ int r = (t + cols - 1) / cols; return r < 1 ? 1 : r; };
         int rows = 0, curRow = 0, curCol = 0;
         size_t acc = 0;                                  // byte offset of segment start
@@ -323,7 +450,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         out += "\r\x1b[K";
         // 2. Reprint prompt + each buf segment (continuation lines at col 0 via
         //    \r\n) + the ghost (dim; first line inline, rest on their own lines).
-        out += prompt;
+        out += promptTail;
         for (int i = 0; i < nseg; i++) {
             if (i > 0) out += "\r\n";
             out += !highlight ? segs[i]
@@ -336,6 +463,14 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             for (int j = 1; j < ng; j++) out += "\r\n" + gseg[j];
             out += "\x1b[0m";
         }
+        // Keep RPROMPT visible while typing (including alongside single-line ghost text)
+        // whenever it doesn't collide with the active input + ghost text.
+        if (rplen > 0 && nseg == 1 && rows == 1) {
+            int rcol = cols - rplen - 1;
+            if (rcol > plen + dispWidth(segs[0]) + glen0 + 1) {
+                out += "\r\x1b[" + std::to_string(rcol) + "C" + rightPrompt + "\x1b[0m";
+            }
+        }
         if (wrapPending) out += "\n\r";                  // resolve the pending wrap NOW
         // 3. Reposition the cursor (now at the end of the render) back to its spot.
         int endRow = rows - 1; if (endRow < 0) endRow = 0;
@@ -346,38 +481,71 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         std::cout << out << std::flush;
         lastRows = rows;
         lastCurRow = curRow;
+        lastHadGhost = (ng > 0);
     };
 
-    // Finalize the visible line before returning/cancelling: move the cursor
-    // past the real input and erase to end-of-line, so any dim ghost-text
-    // suggestion sitting to the right of the cursor is wiped instead of being
-    // left frozen on the submitted line (real bug: the ghost stayed on screen
-    // after Enter). Then emit the newline.
-    // Park the cursor at the TRUE end of the input, crossing wrapped rows.
-    // This used to be a bare `\x1b[<n>C`, but CUF CLAMPS at the right edge -- it
-    // cannot step onto a wrapped row -- so on a line long enough to wrap, the
-    // newline landed in the MIDDLE of the input and the next prompt was drawn
-    // straight over the command's own continuation text.
+    // Park the cursor at the TRUE end of the input, handling both wrapped lines
+    // and embedded '\n' multiline buffers.
     auto gotoEndOfInput = [&]() {
         int cols = terminalCols();
-        int curCol = plen + dispWidth(buf.substr(0, cursor));
-        int endCol = plen + dispWidth(buf);
-        int curRow = cols > 0 ? curCol / cols : 0;
-        int endRow = cols > 0 ? endCol / cols : 0;
+        if (cols < 1) cols = 80;
+        auto ceilRows = [&](int t){ int r = (t + cols - 1) / cols; return r < 1 ? 1 : r; };
+        int rows = 0, curRow = 0, endRow = 0, endCol = 0;
+        size_t st = 0;
+        int segIdx = 0;
+        for (size_t i = 0; i <= buf.size(); ++i) {
+            if (i == buf.size() || buf[i] == '\n') {
+                std::string seg = buf.substr(st, i - st);
+                int prefix = (segIdx == 0) ? plen : 0;
+                int segW = prefix + dispWidth(seg);
+                if (cursor >= st && cursor <= i) {
+                    int c = prefix + dispWidth(buf.substr(st, cursor - st));
+                    curRow = rows + c / cols;
+                }
+                endRow = rows + segW / cols;
+                endCol = segW % cols;
+                rows += ceilRows(segW);
+                st = i + 1;
+                segIdx++;
+            }
+        }
         if (endRow - curRow > 0) std::cout << "\x1b[" << (endRow - curRow) << "B";
         std::cout << "\r";
-        int c = cols > 0 ? endCol % cols : endCol;
-        if (c > 0) std::cout << "\x1b[" << c << "C";
+        if (endCol > 0) std::cout << "\x1b[" << endCol << "C";
     };
 
     auto endLine = [&]() {
+        if (lastHadGhost) redraw(/*suppressGhost=*/true);
         gotoEndOfInput();
-        std::cout << "\x1b[K\n" << std::flush; // wipe the ghost, then end the line
+        // Only clear to EOL when no RPROMPT was drawn (ghost already wiped above);
+        // preserves RPROMPT on submitted lines (standard Zsh behavior).
+        std::cout << (rplen > 0 ? "\n" : "\x1b[K\n") << std::flush;
         cursor = buf.size();
+    };
+
+    auto doClearScreen = [&]() {
+        std::cout << "\x1b[H\x1b[2J" << promptLead << std::flush;
+        lastRows = 1;
+        lastCurRow = 0;
+        lastHadGhost = false;
+        redraw();
+    };
+
+    auto snapLiveIfScrolled = [&]() {
+        if (scrollback::enabled() && !scrollback::atLive()) {
+            scrollback::snapToLive();
+            lastRows = 1;
+            lastCurRow = 0;
+            lastHadGhost = false;
+            redraw();
+        }
     };
 
     bool scrollPending = false;   // a wheel burst updated the scroll offset but
                                   // hasn't been painted yet -- see the drain below
+    // Budget to prevent infinite recursion from self-referential Readline macros;
+    // reset whenever a byte arrives directly from the terminal fd.
+    int macroSteps = 0;
     for (;;) {
         // Coalesced-scroll drain: a fast wheel flick queues many notches; we
         // apply each cheaply (scrollByNoPaint) and paint ONLY here, once the
@@ -406,12 +574,72 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 // repaint its view (live tail or scrolled window) so the output
                 // survives the resize, THEN redraw the prompt/buffer on top.
                 scrollback::onResize();
+                if (!promptLead.empty()) std::cout << promptLead << std::flush;
+                lastRows = 1;
+                lastCurRow = 0;
+                lastHadGhost = false;
                 redraw();
             }
             // While scrolled back in the mux, the bars stay live ("come along for
             // the ride") but chrome just repainted over the history region --
             // restore the scrolled view underneath the fresh bars.
             else if (muxScrolled) scrollback::scrollBy(0);
+        }
+
+        // Poll live ZLE async FD watchers (`zle -F fd fn`) alongside stdin so
+        // slow async prompt helpers repaint cleanly mid-keystroke without blocking input.
+        if (state && !arkinput::hasBuffered()) {
+            auto watched = arkedit::asyncWatchedFds();
+            if (!watched.empty()) {
+                std::vector<struct pollfd> pfds;
+                pfds.reserve(watched.size() + 1);
+                pfds.push_back({STDIN_FILENO, POLLIN, 0});
+                for (int wfd : watched) pfds.push_back({wfd, POLLIN | POLLHUP, 0});
+#ifdef _WIN32
+                int pr = ::poll(pfds.data(), (nfds_t)pfds.size(), 250);
+#else
+                int pr = ::poll(pfds.data(), (nfds_t)pfds.size(), -1);
+#endif
+                if (pr < 0 && errno == EINTR) continue;
+                bool handledAsync = false;
+                if (pr > 0) {
+                    for (size_t wi = 1; wi < pfds.size(); wi++) {
+                        short ev = pfds[wi].revents;
+                        if (!ev) continue;
+                        handledAsync = true;
+                        if (ev & POLLNVAL) {
+                            arkedit::removeAsyncFdWatcher(pfds[wi].fd);
+                            continue;
+                        }
+                        std::string errStr = (ev & POLLERR) ? "err"
+                                           : ((ev & POLLHUP) && !(ev & POLLIN) ? "hup" : "");
+                        liveCtx.resetPrompt = false;
+                        liveCtx.needsRedraw = false;
+                        arkedit::dispatchAsyncFdWatcher(pfds[wi].fd, errStr, liveCtx);
+                        if (liveCtx.resetPrompt && rebuildPrompt) {
+                            auto [newP, newRP] = rebuildPrompt();
+                            std::string newLead, newTail = newP;
+                            if (size_t nl = newP.rfind('\n'); nl != std::string::npos) {
+                                std::string rawL = newP.substr(0, nl + 1);
+                                for (size_t k = 0; k < rawL.size(); k++) {
+                                    if (rawL[k] == '\n' && (k == 0 || rawL[k - 1] != '\r')) newLead += "\r\n";
+                                    else newLead += rawL[k];
+                                }
+                                newTail = newP.substr(nl + 1);
+                            }
+                            promptLead = std::move(newLead);
+                            promptTail = std::move(newTail);
+                            rightPrompt = std::move(newRP);
+                            plen = dispWidth(promptTail);
+                            rplen = dispWidth(rightPrompt);
+                            redraw();
+                        } else if (liveCtx.needsRedraw) {
+                            redraw();
+                        }
+                    }
+                    if (handledAsync && !(pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+                }
+            }
         }
 
         char c;
@@ -422,9 +650,11 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         // actually gets checked before retrying. (arkinput drains any FIFO'd
         // bytes -- e.g. paste handed back by the DSR reader -- before touching
         // the fd, so pushed-back input is never lost to a tick.)
+        bool fromFifo = arkinput::hasBuffered();
         ssize_t n = (ssize_t)arkinput::readByte(c, /*retryEINTR=*/false);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return std::nullopt; // EOF/error
+        if (!fromFifo) macroSteps = 0;
 
         // A just-applied live-autocorrect is undoable for exactly ONE keystroke.
         bool justCorrectedNow = justCorrected;
@@ -445,8 +675,117 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             continue;
         }
 
-        if (c == '\r' || c == '\n') { endLine(); return buf; }
+        // Fish-style live abbreviation expansion on Space or Enter
+        // (supports command/anywhere positions, --regex, --set-cursor, and --function).
+        auto maybeExpandAbbr = [&]() {
+            if (!state || !arkcompat::fishEnabled() || state->abbrs.empty()) return;
+            auto [ws, w] = wordUnderCursor(buf, cursor);
+            if (w.empty()) return;
+            bool atCmd = isCommandPosition(buf, ws);
+            std::string repl;
+            std::string cursorMark;
+            bool matched = false;
+            if (auto fit = state->fishAbbrs.find(w); fit != state->fishAbbrs.end()) {
+                const auto& fa = fit->second;
+                if (fa.regexPat.empty() && (atCmd || fa.position == "anywhere")) {
+                    matched = true;
+                    cursorMark = fa.setCursor;
+                    repl = fa.funcName.empty() ? fa.expansion : captureCommandOutput(fa.funcName + " " + w, *state);
+                }
+            } else if (auto it = state->abbrs.find(w); it != state->abbrs.end() && atCmd) {
+                matched = true;
+                repl = it->second;
+            }
+            if (!matched) {
+                for (const auto& [k, fa] : state->fishAbbrs) {
+                    if (fa.regexPat.empty()) continue;
+                    if (!atCmd && fa.position != "anywhere") continue;
+                    try {
+                        std::regex re(fa.regexPat);
+                        if (std::regex_match(w, re)) {
+                            matched = true;
+                            cursorMark = fa.setCursor;
+                            repl = fa.funcName.empty() ? fa.expansion : captureCommandOutput(fa.funcName + " " + w, *state);
+                            break;
+                        }
+                    } catch (...) {}
+                }
+            }
+            if (!matched) return;
+            while (!repl.empty() && (repl.back() == '\n' || repl.back() == '\r')) repl.pop_back();
+            size_t newCur = ws + repl.size();
+            if (!cursorMark.empty()) {
+                size_t mp = repl.find(cursorMark);
+                if (mp != std::string::npos) {
+                    repl.erase(mp, cursorMark.size());
+                    newCur = ws + mp;
+                }
+            }
+            buf.replace(ws, w.size(), repl);
+            cursor = newCur;
+        };
+
+        auto runKeyBinding = [&](const arkedit::KeyBinding& kb, bool& returned, std::optional<std::string>& retVal) {
+            // GNU Readline macro (`bind '"\e[":"\xC0\x9B["'`): push the expanded
+            // macro bytes onto the front of the input stream so subsequent keys
+            // (including `bind -x` hooks) process them in exact order.
+            if (kb.isMacro) {
+                if (macroSteps < 1024) {
+                    std::string seq = arkedit::parseKeySpec(kb.action);
+                    if (!seq.empty()) {
+                        macroSteps++;
+                        arkinput::pushFront(seq.data(), seq.size());
+                    }
+                }
+                return;
+            }
+            liveCtx.needsRedraw = false; liveCtx.clearScreen = false;
+            liveCtx.acceptLine = false; liveCtx.cancelLine = false;
+            bool toggleRaw = kb.isShellCmd && !rlMuted();
+            if (toggleRaw && raw.saved) {
+                platform::leaveRawMode(raw.saved);
+                raw.saved = nullptr;
+            }
+            arkedit::invokeBinding(kb, liveCtx);
+            if (toggleRaw && !raw.saved) {
+                raw.saved = platform::enterRawMode();
+            }
+            if (liveCtx.cancelLine) {
+                if (lastHadGhost) redraw(true);
+                gotoEndOfInput();
+                std::cout << "\x1b[K\n" << std::flush;
+                returned = true;
+                retVal = std::string();
+                return;
+            }
+            if (liveCtx.acceptLine) {
+                endLine();
+                returned = true;
+                retVal = buf;
+                return;
+            }
+            if (liveCtx.clearScreen) { if (!rlMuted()) doClearScreen(); }
+            else if (liveCtx.needsRedraw && !rlMuted()) redraw();
+        };
+
+        // Check user/plugin single-byte keybindings (`bind`/`bindkey`) before defaults.
+        // `bind -x` shell bindings take priority even for Enter/Tab/Ctrl-C/Ctrl-D
+        // (matching GNU Readline, used by full-featured Bash line editors).
+        if (state && c != '\x1b') {
+            if (auto kb = arkedit::lookupKeyBinding(std::string(1, c))) {
+                bool restricted = (c == '\r' || c == '\n' || c == 3 || c == 9 || (c == 4 && buf.empty()));
+                if (!restricted || kb->isShellCmd) {
+                    bool ret = false; std::optional<std::string> rv;
+                    runKeyBinding(*kb, ret, rv);
+                    if (ret) return rv;
+                    continue;
+                }
+            }
+        }
+
+        if (c == '\r' || c == '\n') { snapLiveIfScrolled(); maybeExpandAbbr(); endLine(); return buf; }
         if (c == 3) {
+            snapLiveIfScrolled();
             // Ctrl-C at the prompt: leave the typed text on screen, show "^C",
             // drop to a fresh prompt, and DISCARD the line (return empty so the
             // REPL loop re-prompts, running nothing). We echo "^C" ourselves
@@ -463,11 +802,14 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             return std::string();
         }
         if (c == 4) { // Ctrl-D: EOF on an EMPTY line, else delete-char-forward (like bash)
+            snapLiveIfScrolled();
             if (buf.empty()) { endLine(); return std::nullopt; }
-            if (cursor < buf.size()) { buf.erase(cursor, 1); redraw(); }
+            if (cursor < buf.size()) { size_t nx = utf8Next(buf, cursor); buf.erase(cursor, nx - cursor); redraw(); }
             continue;
         }
+        if (c == 12) { snapLiveIfScrolled(); doClearScreen(); continue; } // Ctrl-L: clear screen + redraw prompt
         if (c == 127 || c == 8) { // Backspace
+            snapLiveIfScrolled();
             // Undo a just-applied live-autocorrect: one backspace right after a
             // fix restores your original typo and stops re-fixing that word.
             if (justCorrectedNow && cursor == acEnd && !acOriginal.empty()) {
@@ -477,23 +819,26 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 redraw();
                 continue;
             }
-            if (cursor > 0) { buf.erase(cursor - 1, 1); cursor--; redraw(); }
+            if (cursor > 0) { size_t pr = utf8Prev(buf, cursor); buf.erase(pr, cursor - pr); cursor = pr; redraw(); }
             continue;
         }
-        if (c == 1) { cursor = 0; redraw(); continue; }            // Ctrl-A: start of line
-        if (c == 5) { cursor = buf.size(); redraw(); continue; }   // Ctrl-E: end of line
+        if (c == 1) { snapLiveIfScrolled(); cursor = 0; redraw(); continue; }            // Ctrl-A: start of line
+        if (c == 5) { snapLiveIfScrolled(); cursor = buf.size(); redraw(); continue; }   // Ctrl-E: end of line
         if (c == 6) { // Ctrl-F: forward one char, or accept the autosuggestion at end of line
-            if (cursor < buf.size()) { cursor++; redraw(); }
+            snapLiveIfScrolled();
+            if (cursor < buf.size()) { cursor = utf8Next(buf, cursor); redraw(); }
             else { std::string s = currentSuggestion(); if (!s.empty()) { buf += s; cursor = buf.size(); redraw(); } }
             continue;
         }
         if (c == 11) { // Ctrl-K: kill to end of line
+            snapLiveIfScrolled();
             killBuffer = buf.substr(cursor);
             buf.erase(cursor);
             redraw();
             continue;
         }
         if (c == 21) { // Ctrl-U: kill to start of line
+            snapLiveIfScrolled();
             killBuffer = buf.substr(0, cursor);
             buf.erase(0, cursor);
             cursor = 0;
@@ -501,6 +846,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             continue;
         }
         if (c == 23) { // Ctrl-W: kill the word before the cursor
+            snapLiveIfScrolled();
             size_t start = wordBackwardIndex(buf, cursor);
             killBuffer = buf.substr(start, cursor - start);
             buf.erase(start, cursor - start);
@@ -509,6 +855,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             continue;
         }
         if (c == 25) { // Ctrl-Y: yank (paste) the last killed text
+            snapLiveIfScrolled();
             if (!killBuffer.empty()) {
                 buf.insert(cursor, killBuffer);
                 cursor += killBuffer.size();
@@ -517,6 +864,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             continue;
         }
         if (c == 18) { // Ctrl-R: reverse incremental history search
+            snapLiveIfScrolled();
             std::string savedBuf = buf;
             size_t savedCursor = cursor;
             std::string query;
@@ -553,8 +901,9 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                         char b2;
                         if (readByte(b2) > 0 && b2 == '[') {
                             char fin;
-                            do { if (readByte(fin) <= 0) break; }
-                            while (!((fin >= 'A' && fin <= 'Z') || (fin >= 'a' && fin <= 'z') || fin == '~'));
+                            int guard = 0;
+                            do { if (readByte(fin) <= 0 || ++guard > 48) break; }
+                            while (!((unsigned char)fin >= 0x40 && (unsigned char)fin <= 0x7E));
                         }
                         accepted = true; break; // populate the match, don't run
                     }
@@ -586,7 +935,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             if (accepted && matchIdx >= 0) {
                 buf = history.lines()[matchIdx];
                 cursor = buf.size();
-                if (runIt) { endLine(); return buf; } // Enter: run the match immediately
+                if (runIt) { redraw(/*suppressGhost=*/true); endLine(); return buf; } // Enter: run the match immediately
                 redraw();                             // arrow/other key: populate + keep editing
                 continue;
             }
@@ -597,6 +946,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             continue;
         }
         if (c == 9) { // Tab
+            snapLiveIfScrolled();
             // If a ghost autosuggestion is showing (cursor at end of line),
             // Tab ACCEPTS it -- so you never need to reach for Right-arrow.
             // Only when there's no suggestion does Tab fall through to normal
@@ -640,21 +990,74 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             // style -- replacing the whole word (quote included) with an
             // unquoted completion is what silently ate the user's quote.
             char openQ = (!word.empty() && (word[0] == '\'' || word[0] == '"')) ? word[0] : '\0';
-            auto candidates = asPath ? completePath(lookup) : completeCommand(lookup);
-            // Also pull from the whole-filesystem index (if built) so Tab finds
-            // a file/program anywhere. But NOT when a local path completion (e.g.
-            // `cd Docu`) already matched: a same-named directory elsewhere (~/
-            // Documents) would make the local match look ambiguous, killing the
-            // trailing-slash and forcing a spurious list. Fall back to the index
-            // only when the local pass found nothing, or at command position.
-            if (candidates.empty() || cmdPos) {
+            std::vector<std::string> candidates;
+            std::unordered_map<std::string, std::string> descMap;
+            bool suppressFiles = false;
+
+            // Programmable per-command completions (native `complete`, `.fish` parser,
+            // lazy Bash COMPREPLY & Zsh compadd bridges).
+            // Slice the CURRENT simple command `[cmdStart, cursor)` so pipelines (`a | git che<Tab>`)
+            // and mid-line cursor edits complete the right command & token index.
+            size_t cmdStart = 0;
+            {
+                bool inS = false, inD = false;
+                for (size_t k = 0; k < cursor && k < buf.size(); k++) {
+                    char kc = buf[k];
+                    if (kc == '\\' && !inS && k + 1 < cursor) { k++; continue; }
+                    if (kc == '\'' && !inD) inS = !inS;
+                    else if (kc == '"' && !inS) inD = !inD;
+                    else if (!inS && !inD && (kc == '|' || kc == ';' || kc == '&' || kc == '(' || kc == '\n'))
+                        cmdStart = k + 1;
+                }
+            }
+            std::string curCmdFirstWord;
+            if (!cmdPos && state) {
+                std::vector<std::string> cwords;
+                size_t wi = cmdStart;
+                while (wi < cursor && wi < buf.size()) {
+                    while (wi < cursor && (buf[wi] == ' ' || buf[wi] == '\t')) wi++;
+                    if (wi >= cursor) break;
+                    size_t ws = wi;
+                    bool inS = false, inD = false;
+                    while (wi < cursor) {
+                        char wc = buf[wi];
+                        if (wc == '\\' && !inS && wi + 1 < cursor) { wi += 2; continue; }
+                        if (wc == '\'' && !inD) inS = !inS;
+                        else if (wc == '"' && !inS) inD = !inD;
+                        else if ((wc == ' ' || wc == '\t') && !inS && !inD) break;
+                        wi++;
+                    }
+                    cwords.push_back(unquoteWord(buf.substr(ws, wi - ws)));
+                }
+                if (word.empty()) cwords.push_back("");
+                if (!cwords.empty()) {
+                    curCmdFirstWord = cwords[0];
+                    size_t curIdx = cwords.size() - 1;
+                    auto compItems = arkcomplete::completeCommandArgs(
+                        cwords[0], cwords, curIdx, lookup, *state, suppressFiles);
+                    for (auto& ci : compItems) {
+                        candidates.push_back(ci.text);
+                        if (!ci.desc.empty()) descMap[ci.text] = ci.desc;
+                    }
+                }
+            }
+
+            if (candidates.empty() && !suppressFiles) {
+                candidates = asPath ? completePath(lookup) : completeCommand(lookup);
+            }
+            if ((candidates.empty() && !suppressFiles) || cmdPos) {
                 for (auto& hit : completeFromIndex(word, cmdPos)) candidates.push_back(hit);
             }
-            // Dynamic Man-Page Completions: a flag argument (-x/--long, not in
-            // command position) gets its options from the command's man page.
+            // Dynamic Man-Page Completions fallback if programmable completers found nothing.
             const char* mpOff = getenv("ARK_MANPAGE_COMPLETE");
-            if (!cmdPos && !word.empty() && word[0] == '-' && !(mpOff && std::string(mpOff) == "0")) {
-                std::string firstWord = buf.substr(0, buf.find_first_of(" \t"));
+            if (candidates.empty() && !cmdPos && !word.empty() && word[0] == '-' && !(mpOff && std::string(mpOff) == "0")) {
+                std::string firstWord = curCmdFirstWord;
+                if (firstWord.empty()) {
+                    size_t p = cmdStart;
+                    while (p < buf.size() && (buf[p] == ' ' || buf[p] == '\t')) p++;
+                    size_t e = buf.find_first_of(" \t", p);
+                    firstWord = (e == std::string::npos) ? buf.substr(p) : buf.substr(p, e - p);
+                }
                 for (auto& f : manPageFlags(firstWord, word)) candidates.push_back(f);
             }
             std::sort(candidates.begin(), candidates.end());
@@ -697,13 +1100,12 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 // For a still-ambiguous prefix, park the cursor INSIDE the closing
                 // quote so continued typing stays within the quoted word.
                 bool quoted = ins.size() >= 2 && (ins.back() == '\'' || ins.back() == '"');
-                cursor = wordStart + ins.size() - ((quoted && candidates.size() > 1) ? 1 : 0);
-                // Our completion carries its own closing quote. If the user had
-                // already typed one just past the cursor (`ls 'al'` with the
-                // cursor before the final quote, or a hand-typed pair), leaving
-                // it there strands a duplicate -- the "ls alpha.txt '" mangling.
-                if (quoted && cursor < buf.size() && buf[cursor] == ins.back())
-                    buf.erase(cursor, 1);
+                size_t afterIns = wordStart + ins.size();
+                cursor = afterIns - ((quoted && candidates.size() > 1) ? 1 : 0);
+                // Erase a pre-existing duplicate closing quote sitting AFTER `ins`
+                // (never the closing quote `ins` itself just inserted!).
+                if (quoted && afterIns < buf.size() && buf[afterIns] == ins.back())
+                    buf.erase(afterIns, 1);
                 changed = true;
             }
             // Append the separator on a UNIQUE match -- '/' for a directory so the
@@ -745,12 +1147,31 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 }
                 tabListArmed = false;
                 tabHint.clear();
-                std::cout << "\n";
-                for (size_t i = 0; i < candidates.size(); i++) {
-                    std::cout << candidates[i];
-                    if (i + 1 < candidates.size()) std::cout << "  ";
+                if (lastHadGhost) redraw(/*suppressGhost=*/true);
+                gotoEndOfInput();
+                std::cout << "\x1b[K\n";
+                if (!descMap.empty()) {
+                    size_t maxW = 0;
+                    for (const auto& cand : candidates) maxW = std::max(maxW, cand.size());
+                    for (const auto& cand : candidates) {
+                        std::cout << "  \x1b[38;2;122;162;247m" << cand << "\x1b[0m";
+                        auto dit = descMap.find(cand);
+                        if (dit != descMap.end() && !dit->second.empty()) {
+                            std::cout << std::string(maxW - cand.size() + 3, ' ')
+                                      << "\x1b[38;2;86;95;137m" << dit->second << "\x1b[0m";
+                        }
+                        std::cout << "\n";
+                    }
+                } else {
+                    for (size_t i = 0; i < candidates.size(); i++) {
+                        std::cout << candidates[i];
+                        if (i + 1 < candidates.size()) std::cout << "  ";
+                    }
+                    std::cout << "\n";
                 }
-                std::cout << "\n";
+                lastRows = 1;
+                lastCurRow = 0;
+                lastHadGhost = false;
                 redraw();
             }
             continue;
@@ -758,22 +1179,36 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         if (c == '\x1b') { // escape sequence (arrow keys, Alt+word-jumps) OR
                             // a standalone Escape key press
             if (!byteAvailableSoon(50)) {
-                // Nothing followed within 50ms -- a real arrow-key sequence
-                // would have. Treat as a standalone Escape: give it a
-                // defined behavior (cancel the line, matching Ctrl-C)
-                // instead of the previous silent hang waiting for
-                // continuation bytes that were never coming.
-                std::cout << "\n";
+                if (state) {
+                    if (auto kb = arkedit::lookupKeyBinding(std::string(1, '\x1b'))) {
+                        bool ret = false; std::optional<std::string> rv;
+                        runKeyBinding(*kb, ret, rv);
+                        if (ret) return rv;
+                        continue;
+                    }
+                }
+                // Standalone Escape: cancel the line cleanly.
+                if (lastHadGhost) redraw(/*suppressGhost=*/true);
+                gotoEndOfInput();
+                std::cout << "\x1b[K\n" << std::flush;
                 return std::string();
             }
             char first;
             if (readByte(first) <= 0) continue;
 
-            // Alt+Left / Alt+Right word jumps: macOS terminals commonly send
-            // these as the 2-byte Meta-prefixed readline forms (ESC b / ESC
-            // f) rather than a CSI sequence -- handle both this and the CSI
-            // form below, since which one a given terminal/config sends
-            // isn't something ark controls.
+            // Check two-byte Escape bindings FIRST — including Readline prefix
+            // macros on `\e[` and `\eO` (e.g. `bind '"\e[":"\xC0\x9B["'`).
+            // When no prefix binding exists for `\e[` / `\eO`, we fall through
+            // to CSI / SS3 parsing below.
+            if (state) {
+                std::string escSeq = std::string("\x1b") + first;
+                if (auto kb = arkedit::lookupKeyBinding(escSeq)) {
+                    bool ret = false; std::optional<std::string> rv;
+                    runKeyBinding(*kb, ret, rv);
+                    if (ret) return rv;
+                    continue;
+                }
+            }
             if (first == 'b') { moveWordBackward(buf, cursor); redraw(); continue; }
             if (first == 'f') { moveWordForward(buf, cursor); redraw(); continue; }
 
@@ -814,13 +1249,75 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                     // it fell through and got typed into the line as literal text. Runs
                     // of "M3M5M7M..." in the history file are exactly that.
                     if (params.empty() && b == '<') { sgrMouse = true; params += b; continue; }
-                    if ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '~') { final = b; break; }
+                    // Standard ECMA-48 CSI final byte range is 0x40 ('@') .. 0x7E ('~'),
+                    // which covers letters, '~', and '_' (Windows Terminal win32-input-mode).
+                    if ((unsigned char)b >= 0x40 && (unsigned char)b <= 0x7E) { final = b; break; }
                     params += b;
-                    // Mouse reports are legitimately longer than any key sequence.
-                    if (params.size() > (sgrMouse ? 32u : 8u)) break; // guard vs a malformed/runaway sequence
+                    if (params.size() > 48u) break; // guard vs a malformed/runaway sequence
                 }
             } else {
                 continue; // unrecognized 2-byte escape, discard
+            }
+
+            // Windows Terminal / ConPTY win32-input-mode: ESC [ Vk ; Sc ; Uc ; Kd ; Cs ; Rc _
+            // Ignore key-ups and zero events completely (never leak raw params into the line),
+            // and decode real key-downs cleanly into normal UTF-8 / VT input.
+            if (final == '_') {
+                int vals[6] = {0, 0, 0, 0, 0, 1};
+                int field = 0;
+                bool hasVal = false;
+                int cur = 0;
+                for (size_t i = 0; i <= params.size() && field < 6; i++) {
+                    char ch = (i < params.size()) ? params[i] : ';';
+                    if (ch >= '0' && ch <= '9') {
+                        cur = cur * 10 + (ch - '0');
+                        hasVal = true;
+                    } else if (ch == ';') {
+                        if (hasVal) vals[field] = cur;
+                        field++;
+                        cur = 0;
+                        hasVal = false;
+                    }
+                }
+                int vk = vals[0], uc = vals[2], kd = vals[3], rc = vals[5] > 0 ? vals[5] : 1;
+                if (rc > 32) rc = 32;
+                if (kd != 0) {
+                    std::string decoded;
+                    if (uc > 0 && uc <= 0x10FFFF) {
+                        if (uc < 0x80) decoded += (char)uc;
+                        else if (uc < 0x800) {
+                            decoded += (char)(0xC0 | (uc >> 6));
+                            decoded += (char)(0x80 | (uc & 0x3F));
+                        } else if (uc < 0x10000) {
+                            decoded += (char)(0xE0 | (uc >> 12));
+                            decoded += (char)(0x80 | ((uc >> 6) & 0x3F));
+                            decoded += (char)(0x80 | (uc & 0x3F));
+                        } else {
+                            decoded += (char)(0xF0 | (uc >> 18));
+                            decoded += (char)(0x80 | ((uc >> 12) & 0x3F));
+                            decoded += (char)(0x80 | ((uc >> 6) & 0x3F));
+                            decoded += (char)(0x80 | (uc & 0x3F));
+                        }
+                    } else {
+                        switch (vk) {
+                            case 0x25: decoded = "\x1b[D"; break; // Left
+                            case 0x26: decoded = "\x1b[A"; break; // Up
+                            case 0x27: decoded = "\x1b[C"; break; // Right
+                            case 0x28: decoded = "\x1b[B"; break; // Down
+                            case 0x24: decoded = "\x1b[H"; break; // Home
+                            case 0x23: decoded = "\x1b[F"; break; // End
+                            case 0x2E: decoded = "\x1b[3~"; break; // Delete
+                            default: break;
+                        }
+                    }
+                    if (!decoded.empty()) {
+                        std::string rep;
+                        rep.reserve(decoded.size() * (size_t)rc);
+                        for (int k = 0; k < rc; k++) rep += decoded;
+                        arkinput::pushFront(rep.data(), rep.size());
+                    }
+                }
+                continue;
             }
 
             // ark never enables mouse reporting, so any report we see is fallout
@@ -869,8 +1366,24 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 continue;
             }
 
+            // Check user/Readline CSI / SS3 keybindings (e.g. `bind '"\e[A": history-search-backward'`,
+            // `bind '"\e[1;5C": forward-word'`, `bind -x '"\e[...": fn'`) before built-in defaults!
+            if (state && final != 0) {
+                std::string fullSeq = std::string("\x1b") + first + params + final;
+                auto kb = arkedit::lookupKeyBinding(fullSeq);
+                if (!kb && first == 'O') kb = arkedit::lookupKeyBinding(std::string("\x1b[") + final);
+                if (kb) {
+                    snapLiveIfScrolled();
+                    bool ret = false; std::optional<std::string> rv;
+                    runKeyBinding(*kb, ret, rv);
+                    if (ret) return rv;
+                    continue;
+                }
+            }
+
             if (final == 'C' && params.empty()) { // Right: forward char, or accept ONE WORD of the suggestion
-                if (cursor < buf.size()) { cursor++; redraw(); }
+                snapLiveIfScrolled();
+                if (cursor < buf.size()) { cursor = utf8Next(buf, cursor); redraw(); }
                 else {
                     std::string s = currentSuggestion();
                     if (!s.empty()) {
@@ -898,12 +1411,26 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                     }
                 }
             }
-            else if (final == 'D' && params.empty() && cursor > 0) { cursor--; redraw(); }
-            else if (final == 'C' && params == "1;3") { moveWordForward(buf, cursor); redraw(); }  // xterm Alt+Right
-            else if (final == 'D' && params == "1;3") { moveWordBackward(buf, cursor); redraw(); } // xterm Alt+Left
-            else if (final == 'H' && params.empty()) { cursor = 0; redraw(); }           // Home
-            else if (final == 'F' && params.empty()) { cursor = buf.size(); redraw(); }  // End
+            else if (final == 'D' && params.empty() && cursor > 0) { snapLiveIfScrolled(); cursor = utf8Prev(buf, cursor); redraw(); }
+            else if (final == 'C' && (params == "1;3" || params == "1;5")) { snapLiveIfScrolled(); moveWordForward(buf, cursor); redraw(); }  // Alt/Ctrl+Right
+            else if (final == 'D' && (params == "1;3" || params == "1;5")) { snapLiveIfScrolled(); moveWordBackward(buf, cursor); redraw(); } // Alt/Ctrl+Left
+            else if (final == '~' && params == "3") { // Delete key
+                snapLiveIfScrolled();
+                if (cursor < buf.size()) { size_t nx = utf8Next(buf, cursor); buf.erase(cursor, nx - cursor); redraw(); }
+            }
+            else if (final == '~' && params == "3;5") { // Ctrl+Delete: kill-word
+                snapLiveIfScrolled();
+                size_t e = cursor;
+                while (e < buf.size() && std::isspace((unsigned char)buf[e])) e++;
+                while (e < buf.size() && !std::isspace((unsigned char)buf[e])) e++;
+                killBuffer = buf.substr(cursor, e - cursor);
+                buf.erase(cursor, e - cursor);
+                redraw();
+            }
+            else if ((final == 'H' && params.empty()) || (final == '~' && (params == "1" || params == "7"))) { snapLiveIfScrolled(); cursor = 0; redraw(); }           // Home
+            else if ((final == 'F' && params.empty()) || (final == '~' && (params == "4" || params == "8"))) { snapLiveIfScrolled(); cursor = buf.size(); redraw(); }  // End
             else if (final == 'A' && params.empty()) { // Up: older history
+                snapLiveIfScrolled();
                 if (histIndex > 0) {
                     // Leaving the editing line for history: stash what you typed
                     // so ↓ can bring it right back (readline behavior).
@@ -914,6 +1441,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                     redraw();
                 }
             } else if (final == 'B' && params.empty()) { // Down: newer history
+                snapLiveIfScrolled();
                 if (histIndex < (int)history.lines().size()) {
                     histIndex++;
                     // Back past the newest entry -> restore the stashed in-progress line.
@@ -924,6 +1452,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             }
             continue;
         }
+        if (c == ' ') maybeExpandAbbr();
         // Live autocorrect (ARK_LIVE_AUTOCORRECT=1): pressing space right after a
         // typo'd COMMAND word (no space in the buffer yet, at its end) fixes it in
         // place before the space is inserted. Only an unrejected word with a
@@ -959,7 +1488,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         // embedded as a raw control char into the command that then runs.
         if ((unsigned char)c >= 0x20 && (unsigned char)c != 0x7f) {
             // Typing while scrolled back in the session mux snaps to live first.
-            if (scrollback::enabled() && !scrollback::atLive()) { scrollback::snapToLive(); lastRows = 1; lastCurRow = 0; redraw(); }
+            snapLiveIfScrolled();
             buf.insert(cursor, 1, c);
             cursor++;
             redraw();

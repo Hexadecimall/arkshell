@@ -1,0 +1,17 @@
+apple
+apricot
+top  demo_pill  text='UPDATED'
+cl:hello editor
+ark_plug:ok
+bash_plug:b2
+zsh_plug:z1
+fish_plug:ok
+zsh_skipped
+bash_plug:b2
+env:from_bash
+bridged_alias
+br_fn:99
+mut:val_99
+zenv:from_zsh
+rpc_out:world
+rpc_env:ok_world

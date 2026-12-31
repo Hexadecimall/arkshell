@@ -6,8 +6,8 @@ surface area, so contributions of all sizes are welcome.
 ## Getting set up
 
 ```sh
-git clone https://github.com/Eclipser9-20/Ark-shell.git
-cd Ark-shell
+git clone https://github.com/Hexadecimall/arkshell.git
+cd arkshell
 make            # -> ./ark   (needs a C++20 compiler: clang++ or g++)
 make unittest   # per-module unit tests (tests/*_test.cpp)
 make test       # integration tests (tests/cases/)

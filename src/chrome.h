@@ -87,10 +87,22 @@ void releaseScrollRegionForChild();
 void disableMouseReporting();
 
 // The top-bar content (rounded [dir][branch] pills) as a STRING. Printed inline
-// as a header above each prompt (main.cpp) rather than pinned to row 1 -- so it
-// scrolls with output into the terminal's scrollback. Pinning row 1 forced the
-// scroll region to start at row 2, which disables scrollback entirely.
+// as a header above each prompt (main.cpp) or pinned to row 1 by paintChrome().
 std::string topBar(const std::string& cwd, const std::string& gitBranch);
+
+// Pure width-aware chrome layout helpers (also unit-tested in tests/chrome_test.cpp).
+struct ChromeBarLayout {
+    std::string leftAnsi;
+    int leftWidth = 0;
+    std::string rightAnsi;
+    int rightWidth = 0;
+    int rightCol = 0; // 1-based starting column for rightAnsi (0 if omitted)
+};
+int chromeDisplayWidth(const std::string& s);
+std::string chromeTopBarForWidth(const std::string& cwd, const std::string& gitBranch,
+                                 int cols, int reservedRight = 0);
+ChromeBarLayout chromeBottomBarLayout(const std::string& userHost, const std::string& sessionStr,
+                                      const HwStats& hw, bool ssh, int cols);
 
 // Paints the pinned BOTTOM bar only (last row: user@host + session length, and
 // hardware stats), padded to fill the width. The top bar is now an inline

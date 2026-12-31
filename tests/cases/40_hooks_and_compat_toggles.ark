@@ -1,0 +1,48 @@
+# Native event hooks + chpwd + Zsh add-zsh-hook
+on_custom() { echo "ev:$1:$2"; }
+ark-hook add my_ev on_custom
+ark-hook emit my_ev hello world
+ark-hook remove my_ev on_custom
+ark-hook emit my_ev silent
+
+on_cd_native() { echo "chpwd_native"; }
+on_cd_zsh() { echo "chpwd_zsh"; }
+ark-hook add chpwd on_cd_native
+add-zsh-hook chpwd on_cd_zsh
+orig="$PWD"
+cd /tmp
+cd "$orig"
+
+# Zsh emulate (1-indexed vs 0-indexed arrays), setopt, zstyle, print, autoload+fpath
+zarr=(first second third)
+echo "bash_idx:${zarr[0]}:${zarr[1]}"
+emulate zsh
+echo "zsh_idx:${zarr[1]}:${zarr[2]}"
+emulate bash
+echo "back_bash:${zarr[0]}"
+
+setopt extended_glob
+zstyle ':completion:*' menu select
+zstyle -L
+print -r -- 'raw\nline'
+print -l p1 p2
+zmodload zsh/datetime
+[[ $EPOCHSECONDS =~ ^[0-9]+$ ]] && echo "epoch:ok"
+
+# Zsh autoload from fpath
+fpdir=/tmp/ark_fpath_$$
+mkdir -p "$fpdir"
+cat > "$fpdir/my_auto_fn" <<'EOF'
+echo "autoloaded:$1"
+EOF
+fpath=("$fpdir")
+autoload -Uz my_auto_fn
+my_auto_fn works
+rm -rf "$fpdir"
+
+# Compat toggle matrix (can toggle ANY combination simultaneously!)
+ARK_COMPAT=bash,zsh,fish ./ark -c 'ark-plugin compat'
+ARK_COMPAT=bash ./ark -c 'ark-plugin compat'
+ARK_COMPAT=zsh,fish ./ark -c 'ark-plugin compat'
+ARK_COMPAT=none ./ark -c 'ark-plugin compat'
+ARK_COMPAT=all ARK_COMPAT_FISH=0 ARK_COMPLETE_ZSH=0 ./ark -c 'ark-plugin compat'

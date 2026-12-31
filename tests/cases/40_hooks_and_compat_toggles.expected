@@ -1,0 +1,19 @@
+ev:hello:world
+chpwd_native
+chpwd_zsh
+chpwd_native
+chpwd_zsh
+bash_idx:first:second
+zsh_idx:first:second
+back_bash:first
+zstyle :completion:* menu select
+raw\nline
+p1
+p2
+epoch:ok
+autoloaded:works
+compat: bash=on zsh=on fish=on pwsh=off plugins=on rpc=on | syntax: bash=auto zsh=auto fish=auto pwsh=off | complete: native=on fish=on bash=on zsh=on
+compat: bash=on zsh=off fish=off pwsh=off plugins=on rpc=on | syntax: bash=auto zsh=off fish=off pwsh=off | complete: native=on fish=off bash=on zsh=off
+compat: bash=off zsh=on fish=on pwsh=off plugins=on rpc=on | syntax: bash=off zsh=auto fish=auto pwsh=off | complete: native=on fish=on bash=off zsh=on
+compat: bash=off zsh=off fish=off pwsh=off plugins=on rpc=on | syntax: bash=off zsh=off fish=off pwsh=off | complete: native=on fish=off bash=off zsh=off
+compat: bash=on zsh=on fish=off pwsh=on plugins=on rpc=on | syntax: bash=auto zsh=auto fish=off pwsh=auto | complete: native=on fish=off bash=on zsh=off

@@ -1,10 +1,14 @@
 #include "overlay.h"
+#include "input.h"
+#include "platform.h"
+#include "win_compat.h"
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <string>
+#ifndef _WIN32
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/wait.h>
@@ -14,6 +18,7 @@
 #include <util.h>   // openpty (BSD/macOS)
 #else
 #include <pty.h>    // openpty (glibc/Linux)
+#endif
 #endif
 
 namespace overlay {
@@ -44,11 +49,7 @@ void capture(const char* buf, size_t n) {
 
 // Current real-terminal size (fallback 24x80).
 void termSize(int& rows, int& cols) {
-    struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
-        rows = ws.ws_row;
-        cols = ws.ws_col;
-    } else {
+    if (!platform::terminalSize(rows, cols) || rows <= 0) {
         rows = 24;
         cols = 80;
     }
@@ -64,6 +65,62 @@ int run(const std::vector<std::string>& argv, char** env) {
     (void)env; // the child inherits ark's environ across fork(), like posix_spawnp
     if (argv.empty()) return -1;
 
+#ifdef _WIN32
+    int rows = 24, cols = 80;
+    termSize(rows, cols);
+    platform::Pty* pty = platform::ptyOpen(argv, rows, cols);
+    if (!pty) return -1;
+    void* savedRaw = platform::enterRawMode();
+    bool altScreen = false;
+    char buf[8192];
+    int exitStatus = 0;
+
+    auto handleChunk = [&](const char* data, size_t k) {
+        std::string chunk(data, k);
+        if (!altScreen && (chunk.find("\x1b[?1049h") != std::string::npos ||
+                           chunk.find("\x1b[?1047h") != std::string::npos ||
+                           chunk.find("\x1b[?47h") != std::string::npos)) {
+            altScreen = true;
+            (void)!write(STDOUT_FILENO, "\x1b[r", 3);
+        }
+        size_t off = 0;
+        while (off < k) {
+            ssize_t w = write(STDOUT_FILENO, data + off, k - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+        if (!altScreen) capture(data, k);
+        if (altScreen && (chunk.find("\x1b[?1049l") != std::string::npos ||
+                          chunk.find("\x1b[?1047l") != std::string::npos ||
+                          chunk.find("\x1b[?47l") != std::string::npos)) altScreen = false;
+    };
+
+    for (;;) {
+        if (platform::ptyPollReadable(pty, 20)) {
+            long k = platform::ptyRead(pty, buf, sizeof(buf));
+            if (k > 0) { handleChunk(buf, (size_t)k); continue; }
+            if (k <= 0) break;
+        }
+        while (arkinput::available(0)) {
+            char ch = 0;
+            if (arkinput::readRawTimed(ch, 0) == 1) platform::ptyWrite(pty, &ch, 1);
+            else break;
+        }
+        if (platform::ptyTryWait(pty, exitStatus)) {
+            while (platform::ptyPollReadable(pty, 10)) {
+                long k = platform::ptyRead(pty, buf, sizeof(buf));
+                if (k <= 0) break;
+                handleChunk(buf, (size_t)k);
+            }
+            break;
+        }
+    }
+
+    platform::leaveRawMode(savedRaw);
+    platform::ptyWait(pty, exitStatus);
+    platform::ptyClose(pty);
+    return exitStatus;
+#else
     int master = -1, slave = -1;
     if (openpty(&master, &slave, nullptr, nullptr, nullptr) != 0) return -1;
 
@@ -131,7 +188,9 @@ int run(const std::vector<std::string>& argv, char** env) {
             // Track alt-screen: on enter, drop the scroll region so the TUI owns
             // the whole screen; on exit, the caller re-establishes chrome.
             std::string chunk(buf, (size_t)k);
-            if (!altScreen && chunk.find("\x1b[?1049h") != std::string::npos) {
+            if (!altScreen && (chunk.find("\x1b[?1049h") != std::string::npos ||
+                               chunk.find("\x1b[?1047h") != std::string::npos ||
+                               chunk.find("\x1b[?47h") != std::string::npos)) {
                 altScreen = true;
                 const char* reset = "\x1b[r";
                 (void)!write(STDOUT_FILENO, reset, 3);
@@ -139,7 +198,9 @@ int run(const std::vector<std::string>& argv, char** env) {
             ssize_t off = 0;
             while (off < k) { ssize_t w = write(STDOUT_FILENO, buf + off, k - off); if (w <= 0) break; off += w; }
             if (!altScreen) capture(buf, (size_t)k); // only real scrollback, not TUI frames
-            if (altScreen && chunk.find("\x1b[?1049l") != std::string::npos) altScreen = false;
+            if (altScreen && (chunk.find("\x1b[?1049l") != std::string::npos ||
+                              chunk.find("\x1b[?1047l") != std::string::npos ||
+                              chunk.find("\x1b[?47l") != std::string::npos)) altScreen = false;
         }
     }
 
@@ -151,6 +212,7 @@ int run(const std::vector<std::string>& argv, char** env) {
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return 1;
+#endif
 }
 
 } // namespace overlay

@@ -1,0 +1,20 @@
+zsh1:alpha:beta
+bash0:alpha:beta
+fish:fish_on:sub
+30
+40
+HELLO
+4
+Hi Ark!
+{"a":1,"b":"two"}
+ps_if_ok
+loop:1
+loop:2
+loop:3
+a
+b
+a
+True
+True
+ALWAYS_PS
+pwsh=off

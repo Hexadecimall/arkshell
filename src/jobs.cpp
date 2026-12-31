@@ -4,8 +4,11 @@
 #include <cerrno>
 #include <csignal>
 #include <cstring>
+#ifndef _WIN32
 #include <sys/wait.h>
+#endif
 
+#ifndef _WIN32
 namespace {
 constexpr size_t kQueueSize = 64;
 struct PidStatus { pid_t pid; int status; };
@@ -46,6 +49,11 @@ BlockSigchld::BlockSigchld() {
 BlockSigchld::~BlockSigchld() {
     sigprocmask(SIG_SETMASK, &old_, nullptr);
 }
+#else
+void installSigchldHandler() {}
+BlockSigchld::BlockSigchld() {}
+BlockSigchld::~BlockSigchld() {}
+#endif
 
 pid_t waitpidRetry(pid_t pid, int* status, int options) {
     for (;;) {
@@ -62,6 +70,7 @@ int JobTable::add(pid_t pgid, std::vector<pid_t> pids, std::string cmdline) {
 }
 
 void JobTable::drainSignalQueue() {
+#ifndef _WIN32
     size_t t = g_tail.load(std::memory_order_relaxed);
     size_t h = g_head.load(std::memory_order_acquire);
     while (t != h) {
@@ -77,6 +86,18 @@ void JobTable::drainSignalQueue() {
         }
     }
     g_tail.store(t, std::memory_order_release);
+#else
+    for (auto& job : jobs_) {
+        if (job.state == Job::State::Done) continue;
+        bool anyAlive = false;
+        for (pid_t pid : job.pids) {
+            int st = 0;
+            pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r == 0) anyAlive = true;
+        }
+        if (!anyAlive && !job.pids.empty()) job.state = Job::State::Done;
+    }
+#endif
 }
 
 Job* JobTable::find(int id) {

@@ -1,8 +1,12 @@
 #include "scrollback_session.h"
+#include "compat.h"
+#include "input.h"
+#include "platform.h"
 #include "scrollback.h"
 #include "vtmodel.h"
 #include "jobs.h"
 #include "chrome.h"   // arkScrollDebug
+#include "win_compat.h"
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -11,6 +15,8 @@
 #include <atomic>
 #include <memory>
 #include <vector>
+#ifndef _WIN32
+#include <poll.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
@@ -20,6 +26,7 @@
 #include <util.h>      // openpty() on macOS/BSD
 #else
 #include <pty.h>       // openpty() on Linux (glibc)
+#endif
 #endif
 
 namespace scrollback {
@@ -39,16 +46,22 @@ int g_top = 2, g_bottom = 23, g_height = 22, g_cols = 80;
 std::atomic<bool> g_captureActive{false};
 
 bool measure() {
-    struct winsize ws{};
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) < 0 || ws.ws_row == 0) return false;
-    int rows = ws.ws_row;
-    g_cols = ws.ws_col;
+    int rows = 0, cols = 0;
+    if (!platform::terminalSize(rows, cols) || rows <= 0) return false;
+    g_cols = cols;
     // Region sits between the pinned bars: top bar row 1 (unless ARK_CHROME_TOP
-    // says otherwise), bottom bar row N.
-    const char* topEnv = getenv("ARK_CHROME_TOP");
-    bool topPinned = !(topEnv && std::strcmp(topEnv, "pinned") != 0);
-    g_top = topPinned ? 2 : 1;
-    g_bottom = rows - 1;
+    // says otherwise), bottom bar row N. When chrome is off, use full terminal.
+    const char* chEnv = getenv("ARK_CHROME");
+    bool chromeOff = (chEnv && std::strcmp(chEnv, "0") == 0) || arkcompat::fullCustomEnabled();
+    if (chromeOff) {
+        g_top = 1;
+        g_bottom = rows;
+    } else {
+        const char* topEnv = getenv("ARK_CHROME_TOP");
+        bool topPinned = !(topEnv && std::strcmp(topEnv, "pinned") != 0);
+        g_top = topPinned ? 2 : 1;
+        g_bottom = rows - 1;
+    }
     g_height = g_bottom - g_top + 1;
     if (g_height < 1) g_height = 1;
     return true;
@@ -94,18 +107,18 @@ void paintRegion() {
 } // namespace
 
 bool enabled() {
-    // Default ON (opt out with ARK_SCROLLBACK=0). Off in automation
-    // (ARK_DEFAULT_TERMINAL / CI) and when either stream isn't a real terminal.
+    // Full-custom mode always disables Ark's owned scrollback / mouse hijack.
+    if (arkcompat::fullCustomEnabled()) return false;
+    // Default ON (opt out with ARK_SCROLLBACK=0). Off when chrome is off (unless
+    // explicitly forced via ARK_SCROLLBACK=1), in automation, or non-TTY.
     const char* v = getenv("ARK_SCROLLBACK");
     if (v && std::strcmp(v, "0") == 0) return false;
-    // Value check, not presence: main.cpp treats ARK_DEFAULT_TERMINAL as a
-    // boolean ("1" = stock-shell look) everywhere else. Testing mere presence
-    // meant an explicit `--default-terminal=0` -- set precisely to KEEP the
-    // chrome -- silently disabled the ring for every command instead.
+    const char* ch = getenv("ARK_CHROME");
+    if (ch && std::strcmp(ch, "0") == 0 && !(v && std::strcmp(v, "1") == 0)) return false;
     const char* dt = getenv("ARK_DEFAULT_TERMINAL");
     if (dt && std::strcmp(dt, "1") == 0) return false;
     if (getenv("CI")) return false;
-    return isatty(STDOUT_FILENO) && isatty(STDIN_FILENO);
+    return platform::isTerminalFd(STDOUT_FILENO) && platform::isTerminalFd(STDIN_FILENO);
 }
 
 void init() {
@@ -142,9 +155,9 @@ bool g_capturing = false;   // true only while a command executes (see setCaptur
 
 void setCapturing(bool on) {
     g_capturing = on;
-    // Drop any half-formed line when capture turns off, so a command that didn't
-    // end on a newline can't bleed into the next thing recorded.
-    if (!on && g_outVt) g_outVt->takeCompleted();
+    // Reset the output VtModel when capture turns off so a partial line
+    // (e.g. `echo -n foo`) cannot bleed into the next command's captured line.
+    if (!on && g_outVt) g_outVt.reset();
 }
 
 void recordOutput(const char* data, size_t n) {
@@ -305,6 +318,7 @@ void onResize() {
 
 namespace {
 
+#ifndef _WIN32
 struct SuspendedJob { int id; pid_t pid; int master; };
 std::vector<SuspendedJob> g_suspended;   // suspended jobs, keyed by JobTable id
 
@@ -312,6 +326,7 @@ void eraseSuspendedJob(int id) {
     for (size_t i = 0; i < g_suspended.size(); i++)
         if (g_suspended[i].id == id) { g_suspended.erase(g_suspended.begin() + i); return; }
 }
+#endif
 
 // Rewrite a child's raw output so its DECSTBM scroll-region changes can never
 // widen the REAL terminal's region past the pinned-bar band. The child runs on
@@ -375,7 +390,8 @@ std::string clampScrollRegion(const char* data, size_t n, std::string& carry,
                 if (b == 0x07) { end = j + 1; break; }                        // BEL
                 if (b == 0x1b) {
                     if (j + 1 < sz && in[j + 1] == '\\') { end = j + 2; break; } // ST
-                    break; // bare ESC at/near buffer end: treat as split, carry below
+                    if (j + 1 >= sz) break;                                      // ESC at buffer end: split ST, carry
+                    end = j; break;                                              // aborted string before next ESC
                 }
             }
             if (end == std::string::npos) { carry.assign(in, i, std::string::npos); break; }
@@ -406,6 +422,45 @@ std::string clampScrollRegion(const char* data, size_t n, std::string& carry,
 //      on entry, so it is left alone.
 // It deliberately does NOT touch ark's own SGR mouse reporting -- a captured
 // child owns the mouse for its whole lifetime (see g_captureActive).
+#ifndef _WIN32
+// True when a chunk clears the entire display AND positions/hides cursor or
+// enables mouse tracking — the signature of a main-screen full-screen TUI
+// (apps that draw across all rows without entering ?1049h alt-screen).
+bool looksLikeMainScreenTui(const char* data, size_t len) {
+    if (!data || len < 4) return false;
+    std::string s(data, len);
+    bool fullClear = s.find("\x1b[2J") != std::string::npos ||
+                     s.find("\x1b[H\x1b[J") != std::string::npos ||
+                     s.find("\x1b[H\x1b[0J") != std::string::npos ||
+                     s.find("\x1b[1;1H\x1b[J") != std::string::npos ||
+                     s.find("\x1b[1;1H\x1b[0J") != std::string::npos;
+    if (!fullClear) return false;
+    return s.find("\x1b[H") != std::string::npos ||
+           s.find("\x1b[1;1H") != std::string::npos ||
+           s.find("\x1b[?25l") != std::string::npos ||
+           s.find("\x1b[?1000h") != std::string::npos ||
+           s.find("\x1b[?1002h") != std::string::npos ||
+           s.find("\x1b[?1003h") != std::string::npos;
+}
+
+void resizeChildPty(int master, pid_t pid, bool fullScreen, const struct winsize& termWs) {
+    struct winsize cws = termWs;
+    if (!fullScreen) {
+        cws.ws_col = (unsigned short)g_cols;
+        cws.ws_row = (unsigned short)g_height; // pinned-bar band
+    } else if (cws.ws_row == 0 || cws.ws_col == 0) {
+        int r = 0, c = 0;
+        if (platform::terminalSize(r, c) && r > 0 && c > 0) {
+            cws.ws_row = (unsigned short)r;
+            cws.ws_col = (unsigned short)c;
+        }
+    }
+    if (cws.ws_row > 0 && cws.ws_col > 0) {
+        ioctl(master, TIOCSWINSZ, &cws);
+        kill(-pid, SIGWINCH);
+    }
+}
+
 bool propagateResize(int master, pid_t pid, bool alt, struct winsize& last) {
     struct winsize cur{};
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &cur) < 0 || cur.ws_row == 0) return false;
@@ -413,18 +468,16 @@ bool propagateResize(int master, pid_t pid, bool alt, struct winsize& last) {
     last = cur;
     measure();
     if (g_ring) g_ring->setViewport(g_cols, g_height);
-    struct winsize cws{};
-    cws.ws_col = (unsigned short)g_cols;
-    cws.ws_row = (unsigned short)g_height;   // child runs inside ark's pinned band
-    ioctl(master, TIOCSWINSZ, &cws);
-    kill(-pid, SIGWINCH);
+    resizeChildPty(master, pid, alt, cur);
     if (!alt) {
         std::string re = "\0337\x1b[" + std::to_string(g_top) + ";" +
                          std::to_string(g_bottom) + "r\0338";
         (void)!write(STDOUT_FILENO, re.data(), re.size());
     }
     arkScrollDebug("relay: RESIZE -> child pty %dx%d, band=%d;%d, alt=%d",
-                   g_cols, g_height, g_top, g_bottom, (int)alt);
+                   alt ? (int)cur.ws_col : g_cols,
+                   alt ? (int)cur.ws_row : g_height,
+                   g_top, g_bottom, (int)alt);
     return true;
 }
 
@@ -454,127 +507,113 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
     // block ark from re-enabling its own mouse reporting or firing DSR under it.
     g_captureActive.store(true, std::memory_order_relaxed);
     scrollback::VtModel vt(g_cols);
-    bool alt = false, stopped = false;
+    bool alt = false, stopped = false, childExited = false, stdinEof = false;
     int status = 0;
     char buf[8192];
     std::string escCarry;   // partial escape sequence split across a read() (see clampScrollRegion)
-    // Last terminal size pushed to the child, so a SIGWINCH-driven EINTR can tell
-    // a real resize from a spurious wakeup (SIGALRM idle ticker also interrupts).
     struct winsize lastWs{};
     ioctl(STDOUT_FILENO, TIOCGWINSZ, &lastWs);
 
+    auto processMasterChunk = [&](const char* data, size_t len) {
+        scrollback::VtEvent ev = vt.feed(data, len);
+        bool enteringAlt = (ev == scrollback::VtEvent::EnterAltScreen && !alt);
+        bool enteringFull = (!alt && !enteringAlt && looksLikeMainScreenTui(data, len));
+        if (enteringAlt || enteringFull) {
+            alt = true;
+            escCarry.clear();
+            // Drop DECSTBM BEFORE forwarding the child's full-screen bytes so:
+            //  (a) the alt-screen buffer inherits the full 1..rows viewport,
+            //  (b) ESC[r does NOT home the cursor AFTER the TUI's first frame, and
+            //  (c) the child PTY is immediately resized from g_height (rows-2) to
+            //      the FULL terminal height (rows) + SIGWINCH so the TUI fills 100%
+            //      of the screen instead of leaving 2 blank rows at the bottom!
+            std::string handoff = "\x1b[r\x1b[?1000l\x1b[?1006l";
+            if (enteringFull) {
+                int tr = 0, tc = 0;
+                if (platform::terminalSize(tr, tc) && tr > 1) {
+                    handoff += "\x1b[1;1H\x1b[2K\x1b[" + std::to_string(tr) + ";1H\x1b[2K\x1b[1;1H";
+                }
+            }
+            (void)!write(STDOUT_FILENO, handoff.data(), handoff.size());
+            struct winsize cur{};
+            if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &cur) == 0 && cur.ws_row > 0) lastWs = cur;
+            resizeChildPty(master, pid, /*fullScreen=*/true, lastWs);
+            arkScrollDebug("relay: ENTER full-screen (alt=%d) -> region dropped, pty resized to %dx%d",
+                           (int)enteringAlt, (int)lastWs.ws_col, (int)lastWs.ws_row);
+        }
+        if (alt) {
+            (void)!write(STDOUT_FILENO, data, len);
+        } else {
+            std::string outChunk = clampScrollRegion(data, len, escCarry, g_top, g_bottom);
+            if (!outChunk.empty()) (void)!write(STDOUT_FILENO, outChunk.data(), outChunk.size());
+            for (auto& l : vt.takeCompleted()) g_ring->push(l);
+        }
+        if (ev == scrollback::VtEvent::LeaveAltScreen && alt) {
+            alt = false;
+            resizeChildPty(master, pid, /*fullScreen=*/false, lastWs);
+            std::string re = "\0337\x1b[" + std::to_string(g_top) + ";" +
+                             std::to_string(g_bottom) + "r\0338";
+            (void)!write(STDOUT_FILENO, re.data(), re.size());
+            arkScrollDebug("relay: LEAVE alt-screen -> region re-asserted to %d;%d", g_top, g_bottom);
+        }
+    };
+
     for (;;) {
         propagateResize(master, pid, alt, lastWs);
-        int wst;
-        pid_t wr = waitpid(pid, &wst, WNOHANG | WUNTRACED);
-        if (wr == pid && WIFSTOPPED(wst)) { stopped = true; break; }
-        if (wr == pid && (WIFEXITED(wst) || WIFSIGNALED(wst))) {
-            status = WIFEXITED(wst) ? WEXITSTATUS(wst) : 128 + WTERMSIG(wst); break;
+        if (!childExited) {
+            int wst = 0;
+            pid_t wr = waitpid(pid, &wst, WNOHANG | WUNTRACED);
+            if (wr == pid && WIFSTOPPED(wst)) { stopped = true; break; }
+            if (wr == pid && (WIFEXITED(wst) || WIFSIGNALED(wst))) {
+                status = WIFEXITED(wst) ? WEXITSTATUS(wst) : 128 + WTERMSIG(wst);
+                childExited = true;
+            }
         }
-        fd_set fds; FD_ZERO(&fds);
-        FD_SET(STDIN_FILENO, &fds); FD_SET(master, &fds);
-        int mx = master > STDIN_FILENO ? master : STDIN_FILENO;
-        struct timeval tv{0, 100000};
-        int rv = select(mx + 1, &fds, nullptr, nullptr, &tv);
+        if (childExited) {
+            // Drain any remaining bytes buffered in the PTY master before exiting.
+            struct pollfd mp{master, POLLIN, 0};
+            if (poll(&mp, 1, 0) > 0 && (mp.revents & POLLIN)) {
+                ssize_t n = read(master, buf, sizeof buf);
+                if (n > 0) { processMasterChunk(buf, (size_t)n); continue; }
+            }
+            break;
+        }
+        struct pollfd pfds[2];
+        nfds_t nfds = 0;
+        pfds[nfds++] = {master, POLLIN, 0};
+        if (!stdinEof) pfds[nfds++] = {STDIN_FILENO, POLLIN, 0};
+        int rv = poll(pfds, nfds, 100);
         if (rv < 0) { if (errno == EINTR) continue; break; }
         if (rv == 0) continue;
-        if (FD_ISSET(master, &fds)) {
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             ssize_t n = read(master, buf, sizeof buf);
-            // ark's 1Hz idle ticker (SIGALRM) and SIGWINCH are installed WITHOUT
-            // SA_RESTART, so either interrupts this read mid-command. Treating that
-            // EINTR as EOF abandons a LIVE child and then blocks forever in the
-            // waitpid() below while the child blocks writing to a PTY nobody
-            // drains -- an unkillable hang. On Linux the idle ticker reliably
-            // interrupts here, so EVERY longer command hung; retry instead.
             if (n < 0 && errno == EINTR) continue;
-            // End-of-child: read()==0 is the normal EOF (macOS); on Linux a master
-            // read returns -1/EIO once every slave fd is gone. Either way the child
-            // has closed the PTY and is exiting -- reap it (EINTR-retry so a signal
-            // can't wedge the final wait) and stop.
             if (n <= 0) {
-                while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
-                status = WIFEXITED(wst) ? WEXITSTATUS(wst) : 128 + WTERMSIG(wst); break;
+                int wst = 0;
+                pid_t wr = -1;
+                while ((wr = waitpid(pid, &wst, WUNTRACED)) < 0 && errno == EINTR) {}
+                if (wr == pid) {
+                    if (WIFSTOPPED(wst)) stopped = true;
+                    else status = WIFEXITED(wst) ? WEXITSTATUS(wst) : 128 + WTERMSIG(wst);
+                }
+                break;
             }
-            scrollback::VtEvent ev = vt.feed(buf, (size_t)n);
-            bool entering = (ev == scrollback::VtEvent::EnterAltScreen && !alt);
-            if (entering) {
-                alt = true;
-                // The child is taking the alt screen (a pager/editor): drop any
-                // half-parsed DECSTBM rewrite state; the alt buffer is its own.
-                escCarry.clear();
-                arkScrollDebug("relay: ENTER alt-screen -> region dropped to full");
-            }
-            if (alt) {
-                // Alt-screen apps own the whole display; pass their bytes through
-                // untouched (they manage their own scroll region).
-                (void)!write(STDOUT_FILENO, buf, (size_t)n);
-            } else {
-                // OVERLAY GUARD (proactive): rewrite every DECSTBM in the child's
-                // output to OUR band (g_top..g_bottom) BEFORE it reaches the
-                // terminal, so a full-region reset can never scroll the pinned
-                // bars -- even when the reset and the scrolling newlines land in
-                // the same read() chunk. clampScrollRegion holds any escape split
-                // across a chunk boundary in escCarry for the next iteration.
-                std::string outChunk = clampScrollRegion(buf, (size_t)n, escCarry, g_top, g_bottom);
-                if (!outChunk.empty()) (void)!write(STDOUT_FILENO, outChunk.data(), outChunk.size());
-                for (auto& l : vt.takeCompleted()) g_ring->push(l);
-            }
-            if (entering) {
-                // Configure the alt screen NOW -- AFTER the child's ?1049h has been
-                // forwarded above. ?1049h saves the MAIN screen's cursor+margins;
-                // if we reset the region (\x1b[r, which HOMES the cursor on Ghostty)
-                // BEFORE that save, the home is what gets saved, and the child's
-                // ?1049l on quit restores the cursor to (1,1) -- the next prompt
-                // then redraws from the top of the screen (the "jumped to the
-                // startup banner" bug). Doing it here resets the region + homes on
-                // the ALT buffer (harmless -- the pager repaints it) and leaves the
-                // saved main-screen cursor pristine.
-                // Also hand the mouse to the TUI: turn OFF ark's own SGR mouse
-                // reporting so its click/wheel reports don't collide with the
-                // child's (otherwise vim/htop/less see "<b;x;yM" garbage and ark's
-                // reports leak as text). Re-enabled on leave.
-                (void)!write(STDOUT_FILENO, "\x1b[r\x1b[?1000l\x1b[?1006l", 19);
-            }
-            if (ev == scrollback::VtEvent::LeaveAltScreen && alt) {
-                alt = false;
-                // The pager/editor is done with the alt screen. RE-ASSERT ark's
-                // band -- otherwise the region stays full-screen (dropped on
-                // entry) and the child's remaining output, or the next command,
-                // scrolls the whole screen and drags the pinned bars into the
-                // flow (the `git log`-via-less leak). Bracketed DECSC/DECRC
-                // because \x1b[...r homes the cursor on Ghostty.
-                std::string re = "\0337\x1b[" + std::to_string(g_top) + ";" +
-                                 std::to_string(g_bottom) + "r\0338";
-                // Do NOT re-enable ark's own mouse reporting here: the child is
-                // still running and owns the terminal (and the mouse). Turning
-                // ark's SGR mouse back on now leaks "<b;x;yM" reports into the
-                // child as text. The next prompt's init() restores ark's mouse.
-                (void)!write(STDOUT_FILENO, re.data(), re.size());
-                arkScrollDebug("relay: LEAVE alt-screen -> region re-asserted to %d;%d", g_top, g_bottom);
-            }
+            processMasterChunk(buf, (size_t)n);
         }
-        if (FD_ISSET(STDIN_FILENO, &fds)) {
+        if (nfds > 1 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
-            if (n <= 0) break;
-            // The child is a session leader in an orphaned process group, so a
-            // stop signal (Ctrl-Z) is discarded by the kernel -- true suspend
-            // needs a per-command supervisor process (a follow-up). For now
-            // Ctrl-Z cancels the command instead of silently doing nothing.
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { stdinEof = true; continue; }
             bool ctrlZ = false, ctrlC = false;
             for (ssize_t i = 0; i < n; i++) {
                 if (buf[i] == 0x1a) ctrlZ = true;
                 if (buf[i] == 0x03) ctrlC = true;
             }
-            // Ctrl-C: send SIGINT straight to the child's process GROUP, don't just
-            // forward the 0x03 byte. If the child put its pty into raw mode (ISIG
-            // off -- .NET/dotnet does this) or is wedged not reading stdin, the raw
-            // byte does nothing and the command can't be interrupted ("dotnet
-            // freezes, can't Ctrl-C"). A group SIGINT always reaches it. The byte is
-            // still forwarded so apps that convert it themselves also see it.
             if (ctrlC) kill(-pid, SIGINT);
             if (ctrlZ) {
                 kill(-pid, SIGTERM);
-                (void)!write(STDOUT_FILENO, "\r\n\x1b[2m[cancelled -- suspend not supported yet]\x1b[0m\r\n", 49);
+                static const char kCancelMsg[] = "\r\n\x1b[2m[cancelled -- suspend not supported yet]\x1b[0m\r\n";
+                (void)!write(STDOUT_FILENO, kCancelMsg, sizeof(kCancelMsg) - 1);
                 continue;
             }
             (void)!write(master, buf, (size_t)n);
@@ -600,7 +639,8 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
         } else if (Job* j = jobs.find(jobId)) {
             j->state = Job::State::Stopped;
         }
-        (void)!write(STDOUT_FILENO, "\r\n\x1b[2m[stopped]\x1b[0m\r\n", 22);
+        static const char kStoppedMsg[] = "\r\n\x1b[2m[stopped]\x1b[0m\r\n";
+        (void)!write(STDOUT_FILENO, kStoppedMsg, sizeof(kStoppedMsg) - 1);
         return STOPPED;
     }
     // Exited: clean up any job record and the PTY.
@@ -608,9 +648,155 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
     close(master);
     return status;
 }
+#endif
 
 } // namespace
 
+#ifdef _WIN32
+// Strip ConPTY host-sync escape sequences that should NEVER leak onto the outer
+// Windows Terminal: ?9001h/l (win32-input-mode), ?1004h/l (focus events), and
+// when not in alt-screen, ConPTY's boilerplate initial full-screen clear ESC[2J
+// which would otherwise wipe Ark's pinned chrome bars.
+static std::string sanitizeWinConptyChunk(const char* data, size_t len, bool inAlt) {
+    std::string s(data, len);
+    auto eraseAll = [&](const char* seq) {
+        size_t slen = std::strlen(seq);
+        size_t pos = 0;
+        while ((pos = s.find(seq, pos)) != std::string::npos) s.erase(pos, slen);
+    };
+    eraseAll("\x1b[?9001h");
+    eraseAll("\x1b[?9001l");
+    eraseAll("\x1b[?1004h");
+    eraseAll("\x1b[?1004l");
+    if (!inAlt) {
+        eraseAll("\x1b[2J");
+    }
+    return s;
+}
+
+int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
+    if (!enabled() || !g_ring || argv.empty()) return -1;
+    if (!measure()) return -1;
+    platform::Pty* pty = platform::ptyOpen(argv, g_height, g_cols);
+    if (!pty) return -1;
+
+    void* savedRaw = platform::enterRawMode();
+    (void)!write(STDOUT_FILENO, "\x1b[?1000l\x1b[?1006l", 16);
+    g_captureActive.store(true, std::memory_order_relaxed);
+
+    scrollback::VtModel vt(g_cols);
+    bool alt = false;
+    int status = 0;
+    char buf[8192];
+    std::string escCarry;
+    int lastR = 0, lastC = 0;
+    platform::terminalSize(lastR, lastC);
+
+    auto processChunk = [&](const char* data, size_t len) {
+        scrollback::VtEvent ev = vt.feed(data, len);
+        bool enteringAlt = (ev == scrollback::VtEvent::EnterAltScreen && !alt);
+        // On Windows ConPTY, CreatePseudoConsole emits boilerplate ESC[2J + ESC[H
+        // on startup for ordinary commands (like winget/git/cargo), so only treat a
+        // non-alt chunk as a full-screen TUI if it ALSO enables mouse tracking.
+        bool enteringFull = false;
+        if (!alt && !enteringAlt && data && len >= 8) {
+            std::string raw(data, len);
+            enteringFull = (raw.find("\x1b[2J") != std::string::npos) &&
+                           (raw.find("\x1b[?1000h") != std::string::npos ||
+                            raw.find("\x1b[?1002h") != std::string::npos ||
+                            raw.find("\x1b[?1003h") != std::string::npos);
+        }
+        if (enteringAlt || enteringFull) {
+            alt = true;
+            escCarry.clear();
+            std::string handoff = "\x1b[r\x1b[?1000l\x1b[?1006l";
+            int fullR = lastR, fullC = lastC;
+            platform::terminalSize(fullR, fullC);
+            if (enteringFull && fullR > 1) {
+                handoff += "\x1b[1;1H\x1b[2K\x1b[" + std::to_string(fullR) + ";1H\x1b[2K\x1b[1;1H";
+            }
+            (void)!write(STDOUT_FILENO, handoff.data(), handoff.size());
+            if (fullR > 0 && fullC > 0) platform::ptyResize(pty, fullR, fullC);
+        }
+        std::string clean = sanitizeWinConptyChunk(data, len, alt);
+        if (alt) {
+            if (!clean.empty()) (void)!write(STDOUT_FILENO, clean.data(), clean.size());
+        } else {
+            std::string outChunk = clampScrollRegion(clean.data(), clean.size(), escCarry, g_top, g_bottom);
+            if (!outChunk.empty()) (void)!write(STDOUT_FILENO, outChunk.data(), outChunk.size());
+            for (auto& l : vt.takeCompleted()) g_ring->push(l);
+        }
+        if (ev == scrollback::VtEvent::LeaveAltScreen && alt) {
+            alt = false;
+            platform::ptyResize(pty, g_height, g_cols);
+            std::string re = "\0337\x1b[" + std::to_string(g_top) + ";" +
+                             std::to_string(g_bottom) + "r\0338";
+            (void)!write(STDOUT_FILENO, re.data(), re.size());
+        }
+    };
+
+    for (;;) {
+        int curR = 0, curC = 0;
+        if (platform::terminalSize(curR, curC) && (curR != lastR || curC != lastC)) {
+            lastR = curR; lastC = curC;
+            measure();
+            if (g_ring) g_ring->setViewport(g_cols, g_height);
+            platform::ptyResize(pty, alt ? curR : g_height, alt ? curC : g_cols);
+            if (!alt) {
+                std::string re = "\0337\x1b[" + std::to_string(g_top) + ";" +
+                                 std::to_string(g_bottom) + "r\0338";
+                (void)!write(STDOUT_FILENO, re.data(), re.size());
+            }
+        }
+
+        if (platform::ptyPollReadable(pty, 20)) {
+            long n = platform::ptyRead(pty, buf, sizeof(buf));
+            if (n > 0) {
+                processChunk(buf, (size_t)n);
+                continue;
+            }
+            if (n <= 0) break;
+        }
+
+        while (arkinput::available(0)) {
+            char ch = 0;
+            if (arkinput::readRawTimed(ch, 0) == 1) {
+                platform::ptyWrite(pty, &ch, 1);
+            } else {
+                break;
+            }
+        }
+
+        if (platform::ptyTryWait(pty, status)) {
+            while (platform::ptyPollReadable(pty, 10)) {
+                long n = platform::ptyRead(pty, buf, sizeof(buf));
+                if (n <= 0) break;
+                processChunk(buf, (size_t)n);
+            }
+            break;
+        }
+    }
+
+    if (!alt && !escCarry.empty()) (void)!write(STDOUT_FILENO, escCarry.data(), escCarry.size());
+    std::string tail = vt.partial();
+    if (!alt && !tail.empty()) g_ring->push(scrollback::LogicalLine{tail});
+    platform::leaveRawMode(savedRaw);
+    platform::restoreTerminal();
+    g_captureActive.store(false, std::memory_order_relaxed);
+
+    platform::ptyWait(pty, status);
+    platform::ptyClose(pty);
+    return status;
+}
+
+int runForegroundBody(const std::function<int()>& /*body*/, const std::string& /*cmdline*/, JobTable& /*jobs*/) {
+    return -1; // Windows falls through to direct runPipeline (no fork)
+}
+
+bool isSuspendedJob(int /*jobId*/) { return false; }
+
+int resume(JobTable& /*jobs*/, int /*jobId*/) { return -1; }
+#else
 // Shared core of runForeground / runForegroundBody: fork a session-leader child
 // that owns a fresh PTY (slave as its stdio), run `child` inside it, and relay
 // the master into the ring. `child` must never return -- it execs or _exits.
@@ -641,7 +827,12 @@ static int spawnCaptured(const std::function<void()>& child, const std::string& 
         if (slave > 2) close(slave);
         close(master);
         signal(SIGINT, SIG_DFL); signal(SIGQUIT, SIG_DFL); signal(SIGTSTP, SIG_DFL);
-        signal(SIGTTIN, SIG_DFL); signal(SIGTTOU, SIG_DFL);
+        signal(SIGTTIN, SIG_DFL); signal(SIGTTOU, SIG_DFL); signal(SIGCHLD, SIG_DFL);
+        // Unblock SIGCHLD inherited from BlockSigchld so child tools (make, dotnet,
+        // nested shells, subprocess waiters) receive SIGCHLD normally.
+        sigset_t emptyMask;
+        sigemptyset(&emptyMask);
+        sigprocmask(SIG_SETMASK, &emptyMask, nullptr);
         // This child IS the captured PTY. Anything it runs (a pipeline's stages,
         // a function body, a nested command) must write straight to the slave so
         // it reaches the ring through the relay above exactly once. Turning the
@@ -681,9 +872,11 @@ int resume(JobTable& jobs, int jobId) {
     for (auto& j : g_suspended) if (j.id == jobId) { mj = &j; break; }
     if (!mj) return -1;
     measure();
+    BlockSigchld sigchldGuard;
     if (Job* j = jobs.find(jobId)) j->state = Job::State::Running;
     kill(-mj->pid, SIGCONT);
     return relay(mj->pid, mj->master, jobs, jobId, "");
 }
+#endif
 
 } // namespace scrollback

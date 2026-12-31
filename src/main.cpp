@@ -1,10 +1,13 @@
-#include "arkpy.h"
 #include "builtins.h"
+#include "compat.h"
 #include "config_sync.h"
 #include "chrome.h"
 #include "complete.h"
 #include "edit.h"
+#include "fish_compat.h"
+#include "hooks.h"
 #include "jobspanel.h"
+#include "plugins.h"
 #include "scrollback_session.h"
 #include "exec.h"
 #include "expand.h"
@@ -15,9 +18,14 @@
 #include "lexer.h"
 #include "parser.h"
 #include "pkgmgr.h"
+#include "platform.h"
+#include "prompt_expand.h"
+#include "pwsh_compat.h"
 #include "shell_state.h"
 #include "version.h"
+#include "win_compat.h"
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <csignal>
@@ -28,11 +36,16 @@
 #include <iostream>
 #include <iterator>
 #include <string>
-#include <sys/ioctl.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <sys/ioctl.h>
 #include <unistd.h>
+#endif
 #include <thread>
 #include <vector>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 // TokyoNight Night palette -- comment-gray for the time/continuation prompt,
 // green/red arrow tracking the last exit status.
@@ -88,9 +101,12 @@ static int chromePromptWidth(const std::string& clock, int code, const std::stri
 // True when the interactive prompt is the chrome ❯ prompt (not the plain
 // user@host:cwd$ or bare $/# prompts) -- the only mode the transient recolor
 // applies to.
-static bool arrowPromptMode() {
+static bool arrowPromptMode(const ShellState* state = nullptr) {
+    if (arkcompat::fullCustomEnabled()) return false;
+    if (state && state->functions.count("ark_prompt")) return false;
     if (const char* v = getenv("ARK_DEFAULT_TERMINAL"); v && std::string(v) == "1") return false;
     if (const char* p = getenv("ARK_PLAIN_CHROME"); p && std::string(p) == "1") return false;
+    if (const char* c = getenv("ARK_CHROME"); c && std::string(c) == "0") return false;
     return true;
 }
 
@@ -137,8 +153,13 @@ void installScrollbackTee() {
 // `clock` lets the caller pin the HH:MM shown, so the transient failed-command
 // reprint reproduces the ORIGINAL prompt byte-for-byte even if the minute rolled
 // over while the command was running. Empty = use the current time.
-static std::string buildPrompt(const ShellState& state, const std::string& home,
+static std::string buildPrompt(ShellState& state, const std::string& home,
                                const std::string& clock = "") {
+    // Full-custom mode (ARK_FULL_CUSTOM=1) or explicit user `ark_prompt()` function:
+    // hand the prompt completely over to the user's config (OMZ, Starship, custom PS1/PROMPT).
+    if (arkcompat::fullCustomEnabled() || state.functions.count("ark_prompt")) {
+        return arkprompt::buildLeftPrompt(state, home);
+    }
     // Default-terminal mode (ARK_DEFAULT_TERMINAL=1): a plain, classic bash-style
     // prompt -- user@host:cwd$ -- with $HOME shown as ~ and no color. Paired with
     // the chrome/banner/visual toggles forced off in main(), ark looks like a
@@ -148,7 +169,8 @@ static std::string buildPrompt(const ShellState& state, const std::string& home,
         char host[256] = {0};
         gethostname(host, sizeof(host) - 1);
         std::string cwd = state.cwd;
-        if (!home.empty() && cwd.compare(0, home.size(), home) == 0)
+        if (!home.empty() && cwd.compare(0, home.size(), home) == 0 &&
+            (cwd.size() == home.size() || cwd[home.size()] == '/'))
             cwd = "~" + cwd.substr(home.size());
         return std::string(user ? user : "user") + "@" + host + ":" + cwd +
                (geteuid() == 0 ? "# " : "$ ");
@@ -166,7 +188,8 @@ static std::string buildPrompt(const ShellState& state, const std::string& home,
         char host[256] = {0};
         gethostname(host, sizeof(host) - 1);
         std::string cwd = state.cwd;
-        if (!home.empty() && cwd.compare(0, home.size(), home) == 0)
+        if (!home.empty() && cwd.compare(0, home.size(), home) == 0 &&
+            (cwd.size() == home.size() || cwd[home.size()] == '/'))
             cwd = "~" + cwd.substr(home.size());
         std::string branch = findGitBranch(state.cwd);
         std::string out;
@@ -190,7 +213,12 @@ static std::string buildPrompt(const ShellState& state, const std::string& home,
     return chromePrompt(clock.empty() ? currentClock() : clock, tn::GREEN, -1);
 }
 
-static std::string continuationPrompt() {
+static std::string continuationPrompt(ShellState& state, const std::string& home) {
+    if (arkcompat::fullCustomEnabled() || state.vars.count("PS2") || state.vars.count("PROMPT2")) {
+        std::string custom = arkprompt::buildContinuationPrompt(state, home);
+        if (!custom.empty()) return custom;
+        if (arkcompat::fullCustomEnabled()) return "> ";
+    }
     return std::string(tn::COMMENT) + "\xe2\x80\xba" + tn::R + " "; // "\xe2\x80\xba" = UTF-8 for ›
 }
 
@@ -200,8 +228,10 @@ static std::string continuationPrompt() {
 // ($HOME shown as ~) so the tab is also useful. Cheap; emitted once per prompt.
 static void emitWindowTitle(const ShellState& state, const std::string& home) {
     if (!isatty(STDOUT_FILENO)) return;
+    if (arkcompat::fullCustomEnabled()) return; // let user config / OMZ own the terminal title
     std::string cwd = state.cwd;
-    if (!home.empty() && cwd.compare(0, home.size(), home) == 0)
+    if (!home.empty() && cwd.compare(0, home.size(), home) == 0 &&
+        (cwd.size() == home.size() || cwd[home.size()] == '/'))
         cwd = "~" + cwd.substr(home.size());
     printf("\x1b]2;Ark  %s\x07", cwd.c_str());
     fflush(stdout);
@@ -262,6 +292,79 @@ static void mkdirRecursive(const std::string& path) {
 // but never fatal (a broken config shouldn't stop you getting a shell). The
 // parsed AST is retained in `astRoots` since it may define functions whose
 // bodies must outlive this call.
+// Source a user-specified custom config file (`.zshrc`, `.bashrc`, `.ark`, `.fish`, etc.)
+// cleanly preserving Zsh 1-based indexing for Zsh files and native Fish execution for `.fish`.
+static void sourceCustomConfigFile(const std::string& path, ShellState& state,
+                                   std::vector<std::unique_ptr<Node>>& astRoots) {
+    std::ifstream f(path);
+    if (!f.is_open()) {
+        std::cerr << "ark: custom config not found: " << path << "\n";
+        return;
+    }
+    std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (src.empty()) return;
+    auto endsWith = [&](const std::string& sfx) {
+        return path.size() >= sfx.size() && path.compare(path.size() - sfx.size(), sfx.size(), sfx) == 0;
+    };
+    std::string prevScript = state.scriptName;
+    state.scriptName = path;
+    if (endsWith(".fish") && arkcompat::fishEnabled()) {
+        arkfish::execFishSource(src, path, state);
+        state.scriptName = prevScript;
+        return;
+    }
+    bool isZsh = endsWith(".zsh") || endsWith(".zshrc") || endsWith(".zsh-theme") ||
+                 endsWith(".zshenv") || endsWith(".zprofile") || endsWith(".zlogin");
+    bool prevZshIdx = state.zshIndexMode;
+    if (isZsh && arkcompat::zshEnabled()) state.zshIndexMode = true;
+    try {
+        Lexer lex(src);
+        Parser parser(lex.tokenize(), src);
+        auto ast = parser.parse();
+        Node* root = ast.get();
+        astRoots.push_back(std::move(ast));
+        execNode(root, state);
+    } catch (const ParseError& e) {
+        std::cerr << "ark: " << path << ": parse error at line " << e.line << ": " << e.what() << "\n";
+    } catch (const std::exception& e) {
+        std::cerr << "ark: " << path << ": " << e.what() << "\n";
+    }
+    state.zshIndexMode = prevZshIdx;
+    state.scriptName = prevScript;
+}
+
+// Apply ARK_FULL_CUSTOM=1 defaults:
+// - Chrome/HUD/banner/exit-code-recolor/scrollback/overlay are FORCE-disabled so
+//   Ark's UI chrome can never leak or hijack the terminal in full-custom mode.
+// - When `resetSoft` is true (pre-config), interactive helpers (syntax highlight,
+//   ghost text, validation, autocorrect, etc.) are ALSO force-cleared so values
+//   exported by a parent shell cannot bleed into a full-custom session. The
+//   custom config itself can still explicitly opt back into any feature it wants.
+static void applyFullCustomDefaults(ShellState& state, bool resetSoft = false) {
+    if (!arkcompat::fullCustomEnabled()) return;
+    auto setVar = [&](const char* k, const char* v, int overwrite) {
+        if (overwrite || !getenv(k)) {
+            setenv(k, v, 1);
+            state.vars[k] = v;
+        }
+    };
+    for (const char* hardOff : {
+             "ARK_CHROME", "ARK_BANNER", "ARK_EXIT_CODE", "ARK_SCROLLBACK", "ARK_OVERLAY", "ARK_NU_MODE"}) {
+        setVar(hardOff, "0", /*overwrite=*/1);
+    }
+    int softOverwrite = resetSoft ? 1 : 0;
+    for (const char* softOff : {
+             "ARK_GHOST_TEXT", "ARK_SYNTAX_HIGHLIGHT", "ARK_VALIDATE",
+             "ARK_SPELLCHECK", "ARK_BREW_SUGGEST", "ARK_AUTOCORRECT",
+             "ARK_LIVE_AUTOCORRECT", "ARK_AUTO_PATH", "ARK_AUTOCD",
+             "ARK_LS_COLOR", "ARK_INDEX", "ARK_MANPAGE_COMPLETE",
+             "ARK_PAGER", "ARK_FRESHLINE",
+             "ARK_CLEAR_ON_ENTER", "ARK_CLEAR_ON_EXIT"}) {
+        setVar(softOff, "0", softOverwrite);
+    }
+    setVar("ARK_PACKAGE_MANAGER", "", softOverwrite);
+}
+
 static void sourceConfig(const std::string& path, ShellState& state,
                           std::vector<std::unique_ptr<Node>>& astRoots) {
     std::ifstream f(path);
@@ -280,10 +383,11 @@ static void sourceConfig(const std::string& path, ShellState& state,
     if (source.empty()) return;
     try {
         Lexer lex(source);
-        Parser parser(lex.tokenize());
+        Parser parser(lex.tokenize(), source);
         auto ast = parser.parse();
-        execNode(ast.get(), state);
+        Node* root = ast.get();
         astRoots.push_back(std::move(ast));
+        execNode(root, state);
     } catch (const ParseError& e) {
         std::cerr << "ark: ark.config: parse error at line " << e.line << ": " << e.what() << "\n";
     } catch (const std::exception& e) {
@@ -340,11 +444,14 @@ static void printParseError(const std::string& source, const ParseError& e) {
 }
 
 static int execSource(const std::string& source, ShellState& state) {
+    static std::vector<std::unique_ptr<Node>> retainedNonInteractive;
     try {
         Lexer lex(source);
-        Parser parser(lex.tokenize());
+        Parser parser(lex.tokenize(), source);
         auto ast = parser.parse();
-        return execNode(ast.get(), state);
+        Node* root = ast.get();
+        if (containsFunctionDef(root)) retainedNonInteractive.push_back(std::move(ast));
+        return execNode(root, state);
     } catch (const ParseError& e) {
         printParseError(source, e);
         return 1;
@@ -362,6 +469,21 @@ static int execSource(const std::string& source, ShellState& state) {
 // richer inherited PATH already has. Runs for every mode (interactive, login,
 // -c, script), before any command executes; the user's config can still add more.
 static void ensureStandardPath() {
+#ifdef _WIN32
+    // On Windows PATH is semicolon-separated and already carries System32 etc.
+    // Just prepend %HOME%/bin if it exists.
+    const char* cur = getenv("PATH");
+    std::string path = cur ? cur : "";
+    if (const char* home = getenv("HOME"); home && *home) {
+        std::string hbin = std::string(home) + "\\bin";
+        struct stat st{};
+        if (stat(hbin.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && path.find(hbin) == std::string::npos) {
+            path = path.empty() ? hbin : hbin + ";" + path;
+            setenv("PATH", path.c_str(), 1);
+        }
+    }
+    return;
+#else
     const char* cur = getenv("PATH");
     std::string path = cur ? cur : "";
     // Split existing PATH into a set for dedup.
@@ -394,20 +516,27 @@ static void ensureStandardPath() {
     }
     if (!prefix.empty()) path = path.empty() ? prefix : prefix + ":" + path;
     setenv("PATH", path.c_str(), 1);
+#endif
 }
 
 // Import every environment variable into the shell's own variable namespace,
 // so `$PATH`, `$HOME`, `$USER`, `$TERM` etc. expand correctly (bash does this
 // at startup). Without it ark's `$VAR` -- which reads state.vars -- can't see
 // anything the environment handed us, even though child processes inherit it.
+#ifndef _WIN32
 extern char** environ;
+#endif
 static void importEnvironment(ShellState& state) {
     for (char** e = environ; *e; e++) {
         std::string kv = *e;
         size_t eq = kv.find('=');
         if (eq == std::string::npos) continue;
-        state.vars[kv.substr(0, eq)] = kv.substr(eq + 1);
+        std::string k = kv.substr(0, eq);
+        state.vars[k] = kv.substr(eq + 1);
+        state.exportedVars.insert(k);
     }
+    syncTiedScalarToArray("PATH", state);
+    syncTiedScalarToArray("FPATH", state);
 }
 
 // `ark --setup` (alias `--init`): provision ~/.config/ark non-interactively, for
@@ -442,6 +571,7 @@ static int setupConfigDir() {
 }
 
 int main(int argc, char** argv) {
+    platform::initTerminal();
     ShellState state;
     JobTable jobTable;
     state.jobs = &jobTable;
@@ -455,19 +585,6 @@ int main(int argc, char** argv) {
     });
     ensureStandardPath();      // brew / /usr/local/bin tools resolve even under a bare login PATH
 
-    // `arky` is this same binary under a different name (install drops a symlink).
-    // Launched that way it IS the editor -- no shell, no prompt -- so `arky file.c`
-    // from bash/zsh works exactly like any other editor on the system.
-    {
-        const char* base = argv[0] ? strrchr(argv[0], '/') : nullptr;
-        base = base ? base + 1 : (argv[0] ? argv[0] : "");
-        if (std::string(base) == "arky") {
-            importEnvironment(state);
-            std::vector<std::string> a{"arky"};
-            for (int i = 1; i < argc; i++) a.push_back(argv[i]);
-            return arkPyMain(a, state);
-        }
-    }
     // Stop ark's command-not-found brew lookups (brew which-formula / formulae)
     // from kicking off Homebrew's auto-update -- that spawns a git/curl/ruby storm
     // that showed up as "running a ton of stuff" on an unknown command. Only set
@@ -475,6 +592,28 @@ int main(int argc, char** argv) {
     // auto-updates for them if they've explicitly opted in.
     setenv("HOMEBREW_NO_AUTO_UPDATE", "1", 0);
     importEnvironment(state);  // $PATH/$HOME/$USER/... visible to ark's own expansion
+    {
+        std::string selfExe = platform::currentExecutablePath();
+        if (selfExe.empty() && argc > 0 && argv[0]) selfExe = argv[0];
+        if (!selfExe.empty()) {
+            state.vars["ARK_EXE"] = selfExe;
+            state.vars.erase("BASH"); // let $BASH resolve to THIS running ark binary
+            bool overwriteShell = !state.vars.count("SHELL") || state.vars["SHELL"].empty();
+#ifdef _WIN32
+            if (!overwriteShell) {
+                std::string cur = state.vars["SHELL"];
+                for (char& c : cur) c = (char)std::tolower((unsigned char)c);
+                if (cur.find("cmd.exe") != std::string::npos || cur.find("powershell") != std::string::npos)
+                    overwriteShell = true;
+            }
+#endif
+            if (overwriteShell) {
+                state.vars["SHELL"] = selfExe;
+                state.exportedVars.insert("SHELL");
+                setenv("SHELL", selfExe.c_str(), 1);
+            }
+        }
+    }
 
     // An automation/CI driver (a headless AI-CLI runner, a CI job) allocates a
     // PTY, so ark can't tell it apart from a human at a terminal by isatty()
@@ -505,34 +644,40 @@ int main(int argc, char** argv) {
     // explicit choice in the environment or config still wins over this.
     if (const char* te = getenv("TERMINAL_EMULATOR");
         te && std::string(te).find("JetBrains") != std::string::npos) {
-        if (!getenv("ARK_NO_DSR"))  setenv("ARK_NO_DSR", "1", 1);   // no cursor queries
-        if (!getenv("ARK_CHROME"))  setenv("ARK_CHROME", "0", 1);   // no pinned bars
-        if (!getenv("ARK_OVERLAY")) setenv("ARK_OVERLAY", "0", 1);  // no alt-screen overlays
-        // Banner stays ON in JediTerm: it's a plain printf of block art + text,
-        // no DSR/scroll-region/alt-screen, so it renders cleanly here. (DSR,
-        // pinned bars and overlays are what actually break in JediTerm.)
+        if (!getenv("ARK_NO_DSR"))     setenv("ARK_NO_DSR", "1", 1);   // no cursor queries
+        if (!getenv("ARK_CHROME"))     setenv("ARK_CHROME", "0", 1);   // no pinned bars
+        if (!getenv("ARK_SCROLLBACK")) setenv("ARK_SCROLLBACK", "0", 1); // no mouse/DECSTBM hijack
+        if (!getenv("ARK_OVERLAY"))    setenv("ARK_OVERLAY", "0", 1);  // no alt-screen overlays
     }
 
-    // Default-terminal mode: make ark look like a stock bash shell -- strip the
-    // pinned bars, the startup banner, and the fish-style visual extras, leaving
-    // just a plain user@host:cwd$ prompt (see buildPrompt). Off by default; a
-    // master switch that forces the relevant toggles off (individual ARK_* vars
-    // can still be re-enabled after it in ark.config if you want a hybrid).
-    if (const char* v = getenv("ARK_DEFAULT_TERMINAL"); v && std::string(v) == "1") {
-        setenv("ARK_CHROME", "0", 1);
-        setenv("ARK_BANNER", "0", 1);
-        setenv("ARK_GHOST_TEXT", "0", 1);
-        setenv("ARK_SYNTAX_HIGHLIGHT", "0", 1);
-        setenv("ARK_VALIDATE", "0", 1);
-    }
+    auto applyDefaultTerminalDefaults = []() {
+        if (const char* v = getenv("ARK_DEFAULT_TERMINAL"); v && std::string(v) == "1") {
+            setenv("ARK_CHROME", "0", 1);
+            setenv("ARK_BANNER", "0", 1);
+            setenv("ARK_GHOST_TEXT", "0", 1);
+            setenv("ARK_SYNTAX_HIGHLIGHT", "0", 1);
+            setenv("ARK_VALIDATE", "0", 1);
+        }
+    };
 
     // $(...) runs through ark's OWN lexer/parser/exec (captureCommandOutput
     // forks and recurses, never shelling out to /bin/sh) -- ark is meant to
     // be fully independent, not a wrapper around bash/zsh. Needed in both
     // interactive and non-interactive mode, since command substitution can
     // appear in scripts too.
-    setCaptureHook([&state](const std::string& cmd) { return captureCommandOutput(cmd, state); });
+    setCaptureHook(CaptureHook([](const std::string& cmd, const ShellState& curState, ShellState* mutState) {
+        if (mutState) return captureCommandOutput(cmd, *mutState);
+        ShellState copy = curState;
+        return captureCommandOutput(cmd, copy);
+    }));
 
+    // Start with a clean signal mask so we never inherit SIGCHLD blocked from a parent.
+#ifndef _WIN32
+    {
+        sigset_t emptyMask;
+        sigemptyset(&emptyMask);
+        sigprocmask(SIG_SETMASK, &emptyMask, nullptr);
+    }
     installSigchldHandler();
     // A background job's own process group must not be stopped just because
     // it tries terminal I/O -- POSIX delivers SIGTTOU/SIGTTIN to whichever
@@ -543,6 +688,7 @@ int main(int argc, char** argv) {
     // inherited-then-reset-on-exec) disposition.
     signal(SIGTTOU, SIG_IGN);
     signal(SIGTTIN, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
     // Real shells never die from a stray Ctrl-C reaching their OWN process --
     // only the foreground JOB (a different process group) does, via normal
     // job-control signal targeting. Ctrl-C is handled explicitly as a byte
@@ -560,6 +706,7 @@ int main(int argc, char** argv) {
     // would suspend ark itself instead of nothing happening, which is what
     // real shells do when there's no foreground job to suspend.
     signal(SIGTSTP, SIG_IGN);
+#endif
 
     char buf[PATH_MAX];
     if (::getcwd(buf, sizeof(buf))) state.cwd = buf;
@@ -579,14 +726,29 @@ int main(int argc, char** argv) {
     // Without this, `-lc` matched neither the "-l" nor the "-c" check, fell to
     // the script-file branch (rejected: starts with '-'), and the command string
     // was silently never run -- `ark -lc "cmd"` produced no output at all.
+    // Expand single-dash letter clusters ONLY in leading shell options (stop at
+    // `-c`, `--`, or the first non-option script filename) so script arguments
+    // like `ark script.sh -abc` or `ark -c 'echo "$1"' _ -foo` are never split.
     std::vector<std::string> expandedArgs;
-    for (int k = 0; k < argc; k++) {
+    expandedArgs.push_back(argc > 0 ? argv[0] : "ark");
+    bool stopFlagExpand = false;
+    for (int k = 1; k < argc; k++) {
         std::string a = argv[k];
-        bool cluster = k >= 1 && a.size() > 2 && a[0] == '-' && a[1] != '-';
+        if (stopFlagExpand) { expandedArgs.push_back(a); continue; }
+        if (a == "--") { stopFlagExpand = true; expandedArgs.push_back(a); continue; }
+        if (a == "-c") { stopFlagExpand = true; expandedArgs.push_back(a); continue; }
+        if (a.empty() || a[0] != '-') { stopFlagExpand = true; expandedArgs.push_back(a); continue; }
+        bool cluster = a.size() > 2 && a[1] != '-';
         for (size_t j = 1; cluster && j < a.size(); j++)
             if (!std::isalpha((unsigned char)a[j])) cluster = false;
-        if (cluster) { for (size_t j = 1; j < a.size(); j++) expandedArgs.push_back(std::string("-") + a[j]); }
-        else expandedArgs.push_back(a);
+        if (cluster) {
+            for (size_t j = 1; j < a.size(); j++) {
+                expandedArgs.push_back(std::string("-") + a[j]);
+                if (a[j] == 'c') stopFlagExpand = true;
+            }
+        } else {
+            expandedArgs.push_back(a);
+        }
     }
     std::vector<char*> expandedArgv;
     for (auto& s : expandedArgs) expandedArgv.push_back(const_cast<char*>(s.c_str()));
@@ -594,126 +756,238 @@ int main(int argc, char** argv) {
     argv = expandedArgv.data();
     argc = (int)expandedArgs.size();
 
+    // Parse all leading shell options in a single loop so `-l`, `-i`, `-v`, `-h`,
+    // `--norc`, `--noprofile`, `-n`, `-e`, `-u`, `-x`, `-f`, `--setup`, and
+    // `--<setting>=<val>` work in any order before `-c` or script.
     int ai = 1;
-    // `-l`/`--login` and `-i`/`--interactive` are accepted and ignored in ANY
-    // order (a loop, so `-il` == `-li` == `-l -i`). ark's config sourcing already
-    // covers login setup, and ark is interactive whenever stdin is a TTY, so both
-    // are no-ops -- but they MUST be consumed, or they fall through to the
-    // "script file" branch below as an unhandled arg (IntelliJ's terminal launches
-    // its shell with -i; that was the original bug this consumption fixed).
+    bool cliNoRc = false;
+    bool cliInteractive = false;
+    bool cliNoExec = false;
+    if (argc > 0 && argv[0] && argv[0][0] == '-') state.isLoginShell = true;
+    std::vector<std::pair<std::string, std::string>> cliOverrides;
     while (ai < argc) {
         std::string f = argv[ai];
-        if (f == "-l" || f == "--login" || f == "-i" || f == "--interactive") { ai++; continue; }
-        break;
-    }
-
-    // `ark --version` / `-v`: print the version and exit.
-    if (ai < argc && (std::string(argv[ai]) == "--version" || std::string(argv[ai]) == "-v")) {
-        std::cout << "ark " ARK_VERSION "\n";
-        return 0;
-    }
-
-    // `ark --help` / `-h`: usage summary and exit.
-    if (ai < argc && (std::string(argv[ai]) == "--help" || std::string(argv[ai]) == "-h")) {
-        std::cout <<
-            "ark " ARK_VERSION " -- an interactive shell blending bash, zsh, fish & nushell ideas\n\n"
-            "Usage:\n"
-            "  ark [options]                 start an interactive shell\n"
-            "  ark -c \"commands\" [name arg…] run the string, then exit\n"
-            "  ark [-] script [arg…]         run a script file\n\n"
-            "Options:\n"
-            "  -c <string>        run <string> as commands and exit\n"
-            "  -l, --login        login shell (accepted; config sourcing covers setup)\n"
-            "  -i, --interactive  interactive (no-op; ark is interactive on a TTY)\n"
-            "  -v, --version      print version and exit\n"
-            "  -h, --help         show this help and exit\n"
-            "  --setup, --init    create ~/.config/ark and exit\n"
-            "  --<setting>=<val>  set any ARK_ setting for this run, e.g.\n"
-            "                       --chrome=0        (= ARK_CHROME=0, no pinned bars)\n"
-            "                       --scrollback=0    --banner=0    --scroll-step=1\n\n"
-            "Config: ~/.config/ark/ark.config  (run `ark-settings` inside ark to edit)\n"
-            "More:   every knob is an ARK_* env var; the config file lists them all.\n";
-        return 0;
-    }
-
-    // `--<name>=<value>` flags map to the ARK_<NAME> env setting for THIS run
-    // (dashes -> underscores, upper-cased): `--chrome=0` == `ARK_CHROME=0`,
-    // `--scroll-step=1` == `ARK_SCROLL_STEP=1`, etc. Only recognised settings are
-    // accepted; anything else is a clear error rather than a silent no-op.
-    while (ai < argc) {
-        std::string a = argv[ai];
-        if (a.rfind("--", 0) != 0 || a.find('=') == std::string::npos) break;
-        std::string body = a.substr(2);
-        size_t eq = body.find('=');
-        std::string env = "ARK_";
-        for (char ch : body.substr(0, eq)) env += (ch == '-') ? '_' : (char)std::toupper((unsigned char)ch);
-        bool known = false;
-        for (const auto& k : arkcfg::knownSettings()) if (k == env) { known = true; break; }
-        if (!known) {
-            // WARN but do NOT abort -- ark is often a login shell, and a typo in
-            // the terminal's launch command must never leave the user with no
-            // shell at all. Skip the bad flag and keep starting.
-            std::cerr << "ark: ignoring unknown flag '" << a << "' (no setting " << env
-                      << ") -- see `ark --help`\n";
+        if (f == "-l" || f == "--login") { state.isLoginShell = true; ai++; continue; }
+        if (f == "-i" || f == "--interactive") { cliInteractive = true; state.inInteractive = true; state.optHistory = true; ai++; continue; }
+        if (f == "--norc" || f == "--noprofile" || f == "--no-rc" || f == "--no-profile") { cliNoRc = true; ai++; continue; }
+        if (f == "--posix") { state.optPosix = true; ai++; continue; }
+        if (f == "-e") { state.errexit = true; ai++; continue; }
+        if (f == "-u") { state.nounset = true; ai++; continue; }
+        if (f == "-x") { state.xtrace = true; ai++; continue; }
+        if (f == "-f") { state.optNoglob = true; ai++; continue; }
+        if (f == "-n") { cliNoExec = true; ai++; continue; }
+        if (f == "-s") { ai++; continue; }
+        if ((f == "-o" || f == "+o") && ai + 1 < argc) {
+            bool en = (f == "-o");
+            std::string opt = argv[ai + 1];
+            if (opt == "pipefail") state.pipefail = en;
+            else if (opt == "errexit") state.errexit = en;
+            else if (opt == "nounset") state.nounset = en;
+            else if (opt == "xtrace") state.xtrace = en;
+            else if (opt == "noglob") state.optNoglob = en;
+            else if (opt == "noclobber") state.optNoclobber = en;
+            else if (opt == "allexport") state.optAllexport = en;
+            else if (opt == "posix") state.optPosix = en;
+            else state.shellOpts[opt] = en;
+            ai += 2;
+            continue;
+        }
+        if (f == "--version" || f == "-v") {
+            std::cout << "ark " ARK_VERSION "\n";
+            return 0;
+        }
+        if (f == "--help" || f == "-h") {
+            std::cout <<
+                "ark " ARK_VERSION " -- an interactive shell blending bash, zsh, fish & nushell ideas\n\n"
+                "Usage:\n"
+                "  ark [options]                 start an interactive shell\n"
+                "  ark -c \"commands\" [name arg…] run the string, then exit\n"
+                "  ark [-] script [arg…]         run a script file\n\n"
+                "Options:\n"
+                "  -c <string>        run <string> as commands and exit\n"
+                "  -l, --login        login shell (accepted; config sourcing covers setup)\n"
+                "  -i, --interactive  interactive (no-op; ark is interactive on a TTY)\n"
+                "  -v, --version      print version and exit\n"
+                "  -h, --help         show this help and exit\n"
+                "  --setup, --init    create ~/.config/ark and exit\n"
+                "  --<setting>=<val>  set any ARK_ setting for this run, e.g.\n"
+                "                       --full-custom=1   (ditch Ark HUD/chrome/prompt; use your config)\n"
+                "                       --custom-config=~/.zshrc   (boot from custom config file)\n"
+                "                       --chrome=0        (= ARK_CHROME=0, no pinned bars)\n"
+                "                       --compat=bash,zsh,fish,pwsh   --compat-pwsh=0\n"
+                "                       --syntax-bash=1|auto|0        --syntax-zsh=1|auto|0\n"
+                "                       --syntax-fish=1|auto|0        --syntax-pwsh=1|auto|0\n"
+                "                       --completions-dir=~/my-comp   --completion-dirs=d1:d2\n"
+                "                       --scrollback=0    --banner=0    --scroll-step=1\n\n"
+                "Plugins: `ark-plugin list|load|install|bridge|compat`  (Bash, Zsh, Fish, PowerShell, Ark, JSON-RPC)\n"
+                "Completions: `ark-completions dirs|list|which|set-dir|add-dir|external|sync`\n"
+                "Config:  ~/.config/ark/ark.config  (run `ark-settings` inside ark to edit)\n"
+                "More:    every knob is an ARK_* env var; the config file lists them all.\n";
+            return 0;
+        }
+        if (f == "--setup" || f == "--init") return setupConfigDir();
+        if (f == "--") { ai++; break; }
+        if (f.rfind("--", 0) == 0 && f.find('=') != std::string::npos) {
+            std::string body = f.substr(2);
+            size_t eq = body.find('=');
+            std::string env = "ARK_";
+            for (char ch : body.substr(0, eq)) env += (ch == '-') ? '_' : (char)std::toupper((unsigned char)ch);
+            bool known = false;
+            for (const auto& k : arkcfg::knownSettings()) if (k == env) { known = true; break; }
+            if (!known) {
+                std::cerr << "ark: ignoring unknown flag '" << f << "' (no setting " << env
+                          << ") -- see `ark --help`\n";
+                ai++;
+                continue;
+            }
+            std::string val = body.substr(eq + 1);
+            setenv(env.c_str(), val.c_str(), 1);
+            state.vars[env] = val;
+            cliOverrides.emplace_back(env, val);
             ai++;
             continue;
         }
-        setenv(env.c_str(), body.substr(eq + 1).c_str(), 1);
-        ai++;
+        break;
     }
+    auto reapplyCliOverrides = [&]() {
+        for (const auto& kv : cliOverrides) {
+            setenv(kv.first.c_str(), kv.second.c_str(), 1);
+            state.vars[kv.first] = kv.second;
+        }
+    };
+    applyDefaultTerminalDefaults();
 
-    // `ark --setup` / `ark --init`: provision ~/.config/ark and exit (install scripts).
-    if (ai < argc && (std::string(argv[ai]) == "--setup" || std::string(argv[ai]) == "--init"))
-        return setupConfigDir();
+    auto applySyntaxToggles = [](ShellState& st) {
+        auto zm = arkcompat::syntaxZshMode();
+        auto bm = arkcompat::syntaxBashMode();
+        if (zm == arkcompat::SyntaxMode::Always) {
+            st.zshIndexMode = true;
+            st.shellOpts["ksharrays"] = false;
+        } else if (bm == arkcompat::SyntaxMode::Always) {
+            st.zshIndexMode = false;
+            st.shellOpts["ksharrays"] = true;
+            st.shellOpts["extglob"] = true;
+        }
+    };
+    auto shouldRunAsFish = [](const std::string& src) -> bool {
+        auto fm = arkcompat::syntaxFishMode();
+        if (fm == arkcompat::SyntaxMode::Off) return false;
+        if (fm == arkcompat::SyntaxMode::Always) return true;
+        return arkfish::looksLikeFishSyntax(src);
+    };
 
     if (ai < argc && std::string(argv[ai]) == "-c") {
         if (ai + 1 >= argc) { std::cerr << "ark: -c: option requires an argument\n"; return 2; }
         std::string cmd = argv[ai + 1];
+        state.bashExecString = cmd;
         // Per POSIX, args after the command string are $0, $1, $2...
         std::vector<std::string> params;
         for (int k = ai + 2; k < argc; k++) params.push_back(argv[k]);
-        if (!params.empty()) state.argStack.push_back(std::vector<std::string>(params.begin() + 1, params.end()));
-        // `ark -c` sources the user config first, so aliases/functions/exports
-        // the command relies on are live -- unlike bash's `-c`, but matching the
-        // user's setup where ark.config defines the working environment. Only its
-        // aliases/exports/functions take effect (no interactive chrome runs on
-        // this path, so banner/chrome toggles are inert). A missing config is a
-        // silent no-op -- we probe for it rather than letting sourceConfig create
-        // the default template as a surprise side effect of a one-shot command.
-        std::vector<std::unique_ptr<Node>> cfgRoots;
-        if (const char* h = getenv("HOME")) {
-            std::string cfgPath = std::string(h) + "/.config/ark/ark.config";
-            std::ifstream probe(cfgPath);
-            if (probe.good()) { probe.close(); sourceConfig(cfgPath, state, cfgRoots); }
+        if (!params.empty()) {
+            state.scriptName = params[0];
+            state.argStack.push_back(std::vector<std::string>(params.begin() + 1, params.end()));
         }
-        return execSource(cmd, state);
+        if (cliNoExec) {
+            try {
+                Lexer lex(cmd);
+                Parser parser(lex.tokenize(), cmd);
+                (void)parser.parse();
+                return 0;
+            } catch (const ParseError& e) {
+                printParseError(cmd, e);
+                return 2;
+            }
+        }
+        // `ark -c` sources the user config first (unless `--norc` / `--noprofile`
+        // is set — critical so sub-invocations like
+        // `"$BASH" --noprofile --norc -i -c 'builtin bind -m emacs -p'` do NOT
+        // recursively re-source `ARK_CUSTOM_CONFIG`!).
+        std::vector<std::unique_ptr<Node>> cfgRoots;
+        if (!cliNoRc) {
+            auto preCustomCfgs = arkcompat::customConfigPaths();
+            if (!preCustomCfgs.empty()) {
+                for (const auto& cf : preCustomCfgs) sourceCustomConfigFile(cf, state, cfgRoots);
+            } else if (const char* h = getenv("HOME")) {
+                std::string cfgPath = std::string(h) + "/.config/ark/ark.config";
+                std::ifstream probe(cfgPath);
+                if (probe.good()) { probe.close(); sourceConfig(cfgPath, state, cfgRoots); }
+                for (const auto& cf : arkcompat::customConfigPaths()) sourceCustomConfigFile(cf, state, cfgRoots);
+            }
+        }
+        reapplyCliOverrides();
+        applyFullCustomDefaults(state);
+        applySyntaxToggles(state);
+        if (cliInteractive) { state.inInteractive = true; state.optHistory = true; }
+        int rc = 0;
+        if (arkpwsh::shouldRunAsPwsh(cmd, state)) {
+            rc = arkpwsh::execPwshSource(cmd, state);
+        } else if (shouldRunAsFish(cmd)) {
+            rc = arkfish::execFishSource(cmd, state.scriptName, state);
+        } else {
+            rc = execSource(cmd, state);
+        }
+        arkhooks::runExit(state);
+        return rc;
     }
     if (ai < argc && argv[ai][0] != '-') {
-        // Script file: `ark script.sh [args...]`.
-        std::ifstream sf(argv[ai]);
-        if (!sf.is_open()) { std::cerr << "ark: " << argv[ai] << ": cannot open\n"; return 127; }
+        // Script file: `ark script.sh [args...]` (supports .fish and .ps1 files natively too!).
+        std::string scriptPath = argv[ai];
+        std::ifstream sf(scriptPath);
+        if (!sf.is_open()) { std::cerr << "ark: " << scriptPath << ": cannot open\n"; return 127; }
         std::string src((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+        if (cliNoExec) {
+            try {
+                Lexer lex(src);
+                Parser parser(lex.tokenize(), src);
+                (void)parser.parse();
+                return 0;
+            } catch (const ParseError& e) {
+                printParseError(src, e);
+                return 2;
+            }
+        }
         std::vector<std::string> params;
         for (int k = ai + 1; k < argc; k++) params.push_back(argv[k]); // $1..
         state.argStack.push_back(params);
-        return execSource(src, state);
+        state.scriptName = scriptPath;
+        applySyntaxToggles(state);
+        bool isFish = scriptPath.size() >= 5 && scriptPath.compare(scriptPath.size() - 5, 5, ".fish") == 0;
+        bool isPs1 = scriptPath.size() >= 4 &&
+                     (scriptPath.compare(scriptPath.size() - 4, 4, ".ps1") == 0 ||
+                      scriptPath.compare(scriptPath.size() - 4, 4, ".PS1") == 0);
+        int rc = 0;
+        if (isPs1 && arkcompat::pwshEnabled()) {
+            rc = arkpwsh::execPwshSource(src, state, scriptPath, params);
+        } else if ((isFish && arkcompat::fishEnabled()) || arkcompat::syntaxFishMode() == arkcompat::SyntaxMode::Always) {
+            rc = arkfish::execFishSource(src, scriptPath, state);
+        } else {
+            rc = execSource(src, state);
+        }
+        arkhooks::runExit(state);
+        return rc;
     }
 
     if (!isatty(STDIN_FILENO)) {
-        // Non-interactive (piped script): read the whole input as one
-        // program. Control flow (if/while/for/case) is inherently
-        // multi-line, and parsing a single line like "while cond ; do" in
-        // isolation always fails (no matching 'done' on that line yet).
+        applySyntaxToggles(state);
         std::string source((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
+        if (arkpwsh::shouldRunAsPwsh(source, state)) {
+            int rc = arkpwsh::execPwshSource(source, state);
+            arkhooks::runExit(state);
+            return rc;
+        }
+        if (arkcompat::syntaxFishMode() == arkcompat::SyntaxMode::Always) {
+            int rc = arkfish::execFishSource(source, "stdin", state);
+            arkhooks::runExit(state);
+            return rc;
+        }
         try {
             Lexer lex(source);
-            Parser parser(lex.tokenize());
+            Parser parser(lex.tokenize(), source);
             auto ast = parser.parse();
-            return execNode(ast.get(), state);
+            int rc = execNode(ast.get(), state);
+            arkhooks::runExit(state);
+            return rc;
         } catch (const ParseError& e) {
-            // A genuine syntax error (not "ran out of input") in a script
-            // is fatal with a clean nonzero exit -- there's no continuation
-            // prompt to fall back to outside interactive mode.
             printParseError(source, e);
             return 1;
         } catch (const std::exception& e) {
@@ -721,6 +995,8 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    state.inInteractive = true;
+    state.optHistory = true;
 
     // Interactive: read one line at a time via the raw-termios line editor,
     // with history recall. A multi-line construct (if/while/for/case/
@@ -736,86 +1012,57 @@ int main(int argc, char** argv) {
     History history;
     state.history = &history;   // for the `history` builtin
     state.histPath = histPath;
+    if (!state.vars.count("HISTFILE") && !getenv("HISTFILE"))
+        state.vars["HISTFILE"] = histPath;
 
     auto sessionStart = std::chrono::steady_clock::now();
     auto sessionSeconds = [&]() {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - sessionStart).count();
     };
+    auto chromeIsEnabled = []() -> bool {
+        if (arkcompat::fullCustomEnabled()) return false;
+        const char* c = getenv("ARK_CHROME");
+        return !(c && std::string(c) == "0");
+    };
     auto doReassertChrome = [&]() {
-        // RawMode here (not just inside readLine()) closes a real race: this
-        // runs at startup and right before/after each foreground command --
-        // all outside readLine()'s own raw-mode scope, i.e. while the
-        // terminal is still in cooked+echo mode. If the user types during
-        // that window, the kernel's own echo of those keystrokes can
-        // interleave with our chrome escape sequences on the same output
-        // stream, landing characters wherever the cursor happens to be
-        // mid-repaint (e.g. row 1, on top of the cwd bar, right after
-        // DECSTBM's cursor-reset side effect and before paintChrome/DECRC
-        // finish). Suppressing echo for the duration of the repaint means
-        // any keystrokes typed during it get buffered by the tty driver
-        // instead of echoed, so they're just delivered (silently) to the
-        // next readLine() call as normal.
+        if (!chromeIsEnabled()) return;
         RawMode guard;
         reassertChrome(state.cwd, findGitBranch(state.cwd), sessionSeconds(), getHwStats());
     };
-    // Startup-only variant: unconditionally places the cursor at (row 2,
-    // col 1) instead of trying to restore a prior position -- there isn't
-    // one worth protecting yet (whatever the parent shell left is
-    // irrelevant). See chrome.h's CursorPolicy for why this ISN'T used
-    // anywhere else: an earlier attempt used this same unconditional reseed
-    // after every foreground command too, which fixed `clear` leaving the
-    // cursor on the pinned bar but broke normal multi-line output -- each
-    // new prompt got yanked back to row 2 instead of continuing wherever
-    // the command's own output left off, which looked like text printing
-    // upward instead of down.
     auto doReassertChromeStartup = [&]() {
+        if (!chromeIsEnabled()) return;
         RawMode guard;
         reassertChrome(state.cwd, findGitBranch(state.cwd), sessionSeconds(), getHwStats(),
                         CursorPolicy::ForceReseed);
     };
-    // After-a-command variant: restores to the TRUE prior position like
-    // doReassertChrome does, then verifies it via a cursor-position query
-    // and corrects to (row 2, col 1) ONLY if that position is actually
-    // outside the scroll region. Most commands leave the cursor somewhere
-    // valid (preserving it is correct, letting output continue to scroll
-    // normally); `clear`-family commands reset it to (1,1) via their own
-    // \x1b[H, which plain preservation would otherwise hand straight to the
-    // next prompt draw.
     auto doReassertChromeAfterCommand = [&]() {
-        RawMode guard;
-        // A child that enabled mouse reporting and then died abnormally (signal,
-        // SIGKILL, its volume yanked) never restored it -- see chrome.h. Clear it
-        // before we take input again, or every mouse move becomes typed garbage.
-        // ...but when the session mux is on, it OWNS mouse reporting (the wheel
-        // drives scroll-back), so re-assert it instead of clearing it.
-        if (scrollback::enabled()) scrollback::init(); else disableMouseReporting();
-        // The command just run may have changed the branch (checkout/cd) -- this is
-        // the ONE place the git-branch cache is refreshed; idle repaints reuse it.
+        // Always refresh the git branch cache so vcs_info / prompts stay current.
         invalidateGitBranchCache();
+        // Restore cursor visibility (?25h), VT processing, clean input flags,
+        // and clear stuck progress/win32-input modes after any foreground child.
+        platform::restoreTerminal();
+        if (!chromeIsEnabled()) {
+            if (isatty(STDOUT_FILENO)) disableMouseReporting();
+            return;
+        }
+        RawMode guard;
+        if (scrollback::enabled()) scrollback::init(); else disableMouseReporting();
         reassertChrome(state.cwd, findGitBranch(state.cwd), sessionSeconds(), getHwStats(),
                         CursorPolicy::VerifyAndCorrect);
+        if (chromeConsumeResizeRepaint() && scrollback::enabled()) {
+            scrollback::onResize();
+        }
     };
-
-    // SIGWINCH (terminal resize) is handled inside installIdleTicker() now --
-    // it sets the same flag readLine()'s idle tick uses and is installed
-    // WITHOUT SA_RESTART, so a resize interrupts the blocking read() and gets
-    // repainted on the very next loop iteration (no 1s lag). reassertChrome()
-    // itself detects the geometry change and does the full-clear repaint, so
-    // no separate resize flag is needed at this level; a resize that lands
-    // mid-command is picked up by doReassertChromeAfterCommand() at the next
-    // command boundary.
-
-    // installIdleTicker() arms a 1-second repeating SIGALRM so the pinned
-    // bar keeps ticking live even during a fast typing burst or a terminal
-    // paste -- see edit.cpp for why a select()-timeout-based approach alone
-    // isn't enough (it only fires in GAPS between keystrokes, so continuous
-    // input starves it indefinitely).
-    installIdleTicker();
 
     // Clear the screen when switching OUT of ark (Ctrl-D, `exit`, or return).
     // Registered only on the interactive path so a `-c`/script run never wipes
-    // its own output. Toggle off with ARK_CLEAR_ON_EXIT=0.
+    // its own output. Guarded by g_rootShellPid so forked subshells (`( exit )`)
+    // never fire the parent shell's screen-clear on exit!
+    static pid_t g_rootShellPid = 0;
+    g_rootShellPid = getpid();
     atexit([] {
+        if (getpid() != g_rootShellPid) return;
+        if (arkcompat::fullCustomEnabled()) return;
         if (getenv("ARK_CLEAR_ON_EXIT") && std::string(getenv("ARK_CLEAR_ON_EXIT")) == "0") return;
         if (isatty(STDOUT_FILENO)) {
             const char* s = "\x1b[3J\x1b[2J\x1b[H";
@@ -823,58 +1070,83 @@ int main(int argc, char** argv) {
         }
     });
 
-    {
-        // One guard around the entire startup sequence -- not just the
-        // chrome repaint -- since mkdir/history-load/getHwStats all run
-        // before the terminal is ever put in raw mode otherwise. A keystroke
-        // typed anywhere in that window would previously get echoed by the
-        // kernel in cooked mode, potentially interleaving with our own
-        // escape-sequence writes (e.g. landing on row 1 mid-repaint).
-        RawMode startupGuard;
-        printf("\x1b[?2004l"); // defensively disable bracketed paste -- ark's
-                                // line editor doesn't understand \x1b[200~/
-                                // \x1b[201~ markers, and a parent shell may
-                                // have left the terminal mode enabled
-        // An assh session (ARK_REMOTE) stays fully ephemeral: don't create
-        // ~/.config/ark or read/write a history file on the remote host.
-        if (!getenv("ARK_REMOTE")) {
-            mkdirRecursive(histDir);
+    // Apply early full-custom defaults if set via CLI/env before sourcing config,
+    // clearing any inherited Ark UI/editor vars from a parent shell first.
+    applyFullCustomDefaults(state, /*resetSoft=*/true);
+
+    if (!getenv("ARK_REMOTE")) {
+        mkdirRecursive(histDir);
+        history.load(histPath);
+    }
+
+    std::vector<std::unique_ptr<Node>> astRoots;
+
+    // Source user config FIRST — BEFORE ever touching chrome, DECSTBM, scrollback,
+    // or screen clearing — so `ARK_FULL_CUSTOM=1` or `ARK_CHROME=0` inside ark.config
+    // prevents chrome from EVER painting or setting a scroll region even once!
+    if (!cliNoRc) {
+        auto preCustomCfgs = arkcompat::customConfigPaths();
+        if (!preCustomCfgs.empty()) {
+            for (const auto& cf : preCustomCfgs) sourceCustomConfigFile(cf, state, astRoots);
+        } else {
+            {
+                arkcfg::Report cs = arkcfg::syncConfig(histDir + "/ark.config", /*dryRun=*/false);
+                for (const std::string& w : cs.warnings)
+                    std::cerr << "ark: " << w << "\n";
+                if (cs.wrote) {
+                    std::cerr << "ark: added " << cs.added.size()
+                              << " new setting(s) to ark.config (all off; backup: "
+                              << cs.backupPath << ")\n";
+                }
+            }
+            sourceConfig(histDir + "/ark.config", state, astRoots);
+            auto postCustomCfgs = arkcompat::customConfigPaths();
+            if (!postCustomCfgs.empty()) {
+                applyFullCustomDefaults(state, /*resetSoft=*/true);
+                for (const auto& cf : postCustomCfgs) sourceCustomConfigFile(cf, state, astRoots);
+            }
+        }
+    }
+    reapplyCliOverrides();
+    applyDefaultTerminalDefaults();
+    applyFullCustomDefaults(state, /*resetSoft=*/false);
+    applySyntaxToggles(state);
+    // If the user's config (ark.config or ARK_CUSTOM_CONFIG) pointed HISTFILE
+    // at another history file (e.g. ~/.bash_history or ~/.zsh_history), honor it!
+    if (!getenv("ARK_REMOTE")) {
+        std::string cfgHist;
+        if (auto it = state.vars.find("HISTFILE"); it != state.vars.end() && !it->second.empty())
+            cfgHist = it->second;
+        else if (const char* hf = getenv("HISTFILE"); hf && *hf)
+            cfgHist = hf;
+        if (!cfgHist.empty() && cfgHist[0] == '~' && (cfgHist.size() == 1 || cfgHist[1] == '/' || cfgHist[1] == '\\'))
+            cfgHist = home + cfgHist.substr(1);
+        if (!cfgHist.empty() && cfgHist != histPath) {
+            histPath = cfgHist;
+            state.histPath = histPath;
             history.load(histPath);
         }
-        // Clear the screen when switching INTO ark so it opens on a clean
-        // slate (the atexit handler clears again when you switch back out).
-        // \x1b[3J drops scrollback too. Toggle off with ARK_CLEAR_ON_ENTER=0.
-        if (!(getenv("ARK_CLEAR_ON_ENTER") && std::string(getenv("ARK_CLEAR_ON_ENTER")) == "0"))
-            printf("\x1b[3J\x1b[2J\x1b[H");
-        doReassertChromeStartup(); // initial paint before the REPL loop starts
-        scrollback::init();               // session scrollback ring (ARK_SCROLLBACK=1)
-        if (scrollback::enabled()) installScrollbackTee();  // capture builtin output
     }
 
-    std::vector<std::unique_ptr<Node>> astRoots; // keeps FunctionDef bodies alive --
-                                                  // ONLY statements that define a
-                                                  // function get pushed here, see
-                                                  // containsFunctionDef() above
+    if (chromeIsEnabled() || scrollback::enabled()) {
+        installIdleTicker();
+    }
 
-    // Source the user config now that state/history/chrome are set up but
-    // before the first prompt -- so its aliases/exports/functions are live for
-    // the very first command typed.
-    // Bring an older config up to date BEFORE sourcing it: append any settings
-    // this build documents that the file predates, and report any setting the
-    // user actively sets that ark no longer understands. Strictly additive --
-    // aliases and functions the user wrote or edited are never rewritten.
     {
-        arkcfg::Report cs = arkcfg::syncConfig(histDir + "/ark.config", /*dryRun=*/false);
-        for (const std::string& w : cs.warnings)
-            std::cerr << "ark: " << w << "\n";
-        if (cs.wrote) {
-            std::cerr << "ark: added " << cs.added.size()
-                      << " new setting(s) to ark.config (all off; backup: "
-                      << cs.backupPath << ")\n";
+        RawMode startupGuard;
+        if (!arkcompat::fullCustomEnabled()) printf("\x1b[?2004l");
+        if (chromeIsEnabled()) {
+            if (!(getenv("ARK_CLEAR_ON_ENTER") && std::string(getenv("ARK_CLEAR_ON_ENTER")) == "0"))
+                printf("\x1b[3J\x1b[2J\x1b[H");
+            doReassertChromeStartup();
+        } else if (!arkcompat::fullCustomEnabled() &&
+                   !(getenv("ARK_CLEAR_ON_ENTER") && std::string(getenv("ARK_CLEAR_ON_ENTER")) == "0")) {
+            printf("\x1b[3J\x1b[2J\x1b[H");
         }
+        fflush(stdout);
+        scrollback::init();
+        if (scrollback::enabled()) installScrollbackTee();
     }
-
-    sourceConfig(histDir + "/ark.config", state, astRoots);
 
     // The config may have just enabled owned scrollback (`export ARK_SCROLLBACK=1`)
     // -- which wasn't in the environment when the earlier scrollback::init() ran,
@@ -888,6 +1160,9 @@ int main(int argc, char** argv) {
     // shell (and the environment) now that config has run. Primed once here;
     // re-synced at each prompt below so another window's `uvar` shows up live.
     uvar::loadInto(state.vars);
+    // Load startup drop-ins (~/.config/ark/conf.d/*) & enabled plugins
+    // (honoring ARK_COMPAT_* toggles set in ark.config).
+    arkplugins::loadStartup(state);
     // Private mode can be primed from the environment/config (ARK_PRIVATE=1).
     // An assh session (ARK_REMOTE) is always private -- nothing the guest types
     // on the remote should be written to disk there.
@@ -906,10 +1181,13 @@ int main(int argc, char** argv) {
     // tree on a worker thread so it never blocks the prompt.
     if (!(getenv("ARK_INDEX") && std::string(getenv("ARK_INDEX")) == "0")) startFileIndex();
 
-    // Warm the command-name cache (a full PATH scan with access(X_OK) per file)
-    // on a background thread so the FIRST "command not found -> did you mean?"
-    // doesn't pay that one-time cost synchronously and lag.
-    std::thread([] { (void)suggestCommand("\x01warmup\x01"); }).detach();
+    // Warm the command-name cache on a background thread using a main-thread snapshot
+    // of $PATH (never calling getenv("PATH") concurrently with main-thread setenv()).
+    {
+        const char* pEnv = getenv("PATH");
+        std::string pathSnap = pEnv ? pEnv : "";
+        std::thread([pathSnap] { warmupCommandCache(pathSnap); }).detach();
+    }
 
     std::string pending;
     bool continuing = false;
@@ -920,7 +1198,13 @@ int main(int argc, char** argv) {
     // an explicit slash-path is checked for executability directly.
     std::function<bool(const std::string&)> cmdValidator = [&state](const std::string& name) -> bool {
         if (name.empty()) return true;
-        if (state.aliases.count(name) || state.functions.count(name)) return true;
+        if (state.aliases.count(name) || state.functions.count(name) ||
+            state.autoloadFuncs.count(name) || state.abbrs.count(name)) return true;
+        if (arkcompat::pwshEnabled() &&
+            (arkpwsh::isNativeCmdlet(name) || arkpwsh::looksLikeCmdletOrDotNet(name) ||
+             arkpwsh::looksLikePwshSyntax(name) ||
+             arkcompat::syntaxPwshMode() == arkcompat::SyntaxMode::Always))
+            return true;
         if (name.find('/') != std::string::npos) {
             std::string p = name;
             if (p[0] == '~') { if (const char* h = getenv("HOME")) p = std::string(h) + p.substr(1); }
@@ -948,12 +1232,9 @@ int main(int argc, char** argv) {
             }
         }
         if (!continuing) {
-            // Cross-window live sync at each fresh prompt (cheap: a stat + a
-            // tail read only when the files actually changed). Shared Command
-            // History picks up other windows' commands; Universal Variables
-            // pick up another window's `uvar` edits.
             history.sync(histPath);
             uvar::loadInto(state.vars);
+            arkhooks::runPrecmd(state);
         }
         // Top bar (cwd + git branch). Default is PINNED (fixed at row 1, painted
         // by reassertChrome/paintChrome, not here). Only ARK_CHROME_TOP=inline
@@ -961,11 +1242,9 @@ int main(int argc, char** argv) {
         // keeps scrollback); =off and =pinned both skip the inline print.
         // ARK_CHROME=0 hides all chrome. Never printed on continuation lines.
         if (!continuing) {
-            const char* c = getenv("ARK_CHROME");
             const char* t = getenv("ARK_CHROME_TOP");
-            bool chromeOn = !(c && std::string(c) == "0");
             bool inlineTop = t && std::string(t) == "inline";
-            if (chromeOn && inlineTop) {
+            if (chromeIsEnabled() && inlineTop) {
                 // Only print the header when the cwd/branch actually CHANGED since
                 // the last prompt -- so it appears when you `cd`, not stacked above
                 // every command. Keeps scrollback readable in inline mode.
@@ -986,7 +1265,7 @@ int main(int argc, char** argv) {
         int promptRow = 0, promptCol = 0;
         long promptSeq = -1;   // scrollback ring seq of this prompt+command line
         std::string promptClock;
-        if (!continuing && arrowPromptMode() && isatty(STDOUT_FILENO)) {
+        if (!continuing && arrowPromptMode(&state) && isatty(STDOUT_FILENO)) {
             promptClock = currentClock();
             // RawMode is REQUIRED around queryCursorPos: it reads the terminal's
             // reply byte-by-byte, but in cooked mode the line discipline holds
@@ -995,10 +1274,20 @@ int main(int argc, char** argv) {
             RawMode guard;
             if (!queryCursorPos(promptRow, promptCol)) promptRow = 0;
         }
-        std::string prompt = continuing ? continuationPrompt()
+        std::string prompt = continuing ? continuationPrompt(state, home)
                                         : buildPrompt(state, home, promptClock);
-        auto got = readLine(prompt, history, doReassertChrome, cmdValidator,
-                            [&jobTable] { jobspanel::show(jobTable); });
+        std::string rprompt = !continuing ? arkprompt::buildRightPrompt(state, home) : "";
+        std::function<std::pair<std::string, std::string>()> promptRebuilder;
+        if (!continuing) {
+            promptRebuilder = [&]() {
+                return std::make_pair(buildPrompt(state, home, promptClock),
+                                      arkprompt::buildRightPrompt(state, home));
+            };
+        }
+        auto got = readLine(prompt, history,
+                            chromeIsEnabled() ? std::function<void()>(doReassertChrome) : std::function<void()>{},
+                            cmdValidator,
+                            [&jobTable] { jobspanel::show(jobTable); }, &state, rprompt, promptRebuilder);
         if (!got) break; // Ctrl-D / EOF
         // Session mux (ARK_SCROLLBACK=1): record the completed prompt+command
         // line into the scrollback ring so it survives scroll-back. Store the
@@ -1008,7 +1297,16 @@ int main(int argc, char** argv) {
         if (scrollback::enabled() && !got->empty()) {
             const char* hlOff = getenv("ARK_SYNTAX_HIGHLIGHT");
             std::string cmdShown = (hlOff && std::string(hlOff) == "0") ? *got : highlightLine(*got);
-            promptSeq = scrollback::record(prompt + cmdShown);
+            std::string fullLine = prompt + cmdShown;
+            size_t ls = 0;
+            while (ls <= fullLine.size()) {
+                size_t nl = fullLine.find('\n', ls);
+                std::string seg = (nl == std::string::npos) ? fullLine.substr(ls) : fullLine.substr(ls, nl - ls);
+                if (!seg.empty() && seg.back() == '\r') seg.pop_back();
+                promptSeq = scrollback::record(seg);
+                if (nl == std::string::npos) break;
+                ls = nl + 1;
+            }
         }
         if (!continuing) {
             if (got->empty()) continue;
@@ -1017,21 +1315,52 @@ int main(int argc, char** argv) {
             pending += "\n" + *got;
         }
 
-        Lexer lex(pending);
+        applySyntaxToggles(state);
+        bool runAsPwsh = arkpwsh::shouldRunAsPwsh(pending, state);
+        if (runAsPwsh) {
+            doReassertChrome();
+            clearLastOffer();
+            scrollback::setCapturing(true);
+            arkhooks::runPreexec(pending, state);
+            auto cmdT0 = std::chrono::steady_clock::now();
+            state.lastStatus = arkpwsh::execPwshSource(pending, state);
+            auto cmdMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - cmdT0).count();
+            state.lastCmdDurationMs = (long)cmdMs;
+            arkhooks::runPostexec(pending, state.lastStatus, (long)cmdMs, state);
+            scrollback::setCapturing(false);
+            doReassertChromeAfterCommand();
+            if (!arkPrivateMode()) history.append(histPath, pending, state.cwd);
+            pending.clear();
+            continuing = false;
+            continue;
+        }
+        std::string execSrc = pending;
+        bool runAsFish = shouldRunAsFish(pending);
+        if (runAsFish) execSrc = arkfish::transpileFishToArk(pending);
+        Lexer lex(execSrc);
         try {
-            Parser parser(lex.tokenize());
+            Parser parser(lex.tokenize(), execSrc);
             auto ast = parser.parse();
+            Node* root = ast.get();
+            if (containsFunctionDef(root)) astRoots.push_back(std::move(ast));
             doReassertChrome(); // preexec-equivalent: reassert before the
                                 // command runs -- readLine() already left
                                 // the cursor at a fresh, valid line after
                                 // Enter, so plain preserve is correct here
             clearLastOffer(); // so a PREVIOUS command's install offer can't leak
                               // into this command's failed-prompt segment
-            scrollback::setCapturing(true);   // capture builtin/std::cout output
-                                              // into the ring ONLY while the
-                                              // command runs -- never readLine's
-                                              // prompt/edit redraws
-            execNode(ast.get(), state);
+            scrollback::setCapturing(true);
+            arkhooks::runPreexec(pending, state);
+            auto cmdT0 = std::chrono::steady_clock::now();
+            bool prevFishM = state.fishMode;
+            if (runAsFish) state.fishMode = true;
+            execNode(root, state);
+            state.fishMode = prevFishM;
+            auto cmdMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - cmdT0).count();
+            state.lastCmdDurationMs = (long)cmdMs;
+            arkhooks::runPostexec(pending, state.lastStatus, (long)cmdMs, state);
             scrollback::setCapturing(false);
             // Capture the cursor RIGHT HERE, before doReassertChromeAfterCommand
             // parks it at the scroll-region bottom. This is the command's own
@@ -1043,7 +1372,7 @@ int main(int argc, char** argv) {
             int execRow = 0, execCol = 0;
             bool execRowOk = false;
             if (state.lastStatus != 0 && promptRow > 0 &&
-                (arrowPromptMode() || scrollback::enabled()) &&
+                (arrowPromptMode(&state) || scrollback::enabled()) &&
                 isatty(STDOUT_FILENO) && pending.find('\n') == std::string::npos) {
                 RawMode g;
                 execRowOk = queryCursorPos(execRow, execCol);
@@ -1073,12 +1402,8 @@ int main(int argc, char** argv) {
             if (state.lastStatus != 0 && promptRow > 0 &&
                 pending.find('\n') == std::string::npos &&
                 !(getenv("ARK_EXIT_CODE") && std::string(getenv("ARK_EXIT_CODE")) == "0")) {
-                struct winsize ws;
                 int rows = 24, cols = 80;
-                if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_col > 0) {
-                    rows = ws.ws_row;
-                    cols = ws.ws_col;
-                }
+                platform::terminalSize(rows, cols);
                 // Non-empty only when ark offered to install the missing command,
                 // in which case the manager is named ahead of the status:
                 // "16:02 Homebrew x127 ❯ vcpkg".
@@ -1126,11 +1451,6 @@ int main(int argc, char** argv) {
             // record the command tagged with the cwd it ran in (context-aware
             // autosuggestions use that). Multi-line entries stored as one line.
             if (!arkPrivateMode()) history.append(histPath, pending, state.cwd);
-            // Only keep this AST alive if a function body inside it needs
-            // to keep pointing at it -- otherwise let it free immediately
-            // (see containsFunctionDef()'s doc comment for why this matters
-            // for a long-running interactive session).
-            if (containsFunctionDef(ast.get())) astRoots.push_back(std::move(ast));
             pending.clear();
             continuing = false;
         } catch (const ParseError& e) {
@@ -1151,6 +1471,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    arkhooks::runExit(state);
     jobTable.drainSignalQueue();
     bool hasActive = false;
     for (Job* j : jobTable.all()) {

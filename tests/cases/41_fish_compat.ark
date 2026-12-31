@@ -1,0 +1,82 @@
+# Fish `set` coexisting with POSIX `set`
+set -gx FISH_VAR "hello fish"
+echo "fvar:$FISH_VAR"
+set -q FISH_VAR && echo "q_yes"
+set -q NO_SUCH_FISH_VAR || echo "q_no"
+set -g flist a b
+set -a flist c
+set -p flist z
+echo "flist:${flist[@]}"
+set -e FISH_VAR
+set -q FISH_VAR || echo "erased"
+
+# POSIX set still works untouched
+set -- p1 p2
+echo "posix_set:$1:$2"
+
+# Fish `string` builtin
+echo "len:$(string length hello)"
+echo "up:$(string upper hello)"
+echo "lo:$(string lower WORLD)"
+echo "trim:[$(string trim '  hi  ')]"
+echo "join:$(string join ',' a b c)"
+echo "split:$(string split ':' 'x:y:z' | tr '\n' '|')"
+echo "sub:$(string sub -s 2 -l 3 abcdef)"
+echo "rep:$(string replace -a foo bar 'foo-foo')"
+echo "rrep:$(string replace -ra '[0-9]+' '#' 'a12b34')"
+string match -rq '^v[0-9]+$' v42 && echo "match:ok"
+
+# Fish `math`, `contains`, `count`, `abbr`, `functions`, `fish_add_path`
+echo "math1:$(math '2 + 3 * 4')"
+echo "math2:$(math 'sqrt(16) + round(2.6)')"
+echo "math3:$(math --scale=2 '10 / 4')"
+echo "idx:$(contains -i b a b c)"
+echo "cnt:$(count x y z)"
+abbr -a gco git checkout
+abbr -q gco && echo "abbr:ok"
+abbr -e gco
+fish_add_path /tmp/ark_fake_bin
+[[ ":$PATH:" == *":/tmp/ark_fake_bin:"* ]] && echo "fap:ok"
+
+# Native `.fish` script execution (if/else if/else/end, for/end, switch/case/end, function --on-event)
+ftmp=/tmp/ark_test_41_$$.fish
+cat > "$ftmp" <<'FISH'
+set -g fish_greeting "hi_from_fish"
+if test "$fish_greeting" = "wrong"
+    echo "bad"
+else if test "$fish_greeting" = "hi_from_fish"
+    echo "fish_if:ok"
+else
+    echo "bad2"
+end
+
+for item in alpha beta
+    echo "fish_for:$item"
+end
+
+switch beta
+    case alpha
+        echo "sw:bad"
+    case beta gamma
+        echo "sw:beta_ok"
+end
+
+function greet_fish --argument-names who
+    echo "fn_fish:$who"
+end
+greet_fish world
+
+function on_fish_ev --on-event custom_fish_ev
+    echo "fish_ev:$argv[1]"
+end
+
+true
+and echo "fish_and:ok"
+false
+or echo "fish_or:ok"
+FISH
+
+source "$ftmp"
+emit custom_fish_ev fired
+functions -q greet_fish && echo "fn_q:ok"
+rm -f "$ftmp"

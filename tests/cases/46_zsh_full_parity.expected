@@ -1,0 +1,32 @@
+dyn_dup:dyn_dup_ok
+flag_b:a\*b\?\[c\]
+flag_qq:'hi '\''there'\'''
+flag_qqq:"say \"hi\""
+flag_qqqq:$'a\nb'
+diff:docker,node,python
+inter:git,rust
+excl_hit:1
+excl_skip:1
+neg_hit:1
+neg_skip:1
+hashq:1:dir1
+rematch:123:4:6:123:4:6
+desc:start	Start service;stop	Stop service;
+vals:fast	Quick mode;safe	Safe mode;
+args:-v	Verbose output;--port	Port number;
+cadd:--alpha;--beta;
+compset:foo=|bar
+mod_dt:1
+mod_no:1
+strftime:1
+print_v:hello_print_v
+print_D:~/work
+read_q_y:y
+read_q_n:n
+read_k:abc
+try_body:1
+always_err:0
+zlef_list:1
+zlef_cleared:
+disown:1
+fc:1

@@ -50,11 +50,71 @@ static void test_find_git_branch_not_a_repo() {
     assert(branch.empty());
 }
 
+static void test_chrome_display_width_and_utf8() {
+    assert(chromeDisplayWidth("hello") == 5);
+    assert(chromeDisplayWidth("\x1b[38;2;122;162;247mhello\x1b[0m") == 5);
+    // ⚡ (U+26A1) is 2 cells; Nerd Font icons & rounded caps are 1 cell
+    assert(chromeDisplayWidth("\xe2\x9a\xa1") == 2);
+    assert(chromeDisplayWidth("\xee\x82\xb6 \xef\x80\x87 a \xee\x82\xb4") == 7);
+    // Combining acute accent (U+0301) is 0 cells
+    assert(chromeDisplayWidth("e\xcc\x81") == 1);
+}
+
+static void test_chrome_bottom_bar_exact_flush_scaling() {
+    HwStats hw{};
+    hw.cpuPercent = 42.0;
+    hw.memUsedGB = 12.4;
+    hw.memTotalGB = 32.0;
+    hw.gpuPercent = 15.0;
+
+    int widths[] = {16, 24, 32, 40, 48, 55, 60, 79, 80, 81, 99, 100, 101, 120, 159, 200};
+    for (int cols : widths) {
+        ChromeBarLayout lay = chromeBottomBarLayout("alice@workstation", "12m34s", hw, false, cols);
+        assert(lay.leftWidth == chromeDisplayWidth(lay.leftAnsi));
+        assert(lay.rightWidth == chromeDisplayWidth(lay.rightAnsi));
+        assert(lay.leftWidth <= cols);
+        assert(lay.rightWidth <= cols);
+        if (!lay.rightAnsi.empty()) {
+            // Right pill must land FLUSH on column `cols` with ZERO right-edge gap!
+            assert(lay.rightCol >= 1);
+            assert(lay.rightCol + lay.rightWidth - 1 == cols);
+            if (!lay.leftAnsi.empty()) {
+                assert(lay.leftWidth < lay.rightCol); // at least 1 cell gap, zero overlap
+            }
+        }
+    }
+
+    // GPU danger banner (contains 2-cell ⚡) must also align flush on exact `cols`
+    hw.gpuPercent = 96.0;
+    for (int cols : {79, 80, 81, 100, 120}) {
+        ChromeBarLayout lay = chromeBottomBarLayout("alice@host", "5s", hw, true, cols);
+        assert(lay.rightWidth == chromeDisplayWidth(lay.rightAnsi));
+        if (!lay.rightAnsi.empty()) {
+            assert(lay.rightCol + lay.rightWidth - 1 == cols);
+            assert(lay.leftWidth < lay.rightCol);
+        }
+    }
+}
+
+static void test_chrome_top_bar_reserves_jobs_width() {
+    int reservedRight = 9; // e.g. jobs pill (8 cols) + 1 gap
+    int widths[] = {20, 30, 40, 55, 79, 80, 81, 100, 120};
+    std::string longCwd = "/Users/example/projects/very-long-workspace-name/subdir/deep";
+    for (int cols : widths) {
+        std::string bar = chromeTopBarForWidth(longCwd, "feature/responsive-chrome", cols, reservedRight);
+        int vis = chromeDisplayWidth(bar);
+        assert(vis <= cols - reservedRight);
+    }
+}
+
 int main() {
     test_hwstats_plausible_ranges();
     test_cpu_percent_uses_delta_between_calls();
     test_find_git_branch_in_real_repo();
     test_find_git_branch_from_subdirectory();
     test_find_git_branch_not_a_repo();
-    std::cout << "all chrome hwstats tests passed\n";
+    test_chrome_display_width_and_utf8();
+    test_chrome_bottom_bar_exact_flush_scaling();
+    test_chrome_top_bar_reserves_jobs_width();
+    std::cout << "all chrome hwstats + layout tests passed\n";
 }

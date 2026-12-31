@@ -1,12 +1,15 @@
 #include "jobspanel.h"
 #include "jobs.h"
 #include "input.h"
+#include "win_compat.h"
 #include <cstdio>
 #include <string>
 #include <vector>
 #include <csignal>
+#ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 namespace jobspanel {
 
@@ -70,6 +73,11 @@ void doForeground(JobTable& jobs, Job* j) {
     tcsetpgrp(STDIN_FILENO, pgid);
     int status = 0;
     bool stopped = false;
+#ifdef _WIN32
+    for (pid_t p : j->pids) {
+        waitpidRetry(p, &status, 0);
+    }
+#else
     // Reap the whole group until it stops (Ctrl-Z again) or fully exits
     // (waitpid returns -1/ECHILD once no group members remain).
     for (;;) {
@@ -78,6 +86,7 @@ void doForeground(JobTable& jobs, Job* j) {
         if (WIFSTOPPED(status)) { stopped = true; break; }
         // else a member exited/signaled: keep reaping the rest of the group
     }
+#endif
     tcsetpgrp(STDIN_FILENO, shellPgid);
     if (stopped) { if (Job* jj = jobs.find(jobId)) jj->state = Job::State::Stopped; }
     else jobs.remove(jobId);

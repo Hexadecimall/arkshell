@@ -5,7 +5,7 @@ technical from-scratch project fits. You must have an account (invite required).
 
 ## Submit as
 
-- URL: https://github.com/Eclipser9-20/Ark-shell
+- URL: https://github.com/Hexadecimall/arkshell
 - Tags: `unix`, `c` (or `cpp` if available), `release` (mark it as authored if it's your own work — Lobsters requires the "I am the author" checkbox)
 
 ## Suggested comment (Lobsters wants substance, not a pitch)

@@ -1,6 +1,6 @@
-# Getting into Homebrew core (`brew install ark-shell`, no tap)
+# Getting into Homebrew core (`brew install arkshell`, no tap)
 
-The goal: people run `brew install ark-shell` and get it from Homebrew's own
+The goal: people run `brew install arkshell` and get it from Homebrew's own
 curated repo — no `brew tap`, no "trust the dev." Here's the real path.
 
 ## The catch: notability comes first
@@ -19,7 +19,7 @@ formula has to clear their "acceptable formulae" bar, which is roughly:
 - **Open-source license** (MIT ✓) and no vendored/duplicated dependencies.
 
 So the sequence is: **launch → earn stars/forks → then submit.** Until then, the
-tap (`brew install eclipser9-20/ark-shell/ark-shell`) and the `curl | sh`
+tap (`brew install hexadecimall/arkshell/arkshell`) and the `curl | sh`
 installer are the install story, and they work today.
 
 ## While you wait: keep the tap formula bottle-able and clean
@@ -32,12 +32,12 @@ installer are the install story, and they work today.
 
 1. Read Homebrew's [Acceptable Formulae](https://docs.brew.sh/Acceptable-Formulae)
    and [Formula Cookbook](https://docs.brew.sh/Formula-Cookbook).
-2. `brew create https://github.com/Eclipser9-20/Ark-shell/archive/refs/tags/vX.Y.Z.tar.gz`
+2. `brew create https://github.com/Hexadecimall/arkshell/archive/refs/tags/vX.Y.Z.tar.gz`
    — or adapt the existing tap formula.
-3. `brew audit --new --strict --online ark-shell` until it's clean.
-4. `brew install --build-from-source ark-shell && brew test ark-shell`.
+3. `brew audit --new --strict --online arkshell` until it's clean.
+4. `brew install --build-from-source arkshell && brew test arkshell`.
 5. Open a PR to `Homebrew/homebrew-core`. CI bottles it for every platform; a
    maintainer reviews. Respond quickly to review comments.
 
-Once it lands, `brew install ark-shell` works for everyone with zero tap — and
+Once it lands, `brew install arkshell` works for everyone with zero tap — and
 that's the trust signal you're really after.

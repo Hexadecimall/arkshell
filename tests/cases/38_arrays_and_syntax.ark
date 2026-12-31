@@ -1,0 +1,95 @@
+# Indexed arrays & element-preserving expansion
+arr=(one "two words" three)
+echo "len:${#arr[@]} a0:${arr[0]} a1:${arr[1]} last:${arr[-1]}"
+arr+=(four)
+arr[1]=TWO
+echo "after:${#arr[@]}:${arr[1]}:${arr[3]}"
+echo "keys:${!arr[@]}"
+echo "slice:${arr[@]:1:2}"
+
+count_args() { echo "argc:$#|$1|$2|$3"; }
+arr2=("a b" "c d" e)
+count_args "${arr2[@]}"
+empty_arr=()
+count_args "${empty_arr[@]}"
+count_args "$@"
+
+# Associative arrays
+declare -A map=([alpha]=1 [beta]="two words")
+map[gamma]=3
+echo "map:${map[alpha]}|${map[beta]}|${map[gamma]}|len:${#map[@]}"
+echo "mkeys:${!map[@]}"
+
+# Scalar append, integer, nameref
+s=hello
+s+=" world"
+echo "append:$s"
+declare -i num=10
+num+=5
+echo "int:$num"
+target=orig
+declare -n ref=target
+echo "ref:$ref"
+ref=updated
+echo "target:$target"
+
+# Parameter expansion upgrades
+unset pvar
+echo "assign:${pvar:=created}:$pvar"
+echo "quote:${s@Q}"
+echo "upper:${s@U}"
+ptr=target
+echo "indirect:${!ptr}"
+unset a_unset
+b_val=nested_ok
+echo "nested:${a_unset:-${b_val}}"
+
+# ANSI-C quoting, here-string, &>, |&, until, case fallthrough & globs
+printf '%s\n' $'tab:\tOK'
+cat <<< "herestring $s"
+tmp=/tmp/ark_test_38_$$
+{ echo out1; echo err1 >&2; } &> "$tmp"
+cat "$tmp" | sort
+rm -f "$tmp"
+{ echo p_out; echo p_err >&2; } |& sort
+
+i=0
+until [ "$i" -ge 3 ]; do
+    printf '%d' "$i"
+    (( i++ ))
+done
+printf '\n'
+
+case "fall" in
+    f?ll) echo "c1";&
+    never) echo "c2";;&
+    f*l) echo "c3";;
+esac
+
+# Multiline pipeline after `|` & subshell-body function
+printf 'b\na\n' |
+sort |
+tr '\n' ','
+echo ""
+
+subfn() ( x=sub_only; echo "in:$x"; )
+x=outer
+subfn
+echo "out:$x"
+
+# Regex capture groups in [[ =~ ]]
+if [[ "ver-12.34" =~ ver-([0-9]+)\.([0-9]+) ]]; then
+    echo "rematch:${BASH_REMATCH[0]}|${BASH_REMATCH[1]}|${BASH_REMATCH[2]}"
+    echo "zshmatch:$MATCH|${match[0]}|${match[1]}"
+fi
+
+# Zsh parameter flags & path modifiers
+zstr="hello world"
+echo "zflags:${(U)zstr}|${(C)zstr}"
+echo "zjoin:${(j:,:)arr}"
+zpath="/usr/local/bin/demo.tar.gz"
+echo "zpath:${zpath:h}|${zpath:t}|${zpath:r}|${zpath:e}"
+
+# PIPESTATUS
+false | true | false
+echo "ps:${PIPESTATUS[0]},${PIPESTATUS[1]},${PIPESTATUS[2]}"

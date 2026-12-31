@@ -1,4 +1,5 @@
 #pragma once
+#include "win_compat.h"
 #include <csignal>
 #include <string>
 #include <sys/types.h>
@@ -50,7 +51,9 @@ public:
     BlockSigchld& operator=(const BlockSigchld&) = delete;
 
 private:
+#ifndef _WIN32
     sigset_t old_;
+#endif
 };
 
 // Real bug found live: `waitpid(pid, &status, 0)` (a blocking, foreground

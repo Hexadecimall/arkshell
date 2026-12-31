@@ -18,4 +18,5 @@ private:
     bool atEnd() const { return pos_ >= src_.size(); }
     void skipSpacesAndComments();
     Token lexWord();
+    std::string lexProcessSubstitution();
 };

@@ -1,4 +1,5 @@
 #include "history.h"
+#include "win_compat.h"
 #include <fstream>
 #include <sys/stat.h>
 
@@ -40,6 +41,19 @@ void History::ingestFrom(const std::string& path) {
     size_t consumed = 0, nl;
     while ((nl = chunk.find('\n', consumed)) != std::string::npos) {
         std::string line = chunk.substr(consumed, nl - consumed);
+        while (!line.empty() && line.back() == '\r') line.pop_back(); // strip Windows CRLF
+        // Also support Zsh extended_history lines (`: 1700000000:0;cmd`) if HISTFILE points to ~/.zsh_history.
+        if (line.size() > 4 && line[0] == ':' && line[1] == ' ') {
+            size_t semi = line.find(';');
+            if (semi != std::string::npos && semi < 32) {
+                bool validHdr = true;
+                for (size_t k = 2; k < semi; k++) {
+                    char ch = line[k];
+                    if (!((ch >= '0' && ch <= '9') || ch == ':' || ch == ' ')) { validHdr = false; break; }
+                }
+                if (validHdr) line = line.substr(semi + 1);
+            }
+        }
         if (!line.empty()) { decodeNewlines(line); lines_.push_back(line); cwds_.push_back(""); }
         consumed = nl + 1;
     }
@@ -60,12 +74,14 @@ void History::append(const std::string& path, const std::string& line, const std
     // Pull in anything other windows wrote FIRST, so readOffset_ sits at true
     // EOF and our own write below can advance it without missing their lines.
     ingestFrom(path);
-    std::ofstream out(path, std::ios::app);
-    std::string enc = line;
+    std::string clean = line;
+    while (!clean.empty() && clean.back() == '\r') clean.pop_back();
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    std::string enc = clean;
     encodeNewlines(enc); // keep a multi-line command as ONE file line
     out << enc << "\n";
     out.flush();
-    lines_.push_back(line); // memory holds the real (decoded) command
+    lines_.push_back(clean); // memory holds the real (decoded) command
     cwds_.push_back(cwd);
     // Set the cursor to the ACTUAL end of file, not old-EOF + our own bytes: if
     // another window appended between our ingestFrom() above and this write, the
@@ -81,5 +97,5 @@ void History::clear(const std::string& path) {
     lines_.clear();
     cwds_.clear();
     readOffset_ = 0;
-    std::ofstream out(path, std::ios::trunc); // empty the shared file
+    std::ofstream out(path, std::ios::binary | std::ios::trunc); // empty the shared file
 }

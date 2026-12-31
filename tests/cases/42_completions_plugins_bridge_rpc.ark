@@ -1,0 +1,97 @@
+# Completions: Fish complete + Bash complete/compgen + Zsh compdef
+complete -c mytool -s v -l verbose -d "verbose output"
+complete -c mytool -n "__fish_use_subcommand" -a "build test run"
+complete -W "alpha beta gamma" btool
+compgen -W "apple apricot banana" -- ap
+compdef _git mygit
+
+# Chrome extension API + line editor bind/bindkey/zle/commandline
+ark-chrome add top demo_pill "LIVE" green
+ark-chrome set demo_pill "UPDATED"
+ark-chrome list
+ark-chrome remove demo_pill
+
+bind ctrl-k beginning-of-line
+bindkey '^X' end-of-line
+zle -N my_widget
+commandline -r "hello editor"
+echo "cl:$(commandline)"
+
+# Multi-shell plugin loading (Ark + Bash + Zsh + Fish)
+pdir=/tmp/ark_plugs_$$
+mkdir -p "$pdir/bash_plug" "$pdir/zsh_plug" "$pdir/fish_plug/conf.d" "$pdir/fish_plug/functions" "$pdir/ark_plug"
+
+cat > "$pdir/ark_plug/init.ark" <<'EOF'
+ark_plug_hi() { echo "ark_plug:ok"; }
+EOF
+cat > "$pdir/bash_plug/demo.plugin.bash" <<'EOF'
+bash_plug_hi() { local -a a=(b1 b2); echo "bash_plug:${a[1]}"; }
+EOF
+cat > "$pdir/zsh_plug/demo.plugin.zsh" <<'EOF'
+zsh_plug_hi() { local -a z=(z1 z2); echo "zsh_plug:${z[1]}"; }
+EOF
+cat > "$pdir/fish_plug/functions/fish_plug_hi.fish" <<'EOF'
+function fish_plug_hi
+    echo "fish_plug:ok"
+end
+EOF
+
+ark-plugin load "$pdir/ark_plug"
+ark-plugin load "$pdir/bash_plug"
+ark-plugin load "$pdir/zsh_plug"
+ark-plugin load "$pdir/fish_plug"
+ark_plug_hi
+bash_plug_hi
+zsh_plug_hi
+fish_plug_hi
+
+# Verify toggling ARK_COMPAT_ZSH=0 skips zsh plugin while keeping bash+fish active
+ARK_COMPAT_ZSH=0 ./ark -c "ark-plugin load '$pdir/zsh_plug'; ark-plugin load '$pdir/bash_plug'; type zsh_plug_hi >/dev/null 2>&1 || echo zsh_skipped; bash_plug_hi"
+
+# Foreign-shell bridge (bash & zsh): env, alias, and bridged function proxy!
+cat > "$pdir/foreign_bash.sh" <<'EOF'
+export BRIDGED_ENV="from_bash"
+alias br_al='echo bridged_alias'
+br_mutate() {
+    export BRIDGED_MUTATED="val_$1"
+    echo "br_fn:$1"
+}
+EOF
+ark-bridge bash "source '$pdir/foreign_bash.sh'"
+echo "env:$BRIDGED_ENV"
+br_al
+br_mutate 99
+echo "mut:$BRIDGED_MUTATED"
+
+cat > "$pdir/foreign_zsh.zsh" <<'EOF'
+export ZSH_BRIDGED="from_zsh"
+EOF
+ark-bridge zsh "source '$pdir/foreign_zsh.zsh'"
+echo "zenv:$ZSH_BRIDGED"
+
+# External JSON-RPC 2.0 binary plugin test
+cat > "$pdir/rpc_demo" <<'PY'
+#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    p = req.get("params", {})
+    if m == "init":
+        res = {"commands": ["rpc_hello"], "chrome_pills": [{"id": "rpc_pill", "slot": "top", "text": "RPC", "color": "purple"}]}
+    elif m == "exec":
+        argv = p.get("argv", [])
+        arg = argv[0] if argv else "none"
+        res = {"stdout": f"rpc_out:{arg}\n", "status": 0, "set_env": {"RPC_SET": f"ok_{arg}"}}
+    else:
+        res = {"status": 0}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+    sys.stdout.flush()
+PY
+chmod +x "$pdir/rpc_demo"
+ark-plugin load "$pdir/rpc_demo" --mode=rpc --as=rpc_demo
+rpc_hello world
+echo "rpc_env:$RPC_SET"
+
+rm -rf "$pdir"

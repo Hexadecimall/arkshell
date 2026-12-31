@@ -12,6 +12,14 @@ int displayWidth(const std::string& s) {
                 i++;
                 while (i < s.size() && !((unsigned char)s[i] >= 0x40 && (unsigned char)s[i] <= 0x7e)) i++;
                 if (i < s.size()) i++;            // consume final byte
+            } else if (i < s.size() && (s[i] == ']' || s[i] == 'P' || s[i] == 'X' || s[i] == '^' || s[i] == '_')) {
+                // OSC/DCS/SOS/PM/APC: skip through BEL (0x07) or ST (ESC \)
+                i++;
+                while (i < s.size()) {
+                    if (s[i] == '\x07') { i++; break; }
+                    if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '\\') { i += 2; break; }
+                    i++;
+                }
             } else if (i < s.size()) {
                 i++;                              // 2-byte escape
             }
@@ -35,9 +43,16 @@ std::vector<std::string> wrapLine(const std::string& logical, int width) {
             if (i < logical.size() && logical[i] == '[') { esc += '['; i++;
                 while (i < logical.size() && !((unsigned char)logical[i] >= 0x40 && (unsigned char)logical[i] <= 0x7e)) esc += logical[i++];
                 if (i < logical.size()) { esc += logical[i]; i++; } }
-            else if (i < logical.size()) { esc += logical[i]; i++; }
+            else if (i < logical.size() && (logical[i] == ']' || logical[i] == 'P' || logical[i] == 'X' || logical[i] == '^' || logical[i] == '_')) {
+                esc += logical[i++];
+                while (i < logical.size()) {
+                    if (logical[i] == '\x07') { esc += logical[i++]; break; }
+                    if (logical[i] == '\x1b' && i + 1 < logical.size() && logical[i + 1] == '\\') { esc += logical[i++]; esc += logical[i++]; break; }
+                    esc += logical[i++];
+                }
+            } else if (i < logical.size()) { esc += logical[i]; i++; }
             cur += esc;
-            if (esc.rfind("\x1b[", 0) == 0) activeSgr = esc;   // last SGR wins (best-effort)
+            if (esc.rfind("\x1b[", 0) == 0 && !esc.empty() && esc.back() == 'm') activeSgr = esc;
             continue;
         }
         if (col >= width) { rows.push_back(cur); cur = activeSgr; col = 0; }
@@ -125,9 +140,30 @@ VtEvent VtModel::feed(const char* data, size_t n) {
         while ((pos = chunk.find(pat, pos)) != std::string::npos) { ev = e; pos++; }
     };
     scan("\x1b[?1049h", VtEvent::EnterAltScreen);
+    scan("\x1b[?1047h", VtEvent::EnterAltScreen);
     scan("\x1b[?47h",   VtEvent::EnterAltScreen);
     scan("\x1b[?1049l", VtEvent::LeaveAltScreen);
+    scan("\x1b[?1047l", VtEvent::LeaveAltScreen);
     scan("\x1b[?47l",   VtEvent::LeaveAltScreen);
+    // Also detect combined private-mode CSI sequences such as ESC[?1049;2004h
+    // or ESC[?25l;1049h emitted by some TUI frameworks.
+    for (size_t pos = 0; (pos = chunk.find("\x1b[?", pos)) != std::string::npos; pos += 3) {
+        size_t j = pos + 3;
+        while (j < chunk.size() && ((chunk[j] >= '0' && chunk[j] <= '9') || chunk[j] == ';')) j++;
+        if (j >= chunk.size() || (chunk[j] != 'h' && chunk[j] != 'l')) continue;
+        bool enter = (chunk[j] == 'h');
+        std::string params = chunk.substr(pos + 3, j - (pos + 3));
+        size_t p = 0;
+        while (p <= params.size()) {
+            size_t sc = params.find(';', p);
+            std::string tok = (sc == std::string::npos) ? params.substr(p) : params.substr(p, sc - p);
+            if (tok == "1049" || tok == "1047" || tok == "47") {
+                ev = enter ? VtEvent::EnterAltScreen : VtEvent::LeaveAltScreen;
+            }
+            if (sc == std::string::npos) break;
+            p = sc + 1;
+        }
+    }
     return ev;
 }
 

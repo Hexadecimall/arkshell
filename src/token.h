@@ -2,10 +2,11 @@
 #include <string>
 
 enum class TokKind {
-    Word, Pipe, And, Or, Semi, DSemi, Amp, RedirIn, RedirOut, RedirAppend, RedirErrOut,
-    RedirHeredoc, RedirDup,
-    LParen, RParen, If, Then, Else, Elif, Fi, While, Do, Done, For, In, Case, Esac,
-    Function, Newline, End
+    Word, Pipe, PipeErr, And, Or, Semi, DSemi, SemiAmp, DSemiAmp, Amp,
+    RedirIn, RedirInOut, RedirOut, RedirAppend, RedirErrOut, RedirBothOut, RedirBothAppend,
+    RedirHeredoc, RedirHerestring, RedirDup,
+    LParen, RParen, If, Then, Else, Elif, Fi, While, Until, Do, Done,
+    For, Select, In, Case, Esac, Function, Newline, End
 };
 
 struct Token {
@@ -19,4 +20,10 @@ struct Token {
                                    // -> body is literal, no $ expansion.
     int fd = -1;        // redirect source fd (e.g. 2 in `2>`); -1 = default per kind
     int dupFd = -1;     // RedirDup target fd (e.g. 1 in `2>&1`); -1 = close
+    std::string fdVar{}; // Zsh/Bash dynamic fd allocation (`{fd}<`, `{fd}>`, `{fd}<&-`)
+    std::string dupFdExpr{}; // dynamic dup target (`<&$fd`, `>&"$fd"`)
+    bool clobber = false;    // `>|` / `>!` bypasses `set -C` noclobber
+    bool moveFd = false;     // `N>&M-` / `N<&M-` dup then close M
+    size_t srcStart = 0;     // byte offset in lexer input
+    size_t srcEnd = 0;       // end byte offset in lexer input
 };

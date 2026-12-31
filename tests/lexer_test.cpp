@@ -34,7 +34,9 @@ static void test_double_quotes_allow_later_expansion_markers() {
 static void test_backslash_escape() {
     Lexer lex("echo a\\ b");
     auto toks = lex.tokenize();
-    assert(toks[1].text == "a b"); // backslash-space becomes a literal space within one word
+    // Backslash-escaped char is wrapped in single-quote sentinel (\x02) so
+    // later expansion stages treat it as literal (no IFS splitting or globbing).
+    assert(toks[1].text == "a\x02 \x02" "b");
 }
 
 static void test_comment_stripped() {

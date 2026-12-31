@@ -39,6 +39,8 @@ int levenshtein(const std::string& a, const std::string& b);
 // Closest real command name to a not-found `typo` (builtins + $PATH), or "" if
 // nothing is close enough to be worth suggesting.
 std::string suggestCommand(const std::string& typo);
+// Thread-safe startup warmup using a main-thread snapshot of $PATH.
+void warmupCommandCache(const std::string& pathSnapshot);
 
 // True if `name` is a runnable command: a builtin or a $PATH executable. Backed
 // by a set built once (same source as suggestCommand), so it's cheap enough to
@@ -49,13 +51,13 @@ bool commandExists(const std::string& name);
 // ── Homebrew "command-not-found" (the apt-get suggestion, for brew) ─────────
 // The Homebrew formula that PROVIDES command `cmd`, so an unknown command can
 // suggest `brew install <formula>` (Ubuntu's command-not-found, brew edition).
-// Uses `brew which-formula` when the homebrew/command-not-found tap is present
-// (handles cmd != formula, e.g. rg -> ripgrep), else falls back to matching
-// `cmd` against the full formula-name list. Returns "" if brew is absent or
-// nothing provides it. Cached per command. ARK_BREW_SUGGEST=0 short-circuits it.
-std::string brewFormulaFor(const std::string& cmd);
+// Reads Homebrew's local API name lists and legacy Ark caches, with a small
+// command-to-formula map (e.g. rg -> ripgrep). Never launches brew or waits for
+// network access. Returns "" if brew/local metadata is absent or no match is
+// known. ARK_BREW_SUGGEST=0 short-circuits it.
+std::string brewFormulaFor(const std::string& cmd, const std::string& brew = {});
 // True if `token` is an available Homebrew cask (installs with `--cask`).
-bool brewIsCask(const std::string& token);
+bool brewIsCask(const std::string& token, const std::string& brew = {});
 
 // ── Dynamic Man-Page Completions ────────────────────────────────────────────
 // Option flags (-x / --long) parsed out of `man <cmd>`, cached per command so
