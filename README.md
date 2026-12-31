@@ -79,7 +79,7 @@ Most "modern shells" are a config layer on top of zsh. **ark isn't.** It's a rea
 
 - **`assh user@host` — your shell, on any box, with nothing installed there.** ark ships the matching prebuilt binary over SSH, runs it as your interactive shell, and deletes it on exit. No install, no config left behind on the remote. Your fish-style editing, your prompt, everywhere.
 - **Responsive pinned status bar with clean TUI handoff** — cwd + git branch + jobs up top, `user@host` + session time + live CPU/memory/GPU down bottom, flush-aligned across all window widths with automatic full-screen handoff for editors, pagers, and TUIs. Or disable all chrome with `ARK_CHROME=0` / `ARK_FULL_CUSTOM=1`.
-- **Use your existing configs and plugins across shells** — Bash, Zsh (including Oh My Zsh, ZLE, `setopt`, `zstyle`), Fish, and PowerShell syntax/cmdlets can be enabled individually or together, alongside JSON-RPC binary plugins in any language (Rust, Go, C/C++, Python).
+- **Use your existing configs and plugins across shells** — Bash, Zsh (including Oh My Zsh, ZLE, `setopt`, `zstyle`), Fish, and PowerShell syntax/cmdlets can be enabled individually or together, alongside native in-process C/C++ plugins (`.dylib`/`.so`/`.dll`) and JSON-RPC 2.0 plugins in Rust, C++, Go, Zig, or Python.
 - **One native binary across macOS, Linux, and Windows.** `make && make install`. No runtime, no framework.
 
 ## Features
@@ -93,7 +93,7 @@ Most "modern shells" are a config layer on top of zsh. **ark isn't.** It's a rea
 - **Real-time syntax highlighting** — commands, flags, strings, variables colored as you type; unknown commands flagged before you hit Enter.
 - **Multi-engine Tab completion** — native `.ark` completions, Fish `.fish` completions, lazy Bash (`COMPREPLY`) and Zsh (`compadd`) completion bridges, a background home-tree index, cross-platform man-page / `--help` / PowerShell-cmdlet flag completion (macOS, Linux, and Windows), and custom completion folders (`ARK_COMPLETIONS_DIR`, `ARK_COMPLETION_DIRS`, `ark-completions`).
 - **Custom keybindings & bracketed multi-line paste** — rebind keys using Bash Readline (`bind`, `bind -x`, `bind -f ~/.inputrc`), Zsh (`bindkey`, `bindkey -s`, `zle -N`), or Fish (`bind <key> <action>`); multi-line clipboard pastes and trailing-`\` continuations work cleanly in the line editor.
-- **Native & JSON-RPC plugin system** — load `.ark`, `.zsh`, `.bash`, `.fish`, `.ps1`, or external JSON-RPC executable plugins (Rust, Go, etc.) with custom commands, hooks, ghost-text providers, and status-bar pills (`ark-plugin`, `ARK_PLUGINS`, `ARK_RPC_PLUGINS`).
+- **Native C/C++ & Rust JSON-RPC plugin system** — load `.ark`, `.zsh`, `.bash`, `.fish`, `.ps1`, native in-process shared libraries (`.dylib`/`.so`/`.dll` via [sdk/cpp/ark_plugin_abi.h](sdk/cpp/ark_plugin_abi.h) & [sdk/cpp/ark_native_plugin.hpp](sdk/cpp/ark_native_plugin.hpp)), or crash-isolated JSON-RPC 2.0 executables ([sdk/rust/ark-plugin-sdk](sdk/rust/ark-plugin-sdk) for Rust, [sdk/cpp/ark_plugin.hpp](sdk/cpp/ark_plugin.hpp) for C++) with custom commands, streaming output, structured Nu-style tables, hooks, Tab completions, keybinds, highlight rules, ghost-text providers, and status-bar pills (`ark-plugin`, `ARK_PLUGINS`, `ARK_RPC_PLUGINS`).
 - **Metadata globbing** — `*.log(.mh-1)` (modified in the last hour), `*(/)` (dirs), `*(.L+1000)` (files over 1000 bytes), `*(x)` (executable), and more.
 - **Universal variables & live shared history** — `uvar NAME VALUE` persists across every window *and* survives reboot; history syncs live across tabs/panes (`private` pauses it).
 - **Spelling correction & install hints** — `gti` → "did you mean `git`?"; an unknown-but-real tool offers to install it via your package manager (`brew`/`apt`/`dnf`/`pacman`/`winget`/`scoop`…), one keypress.
@@ -113,6 +113,14 @@ ark --syntax-pwsh=1
 ark --syntax-zsh=1
 ark --full-custom=1 --custom-config=~/.zshrc
 ```
+
+## Plugin SDKs (Rust & C++)
+
+Ark ships zero-dependency SDKs so you can extend commands, Tab completions, live keybindings, syntax highlighting, hooks, ghost text, streaming output, structured tables, and status-bar pills:
+
+- **Rust crate (`sdk/rust/ark-plugin-sdk`)**: JSON-RPC 2.0 SDK with zero external dependencies — add any crates from crates.io in your plugin (`serde`, `git2`, `tokio`, `ratatui`, etc.). See [sdk/rust/ark-plugin-sdk/README.md](sdk/rust/ark-plugin-sdk/README.md) and [demo_plugin.rs](sdk/rust/ark-plugin-sdk/examples/demo_plugin.rs).
+- **C / C++ Native In-Process SDK (`sdk/cpp/ark_plugin_abi.h`, `sdk/cpp/ark_native_plugin.hpp`)**: load `.dylib` / `.so` / `.dll` libraries directly in-process via a stable C ABI. Auto-loaded from `~/.config/ark/native-plugins/`.
+- **C++ JSON-RPC 2.0 SDK (`sdk/cpp/ark_plugin.hpp`)**: single-header crash-isolated C++20 SDK that works everywhere including static musl Linux builds. Auto-loaded from `~/.config/ark/rpc-plugins/`. See [sdk/cpp/README.md](sdk/cpp/README.md).
 
 ## ark vs. the field
 

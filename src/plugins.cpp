@@ -1,4 +1,5 @@
 #include "plugins.h"
+#include "ark_plugin_abi.h"
 #include "compat.h"
 #include "complete.h"
 #include "completer.h"
@@ -33,31 +34,107 @@
 #include <unistd.h>
 #endif
 
+struct ArkContext {
+    ShellState* state = nullptr;
+    std::string envBuf;
+    std::string bufCopy;
+};
+
+struct ArkCompletionList {
+    std::vector<arkcomplete::CompletionItem> items;
+};
+
 namespace arkplugins {
 namespace {
 
 struct LoadedPlugin {
     std::string name;
     std::string path;
-    std::string kind;   // "ark" | "bash" | "zsh" | "fish" | "rpc"
-    std::string mode;   // "native" | "bridge" | "rpc"
+    std::string kind;        // "ark" | "bash" | "zsh" | "fish" | "rpc" | "native-lib"
+    std::string mode;        // "native" | "bridge" | "rpc" | "abi"
     bool active = true;
+    std::string version;
+    std::string description;
 };
 
 struct RpcPlugin {
     std::string name;
+    std::string version;
+    std::string description;
     std::string execPath;
     pid_t pid = -1;
     int toChild = -1;
     int fromChild = -1;
     int nextId = 1;
+    int timeoutMs = 5000;
     std::vector<std::string> commands;
+    std::vector<std::string> hooks;
+    std::vector<std::string> completions; // command names (or "*")
+    std::vector<std::pair<std::string, std::string>> keybinds; // (key, action)
+    std::unordered_map<std::string, int> commandTimeouts;
+};
+
+struct NativeCommandEntry {
+    std::string name;
+    std::string desc;
+    ArkCommandFn fn = nullptr;
+    void* userdata = nullptr;
+};
+
+struct NativeHookEntry {
+    std::string event;
+    ArkHookFn fn = nullptr;
+    void* userdata = nullptr;
+};
+
+struct NativeCompleterEntry {
+    std::string cmd;
+    ArkCompleteFn fn = nullptr;
+    void* userdata = nullptr;
+};
+
+struct NativeKeybindEntry {
+    std::string key;
+    ArkKeybindFn fn = nullptr;
+    void* userdata = nullptr;
+};
+
+struct NativeLibPlugin {
+    std::string name;
+    std::string version;
+    std::string description;
+    std::string libPath;
+    void* handle = nullptr;
+    ArkPluginShutdownFn shutdownFn = nullptr;
+    std::unordered_map<std::string, NativeCommandEntry> commands;
+    std::vector<NativeHookEntry> hooks;
+    std::vector<NativeCompleterEntry> completers;
+    std::unordered_map<std::string, NativeKeybindEntry> keybinds;
+    std::vector<std::string> pillIds;
 };
 
 std::vector<LoadedPlugin> g_loaded;
 std::unordered_map<std::string, std::string> g_bridgeSources; // proxyId -> source file / init snippet
 std::unordered_map<std::string, RpcPlugin> g_rpcPlugins;
+std::unordered_map<std::string, NativeLibPlugin> g_nativePlugins;
 pid_t g_rpcOwnerPid = 0;
+
+void shutdownAllNativePlugins() {
+    if (g_rpcOwnerPid != 0 && getpid() != g_rpcOwnerPid) return;
+    for (auto& kv : g_nativePlugins) {
+        auto& np = kv.second;
+        if (np.shutdownFn) {
+            try { np.shutdownFn(); } catch (...) {}
+            np.shutdownFn = nullptr;
+        }
+        for (const auto& pid : np.pillIds) arkchrome::removePill(pid);
+        if (np.handle) {
+            platform::dlClose(np.handle);
+            np.handle = nullptr;
+        }
+    }
+    g_nativePlugins.clear();
+}
 
 void shutdownAllRpcPlugins() {
     if (g_rpcOwnerPid != 0 && getpid() != g_rpcOwnerPid) return;
@@ -80,6 +157,7 @@ void shutdownAllRpcPlugins() {
         }
     }
     g_rpcPlugins.clear();
+    shutdownAllNativePlugins();
 }
 
 void ensureRpcAtExit() {
@@ -304,8 +382,9 @@ bool rpcReadLine(int fd, std::string& out, int timeoutMs) {
     }
 }
 
-bool rpcCall(RpcPlugin& plug, const std::string& method, const Value& params, Value& resultOut, int timeoutMs = 2000) {
+bool rpcCall(RpcPlugin& plug, const std::string& method, const Value& params, Value& resultOut, int timeoutMs = 5000) {
     if (plug.pid <= 0 || plug.toChild < 0 || plug.fromChild < 0) return false;
+    if (timeoutMs <= 0) timeoutMs = plug.timeoutMs > 0 ? plug.timeoutMs : 5000;
     int reqId = plug.nextId++;
     Value req = Value::record();
     req.set("jsonrpc", Value::str("2.0"));
@@ -322,6 +401,30 @@ bool rpcCall(RpcPlugin& plug, const std::string& method, const Value& params, Va
         if (!rpcReadLine(plug.fromChild, line, (int)rem)) return false;
         Value resp;
         if (!fromJson(line, resp) || !resp.isRecord()) continue;
+        // Handle streaming / live notifications (no "id" field) before the final result
+        if (!resp.find("id")) {
+            if (const Value* m = resp.find("method")) {
+                std::string nm = m->asString();
+                const Value* np = resp.find("params");
+                if (nm == "stream" && np && np->isRecord()) {
+                    if (const Value* so = np->find("stdout")) {
+                        std::string s = so->asString();
+                        if (!s.empty()) { std::cout << s; std::cout.flush(); }
+                    }
+                    if (const Value* se = np->find("stderr")) {
+                        std::string s = se->asString();
+                        if (!s.empty()) { std::cerr << s; std::cerr.flush(); }
+                    }
+                    // Reset idle deadline on active streaming output
+                    deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+                } else if (nm == "chrome" && np && np->isRecord()) {
+                    const Value* pid = np->find("id");
+                    const Value* txt = np->find("text");
+                    if (pid && txt) arkchrome::setPillText(pid->asString(), txt->asString());
+                }
+            }
+            continue;
+        }
         if (const Value* idVal = resp.find("id")) {
             if ((int)idVal->asNumber() != reqId) continue;
         }
@@ -329,13 +432,141 @@ bool rpcCall(RpcPlugin& plug, const std::string& method, const Value& params, Va
             resultOut = *res;
             return true;
         }
+        if (const Value* err = resp.find("error"); err && err->isRecord()) {
+            if (const Value* msg = err->find("message"))
+                std::cerr << "ark-plugin (" << plug.name << "): " << msg->asString() << "\n";
+        }
         return false;
     }
 }
 
+void applyRpcEditorMutations(const Value& res) {
+    arkedit::LiveEditorContext* ed = arkedit::liveContext();
+    if (!ed || !ed->buf || !ed->cursor) return;
+    if (const Value* sb = res.find("set_buffer")) {
+        *ed->buf = sb->asString();
+        *ed->cursor = ed->buf->size();
+        ed->needsRedraw = true;
+    }
+    if (const Value* ins = res.find("insert_text")) {
+        std::string t = ins->asString();
+        size_t pos = std::min(*ed->cursor, ed->buf->size());
+        ed->buf->insert(pos, t);
+        *ed->cursor = pos + t.size();
+        ed->needsRedraw = true;
+    }
+    if (const Value* sc = res.find("set_cursor")) {
+        long long c = (long long)sc->asNumber();
+        if (c < 0) c = 0;
+        *ed->cursor = std::min((size_t)c, ed->buf->size());
+        ed->needsRedraw = true;
+    }
+    if (const Value* pd = res.find("post_display")) {
+        ed->postDisplay = pd->asString();
+        ed->needsRedraw = true;
+    }
+    if (const Value* al = res.find("accept_line"); al && al->truthy()) ed->acceptLine = true;
+    if (const Value* cl = res.find("cancel_line"); cl && cl->truthy()) ed->cancelLine = true;
+    if (const Value* cs = res.find("clear_screen"); cs && cs->truthy()) ed->clearScreen = true;
+    if (const Value* rp = res.find("reset_prompt"); rp && rp->truthy()) ed->resetPrompt = true;
+}
+
+int applyRpcResult(const Value& res, ShellState& state) {
+    if (!res.isRecord()) return 0;
+    if (const Value* out = res.find("stdout")) {
+        std::string s = out->asString();
+        if (!s.empty()) { std::cout << s; std::cout.flush(); }
+    }
+    if (const Value* sug = res.find("suggestion")) {
+        std::string s = sug->asString();
+        if (!s.empty()) { std::cout << s << "\n"; std::cout.flush(); }
+    }
+    if (const Value* tbl = res.find("table")) {
+        std::string rendered = renderText(*tbl);
+        if (!rendered.empty()) {
+            std::cout << rendered;
+            if (rendered.back() != '\n') std::cout << "\n";
+            std::cout.flush();
+        }
+    } else if (const Value* val = res.find("value")) {
+        std::string rendered = renderText(*val);
+        if (!rendered.empty()) {
+            std::cout << rendered;
+            if (rendered.back() != '\n') std::cout << "\n";
+            std::cout.flush();
+        }
+    }
+    if (const Value* err = res.find("stderr")) {
+        std::string s = err->asString();
+        if (!s.empty()) { std::cerr << s; std::cerr.flush(); }
+    }
+    if (const Value* envSet = res.find("set_env"); envSet && envSet->isRecord()) {
+        for (size_t k = 0; k < envSet->recSize(); k++) {
+            const std::string& ek = envSet->recKeys[k];
+            std::string ev = envSet->recVals[k].asString();
+            state.vars[ek] = ev;
+            state.exportedVars.insert(ek);
+            ::setenv(ek.c_str(), ev.c_str(), 1);
+        }
+    }
+    if (const Value* envUnset = res.find("unset_env"); envUnset && envUnset->isList()) {
+        for (const auto& u : envUnset->list) {
+            std::string uk = u.asString();
+            state.vars.erase(uk);
+            state.exportedVars.erase(uk);
+            ::unsetenv(uk.c_str());
+        }
+    }
+    if (const Value* chd = res.find("chdir")) {
+        std::string dir = chd->asString();
+        if (!dir.empty() && ::chdir(dir.c_str()) == 0) {
+            std::string old = state.cwd;
+            state.cwd = dir;
+            state.vars["OLDPWD"] = old;
+            state.vars["PWD"] = dir;
+            ::setenv("OLDPWD", old.c_str(), 1);
+            ::setenv("PWD", dir.c_str(), 1);
+            arkhooks::runChpwd(dir, old, state);
+        }
+    }
+    if (const Value* ch = res.find("chrome"); ch && ch->isRecord()) {
+        for (size_t k = 0; k < ch->recSize(); k++) {
+            arkchrome::setPillText(ch->recKeys[k], ch->recVals[k].asString());
+        }
+    }
+    if (const Value* chAdd = res.find("chrome_add"); chAdd && chAdd->isList()) {
+        for (const auto& p : chAdd->list) {
+            if (!p.isRecord()) continue;
+            std::string id = p.find("id") ? p.find("id")->asString() : "";
+            std::string slot = p.find("slot") ? p.find("slot")->asString() : "top";
+            std::string text = p.find("text") ? p.find("text")->asString() : "";
+            std::string color = p.find("color") ? p.find("color")->asString() : "cyan";
+            if (!id.empty()) arkchrome::addPill(slot, id, text, color, false);
+        }
+    }
+    if (const Value* chRm = res.find("chrome_remove"); chRm && chRm->isList()) {
+        for (const auto& id : chRm->list) arkchrome::removePill(id.asString());
+    }
+    if (const Value* hl = res.find("highlight_rules"); hl && hl->isList()) {
+        for (const auto& r : hl->list) {
+            if (!r.isRecord()) continue;
+            std::string pat = r.find("pattern") ? r.find("pattern")->asString() : "";
+            std::string col = r.find("color") ? r.find("color")->asString() : "yellow";
+            if (!pat.empty()) arkedit::addHighlightRule(pat, col);
+        }
+    }
+    applyRpcEditorMutations(res);
+    if (const Value* evCode = res.find("eval")) {
+        std::string code = evCode->asString();
+        if (!code.empty()) execSourceInState(code, state, /*retainAst=*/true);
+    }
+    if (const Value* st = res.find("status")) return (int)st->asNumber();
+    return 0;
+}
+
 int loadRpcPlugin(const std::string& execPath, const std::string& name, ShellState& state) {
     if (!arkcompat::rpcPluginsEnabled()) {
-        recordLoaded({name, execPath, "rpc", "rpc", false});
+        recordLoaded({name, execPath, "rpc", "rpc", false, "", ""});
         return 0;
     }
     if (!isExec(execPath)) {
@@ -413,9 +644,10 @@ int loadRpcPlugin(const std::string& execPath, const std::string& name, ShellSta
 
     Value params = Value::record();
     params.set("ark_version", Value::str(ARK_VERSION));
+    params.set("protocol_version", Value::integer(2));
     params.set("cwd", Value::str(state.cwd));
     Value res;
-    if (!rpcCall(plug, "init", params, res, 2500)) {
+    if (!rpcCall(plug, "init", params, res, 3000)) {
         BlockSigchld guard;
         close(plug.toChild); close(plug.fromChild);
         kill(pid, SIGKILL);
@@ -425,12 +657,27 @@ int loadRpcPlugin(const std::string& execPath, const std::string& name, ShellSta
         return 1;
     }
 
-    // Register declared commands as Ark proxy functions
+    if (const Value* v = res.find("version")) plug.version = v->asString();
+    if (const Value* d = res.find("description")) plug.description = d->asString();
+    if (const Value* t = res.find("timeout_ms")) {
+        int tm = (int)t->asNumber();
+        if (tm >= 100 && tm <= 300000) plug.timeoutMs = tm;
+    }
+
+    // Register declared commands as Ark proxy functions (supports plain string or {name, desc, timeout_ms})
     if (const Value* cmds = res.find("commands"); cmds && cmds->isList()) {
         for (const auto& c : cmds->list) {
-            std::string cname = c.asString();
+            std::string cname;
+            int cmdTimeout = 0;
+            if (c.isRecord()) {
+                if (const Value* nv = c.find("name")) cname = nv->asString();
+                if (const Value* tv = c.find("timeout_ms")) cmdTimeout = (int)tv->asNumber();
+            } else {
+                cname = c.asString();
+            }
             if (!isValidFnIdent(cname)) continue;
             plug.commands.push_back(cname);
+            if (cmdTimeout >= 100 && cmdTimeout <= 300000) plug.commandTimeouts[cname] = cmdTimeout;
             std::string def = cname + "() { ark-plugin rpc-call " +
                               shellSingleQuote(name) + " " + shellSingleQuote(cname) + " \"$@\"; }";
             execSourceInState(def, state, /*retainAst=*/true);
@@ -441,11 +688,41 @@ int loadRpcPlugin(const std::string& execPath, const std::string& name, ShellSta
         for (const auto& h : hooks->list) {
             std::string ev = h.asString();
             if (ev.empty()) continue;
+            plug.hooks.push_back(ev);
             if (ev == "ghost_provider") {
                 arkedit::addGhostProvider("ark-plugin rpc-hook " + shellSingleQuote(name) + " ghost_provider");
             } else {
                 arkhooks::add(ev, "ark-plugin rpc-hook " + shellSingleQuote(name) + " " + shellSingleQuote(ev));
             }
+        }
+    }
+    // Register declared Tab-completion targets (list of command names or "*")
+    if (const Value* comps = res.find("completions"); comps && comps->isList()) {
+        for (const auto& c : comps->list) {
+            std::string cn = c.asString();
+            if (!cn.empty()) plug.completions.push_back(cn);
+        }
+    }
+    // Register declared keybinds ([{key: "ctrl-g", action: "picker"}])
+    if (const Value* kbs = res.find("keybinds"); kbs && kbs->isList()) {
+        for (const auto& kb : kbs->list) {
+            if (!kb.isRecord()) continue;
+            std::string key = kb.find("key") ? kb.find("key")->asString() : "";
+            std::string act = kb.find("action") ? kb.find("action")->asString() : key;
+            if (key.empty() || act.empty()) continue;
+            plug.keybinds.push_back({key, act});
+            std::string shellAction = "ark-plugin rpc-keybind " + shellSingleQuote(name) + " " +
+                                      shellSingleQuote(act) + " " + shellSingleQuote(key);
+            arkedit::bindKey(key, shellAction, /*isMacro=*/false, /*isShellCmd=*/true);
+        }
+    }
+    // Register declared syntax highlight rules ([{pattern: "...", color: "..."}])
+    if (const Value* hl = res.find("highlight_rules"); hl && hl->isList()) {
+        for (const auto& r : hl->list) {
+            if (!r.isRecord()) continue;
+            std::string pat = r.find("pattern") ? r.find("pattern")->asString() : "";
+            std::string col = r.find("color") ? r.find("color")->asString() : "yellow";
+            if (!pat.empty()) arkedit::addHighlightRule(pat, col);
         }
     }
     // Register declared chrome pills
@@ -460,8 +737,10 @@ int loadRpcPlugin(const std::string& execPath, const std::string& name, ShellSta
         }
     }
 
+    std::string ver = plug.version;
+    std::string desc = plug.description;
     g_rpcPlugins[name] = std::move(plug);
-    recordLoaded({name, execPath, "rpc", "rpc", true});
+    recordLoaded({name, execPath, "rpc", "rpc", true, ver, desc});
     return 0;
 }
 
@@ -481,57 +760,395 @@ int invokeRpcCommand(const std::string& plugName, const std::string& method,
     params.set("argv", Value::makeList(std::move(vargs)));
     if (auto git = state.vars.find("ARK_GHOST_BUFFER"); git != state.vars.end())
         params.set("buffer", Value::str(git->second));
+    if (auto gcur = state.vars.find("ARK_GHOST_CURSOR"); gcur != state.vars.end())
+        params.set("cursor", Value::integer(std::strtoll(gcur->second.c_str(), nullptr, 10)));
+    if (method == "keybind") {
+        params.set("action", Value::str(cmdOrEvent));
+        if (!args.empty()) params.set("key", Value::str(args[0]));
+        if (arkedit::LiveEditorContext* ed = arkedit::liveContext(); ed && ed->buf && ed->cursor) {
+            params.set("buffer", Value::str(*ed->buf));
+            params.set("cursor", Value::integer((long long)*ed->cursor));
+        }
+    }
+
+    int timeoutMs = it->second.timeoutMs;
+    if (method == "exec") {
+        if (auto tit = it->second.commandTimeouts.find(cmdOrEvent); tit != it->second.commandTimeouts.end())
+            timeoutMs = tit->second;
+    } else if (method == "hook" && cmdOrEvent == "ghost_provider") {
+        timeoutMs = std::min(timeoutMs, 1000);
+    }
 
     Value res;
-    if (!rpcCall(it->second, method, params, res, 3000)) return 1;
-    if (const Value* out = res.find("stdout")) {
-        std::string s = out->asString();
-        if (!s.empty()) { std::cout << s; std::cout.flush(); }
-    }
-    if (const Value* err = res.find("stderr")) {
-        std::string s = err->asString();
-        if (!s.empty()) { std::cerr << s; std::cerr.flush(); }
-    }
-    if (const Value* envSet = res.find("set_env"); envSet && envSet->isRecord()) {
-        for (size_t k = 0; k < envSet->recSize(); k++) {
-            const std::string& ek = envSet->recKeys[k];
-            std::string ev = envSet->recVals[k].asString();
-            state.vars[ek] = ev;
-            state.exportedVars.insert(ek);
-            ::setenv(ek.c_str(), ev.c_str(), 1);
-        }
-    }
-    if (const Value* envUnset = res.find("unset_env"); envUnset && envUnset->isList()) {
-        for (const auto& u : envUnset->list) {
-            std::string uk = u.asString();
-            state.vars.erase(uk);
-            state.exportedVars.erase(uk);
-            ::unsetenv(uk.c_str());
-        }
-    }
-    if (const Value* chd = res.find("chdir")) {
-        std::string dir = chd->asString();
-        if (!dir.empty() && ::chdir(dir.c_str()) == 0) {
-            std::string old = state.cwd;
-            state.cwd = dir;
-            state.vars["OLDPWD"] = old;
-            state.vars["PWD"] = dir;
-            ::setenv("OLDPWD", old.c_str(), 1);
-            ::setenv("PWD", dir.c_str(), 1);
-            arkhooks::runChpwd(dir, old, state);
-        }
-    }
-    if (const Value* ch = res.find("chrome"); ch && ch->isRecord()) {
-        for (size_t k = 0; k < ch->recSize(); k++) {
-            arkchrome::setPillText(ch->recKeys[k], ch->recVals[k].asString());
-        }
-    }
-    if (const Value* st = res.find("status")) return (int)st->asNumber();
+    if (!rpcCall(it->second, method, params, res, timeoutMs)) return 1;
+    return applyRpcResult(res, state);
+}
+
+// ── Native In-Process C/C++/Rust Shared Library Plugin Host (.dylib/.so/.dll) ──
+static NativeLibPlugin* g_initNativePlugin = nullptr;
+static ShellState* g_initNativeState = nullptr;
+
+static int abiRegisterCommand(const char* name, const char* desc, ArkCommandFn fn, void* userdata) {
+    if (!g_initNativePlugin || !g_initNativeState || !name || !fn) return -1;
+    std::string cname(name);
+    if (!isValidFnIdent(cname)) return -2;
+    g_initNativePlugin->commands[cname] = NativeCommandEntry{cname, desc ? desc : "", fn, userdata};
+    std::string def = cname + "() { ark-plugin native-call " +
+                      shellSingleQuote(g_initNativePlugin->name) + " " + shellSingleQuote(cname) + " \"$@\"; }";
+    execSourceInState(def, *g_initNativeState, /*retainAst=*/true);
     return 0;
+}
+
+static int abiRegisterHook(const char* event, ArkHookFn fn, void* userdata) {
+    if (!g_initNativePlugin || !event || !fn) return -1;
+    std::string ev(event);
+    if (ev.empty()) return -2;
+    size_t idx = g_initNativePlugin->hooks.size();
+    g_initNativePlugin->hooks.push_back(NativeHookEntry{ev, fn, userdata});
+    std::string act = "ark-plugin native-hook " + shellSingleQuote(g_initNativePlugin->name) + " " +
+                      std::to_string(idx) + " " + shellSingleQuote(ev);
+    if (ev == "ghost_provider") arkedit::addGhostProvider(act);
+    else arkhooks::add(ev, act);
+    return 0;
+}
+
+static int abiRegisterCompleter(const char* command, ArkCompleteFn fn, void* userdata) {
+    if (!g_initNativePlugin || !command || !fn) return -1;
+    std::string cmd(command);
+    if (cmd.empty()) return -2;
+    g_initNativePlugin->completers.push_back(NativeCompleterEntry{cmd, fn, userdata});
+    return 0;
+}
+
+static int abiRegisterKeybind(const char* keySpec, ArkKeybindFn fn, void* userdata) {
+    if (!g_initNativePlugin || !keySpec || !fn) return -1;
+    std::string k(keySpec);
+    if (k.empty()) return -2;
+    g_initNativePlugin->keybinds[k] = NativeKeybindEntry{k, fn, userdata};
+    std::string act = "ark-plugin native-keybind " + shellSingleQuote(g_initNativePlugin->name) + " " + shellSingleQuote(k);
+    arkedit::bindKey(k, act, /*isMacro=*/false, /*isShellCmd=*/true);
+    return 0;
+}
+
+static void abiAddHighlightRule(const char* pattern, const char* colorSpec) {
+    if (!pattern || !*pattern) return;
+    arkedit::addHighlightRule(pattern, colorSpec ? colorSpec : "yellow");
+}
+
+static void abiAddChromePill(const char* slot, const char* id, const char* text, const char* colorSpec) {
+    if (!id || !*id) return;
+    arkchrome::addPill(slot ? slot : "top", id, text ? text : "", colorSpec ? colorSpec : "cyan", false);
+    if (g_initNativePlugin) g_initNativePlugin->pillIds.push_back(id);
+}
+
+static int abiSetChromePill(const char* id, const char* text) {
+    if (!id) return -1;
+    return arkchrome::setPillText(id, text ? text : "") ? 0 : -1;
+}
+
+static int abiRemoveChromePill(const char* id) {
+    if (!id) return -1;
+    return arkchrome::removePill(id) ? 0 : -1;
+}
+
+static void abiAddCompletion(ArkCompletionList* list, const char* text, const char* desc) {
+    if (!list || !text || !*text) return;
+    list->items.push_back(arkcomplete::CompletionItem{text, desc ? desc : ""});
+}
+
+static void abiWriteStdout(ArkContext*, const char* data, size_t len) {
+    if (!data || len == 0) return;
+    std::cout.write(data, (std::streamsize)len);
+    std::cout.flush();
+}
+
+static void abiWriteStderr(ArkContext*, const char* data, size_t len) {
+    if (!data || len == 0) return;
+    std::cerr.write(data, (std::streamsize)len);
+    std::cerr.flush();
+}
+
+static int abiPrintJsonTable(ArkContext*, const char* jsonUtf8) {
+    if (!jsonUtf8) return -1;
+    Value v;
+    if (!fromJson(jsonUtf8, v)) return -1;
+    std::string rendered = renderText(v);
+    std::cout << rendered;
+    if (!rendered.empty() && rendered.back() != '\n') std::cout << "\n";
+    std::cout.flush();
+    return 0;
+}
+
+static const char* abiGetCwd(ArkContext* ctx) {
+    return (ctx && ctx->state) ? ctx->state->cwd.c_str() : "";
+}
+
+static int abiChdir(ArkContext* ctx, const char* path) {
+    if (!ctx || !ctx->state || !path || !*path) return -1;
+    if (::chdir(path) != 0) return -1;
+    char buf[PATH_MAX];
+    std::string newDir = ::getcwd(buf, sizeof(buf)) ? std::string(buf) : std::string(path);
+    std::string old = ctx->state->cwd;
+    ctx->state->cwd = newDir;
+    ctx->state->vars["OLDPWD"] = old;
+    ctx->state->vars["PWD"] = newDir;
+    ::setenv("OLDPWD", old.c_str(), 1);
+    ::setenv("PWD", newDir.c_str(), 1);
+    arkhooks::runChpwd(newDir, old, *ctx->state);
+    return 0;
+}
+
+static const char* abiGetEnv(ArkContext* ctx, const char* name) {
+    if (!name || !*name) return nullptr;
+    if (ctx && ctx->state) {
+        if (auto it = ctx->state->vars.find(name); it != ctx->state->vars.end()) {
+            ctx->envBuf = it->second;
+            return ctx->envBuf.c_str();
+        }
+    }
+    return ::getenv(name);
+}
+
+static int abiSetEnv(ArkContext* ctx, const char* name, const char* value) {
+    if (!ctx || !ctx->state || !name || !*name) return -1;
+    std::string v = value ? value : "";
+    ctx->state->vars[name] = v;
+    ctx->state->exportedVars.insert(name);
+    return ::setenv(name, v.c_str(), 1);
+}
+
+static int abiUnsetEnv(ArkContext* ctx, const char* name) {
+    if (!ctx || !ctx->state || !name || !*name) return -1;
+    ctx->state->vars.erase(name);
+    ctx->state->exportedVars.erase(name);
+    return ::unsetenv(name);
+}
+
+static int abiEvalArk(ArkContext* ctx, const char* code) {
+    if (!ctx || !ctx->state || !code) return -1;
+    return execSourceInState(code, *ctx->state, /*retainAst=*/true);
+}
+
+static const char* abiEditorGetBuffer(ArkContext* ctx) {
+    if (arkedit::LiveEditorContext* ed = arkedit::liveContext(); ed && ed->buf) {
+        if (ctx) { ctx->bufCopy = *ed->buf; return ctx->bufCopy.c_str(); }
+        return ed->buf->c_str();
+    }
+    if (ctx && ctx->state) {
+        if (auto it = ctx->state->vars.find("ARK_GHOST_BUFFER"); it != ctx->state->vars.end()) {
+            ctx->bufCopy = it->second;
+            return ctx->bufCopy.c_str();
+        }
+    }
+    return "";
+}
+
+static size_t abiEditorGetCursor(ArkContext* ctx) {
+    if (arkedit::LiveEditorContext* ed = arkedit::liveContext(); ed && ed->cursor)
+        return *ed->cursor;
+    if (ctx && ctx->state) {
+        if (auto it = ctx->state->vars.find("ARK_GHOST_CURSOR"); it != ctx->state->vars.end())
+            return (size_t)std::strtoull(it->second.c_str(), nullptr, 10);
+    }
+    return 0;
+}
+
+static void abiEditorSetBuffer(ArkContext*, const char* text, size_t cursor) {
+    if (arkedit::LiveEditorContext* ed = arkedit::liveContext(); ed && ed->buf && ed->cursor) {
+        *ed->buf = text ? text : "";
+        *ed->cursor = std::min(cursor, ed->buf->size());
+        ed->needsRedraw = true;
+    }
+}
+
+static void abiEditorInsertText(ArkContext*, const char* text) {
+    if (!text) return;
+    if (arkedit::LiveEditorContext* ed = arkedit::liveContext(); ed && ed->buf && ed->cursor) {
+        std::string t(text);
+        size_t pos = std::min(*ed->cursor, ed->buf->size());
+        ed->buf->insert(pos, t);
+        *ed->cursor = pos + t.size();
+        ed->needsRedraw = true;
+    }
+}
+
+static void abiEditorSetPostDisplay(ArkContext*, const char* text) {
+    if (arkedit::LiveEditorContext* ed = arkedit::liveContext()) {
+        ed->postDisplay = text ? text : "";
+        ed->needsRedraw = true;
+    }
+}
+
+static void abiEditorRequestRedraw(ArkContext*) {
+    if (arkedit::LiveEditorContext* ed = arkedit::liveContext()) ed->needsRedraw = true;
+}
+static void abiEditorRequestAcceptLine(ArkContext*) {
+    if (arkedit::LiveEditorContext* ed = arkedit::liveContext()) ed->acceptLine = true;
+}
+static void abiEditorRequestClearScreen(ArkContext*) {
+    if (arkedit::LiveEditorContext* ed = arkedit::liveContext()) ed->clearScreen = true;
+}
+static void abiEditorRequestResetPrompt(ArkContext*) {
+    if (arkedit::LiveEditorContext* ed = arkedit::liveContext()) ed->resetPrompt = true;
+}
+
+static const ArkHostApi& getHostAbi() {
+    static const ArkHostApi kApi = {
+        ARK_PLUGIN_ABI_VERSION,
+        (uint32_t)sizeof(ArkHostApi),
+        ARK_VERSION,
+        abiRegisterCommand,
+        abiRegisterHook,
+        abiRegisterCompleter,
+        abiRegisterKeybind,
+        abiAddHighlightRule,
+        abiAddChromePill,
+        abiSetChromePill,
+        abiRemoveChromePill,
+        abiAddCompletion,
+        abiWriteStdout,
+        abiWriteStderr,
+        abiPrintJsonTable,
+        abiGetCwd,
+        abiChdir,
+        abiGetEnv,
+        abiSetEnv,
+        abiUnsetEnv,
+        abiEvalArk,
+        abiEditorGetBuffer,
+        abiEditorGetCursor,
+        abiEditorSetBuffer,
+        abiEditorInsertText,
+        abiEditorSetPostDisplay,
+        abiEditorRequestRedraw,
+        abiEditorRequestAcceptLine,
+        abiEditorRequestClearScreen,
+        abiEditorRequestResetPrompt,
+    };
+    return kApi;
+}
+
+int loadNativeLibPlugin(const std::string& libPath, const std::string& displayName, ShellState& state) {
+    ensureRpcAtExit();
+    std::string err;
+    void* handle = platform::dlOpen(libPath, err);
+    if (!handle) {
+        std::cerr << "ark-plugin: failed to load native library '" << libPath << "': " << err << "\n";
+        return 1;
+    }
+    auto initFn = reinterpret_cast<ArkPluginInitFn>(platform::dlSym(handle, "ark_plugin_init"));
+    if (!initFn) {
+        std::cerr << "ark-plugin: missing exported symbol 'ark_plugin_init' in " << libPath << "\n";
+        platform::dlClose(handle);
+        return 1;
+    }
+    auto shutdownFn = reinterpret_cast<ArkPluginShutdownFn>(platform::dlSym(handle, "ark_plugin_shutdown"));
+
+    // Unload any prior instance of the same name first
+    if (auto it = g_nativePlugins.find(displayName); it != g_nativePlugins.end()) {
+        if (it->second.shutdownFn) { try { it->second.shutdownFn(); } catch (...) {} }
+        for (const auto& pid : it->second.pillIds) arkchrome::removePill(pid);
+        if (it->second.handle) platform::dlClose(it->second.handle);
+        g_nativePlugins.erase(it);
+    }
+
+    NativeLibPlugin plug;
+    plug.name = displayName;
+    plug.libPath = libPath;
+    plug.handle = handle;
+    plug.shutdownFn = shutdownFn;
+
+    ArkPluginInfo info{};
+    info.abi_version = ARK_PLUGIN_ABI_VERSION;
+    g_initNativePlugin = &plug;
+    g_initNativeState = &state;
+    int rc = 0;
+    try {
+        rc = initFn(&getHostAbi(), &info);
+    } catch (const std::exception& ex) {
+        std::cerr << "ark-plugin: exception in ark_plugin_init: " << ex.what() << "\n";
+        rc = 1;
+    } catch (...) {
+        std::cerr << "ark-plugin: unknown exception in ark_plugin_init\n";
+        rc = 1;
+    }
+    g_initNativePlugin = nullptr;
+    g_initNativeState = nullptr;
+
+    if (rc != 0 || info.abi_version != ARK_PLUGIN_ABI_VERSION) {
+        std::cerr << "ark-plugin: native plugin init failed (rc=" << rc
+                  << ", abi=" << info.abi_version << ") for " << libPath << "\n";
+        if (shutdownFn) { try { shutdownFn(); } catch (...) {} }
+        for (const auto& pid : plug.pillIds) arkchrome::removePill(pid);
+        platform::dlClose(handle);
+        return rc != 0 ? rc : 1;
+    }
+
+    if (info.name && *info.name && displayName == baseNameOf(libPath)) {
+        // Keep plugin lookup key matching proxy definitions created during init
+    }
+    if (info.version) plug.version = info.version;
+    if (info.description) plug.description = info.description;
+
+    std::string ver = plug.version;
+    std::string desc = plug.description;
+    g_nativePlugins[plug.name] = std::move(plug);
+    recordLoaded({displayName, libPath, "native-lib", "abi", true, ver, desc});
+    return 0;
+}
+
+int invokeNativeCommand(const std::string& plugName, const std::string& cmdName,
+                        const std::vector<std::string>& args, ShellState& state) {
+    auto it = g_nativePlugins.find(plugName);
+    if (it == g_nativePlugins.end()) {
+        std::cerr << "ark-plugin: native plugin not loaded: " << plugName << "\n";
+        return 1;
+    }
+    auto cit = it->second.commands.find(cmdName);
+    if (cit == it->second.commands.end() || !cit->second.fn) {
+        std::cerr << "ark-plugin: unknown native command '" << cmdName << "' in " << plugName << "\n";
+        return 127;
+    }
+    ArkContext ctx;
+    ctx.state = &state;
+    std::vector<const char*> cargv;
+    cargv.reserve(args.size() + 1);
+    cargv.push_back(cmdName.c_str());
+    for (const auto& a : args) cargv.push_back(a.c_str());
+    return cit->second.fn(&ctx, (int)cargv.size(), cargv.data(), cit->second.userdata);
+}
+
+int invokeNativeHook(const std::string& plugName, size_t hookIdx, const std::string& event,
+                     const std::vector<std::string>& args, ShellState& state) {
+    auto it = g_nativePlugins.find(plugName);
+    if (it == g_nativePlugins.end() || hookIdx >= it->second.hooks.size()) return 0;
+    auto& h = it->second.hooks[hookIdx];
+    if (!h.fn) return 0;
+    ArkContext ctx;
+    ctx.state = &state;
+    std::vector<const char*> cargv;
+    cargv.reserve(args.size());
+    for (const auto& a : args) cargv.push_back(a.c_str());
+    return h.fn(&ctx, event.c_str(), (int)cargv.size(), cargv.data(), h.userdata);
+}
+
+int invokeNativeKeybind(const std::string& plugName, const std::string& key, ShellState& state) {
+    auto it = g_nativePlugins.find(plugName);
+    if (it == g_nativePlugins.end()) return 1;
+    auto kit = it->second.keybinds.find(key);
+    if (kit == it->second.keybinds.end() || !kit->second.fn) return 1;
+    ArkContext ctx;
+    ctx.state = &state;
+    return kit->second.fn(&ctx, key.c_str(), kit->second.userdata);
+}
+
+bool isNativeSharedLib(const std::string& path) {
+    return endsWith(path, ".dylib") || endsWith(path, ".so") || endsWith(path, ".dll");
 }
 
 std::string detectPluginMode(const std::string& path) {
     if (isFile(path)) {
+        if (isNativeSharedLib(path)) return "native-lib";
         if (endsWith(path, ".ark")) return "ark";
         if (endsWith(path, ".fish")) return "fish";
         if (endsWith(path, ".zsh")) return "zsh";
@@ -542,6 +1159,8 @@ std::string detectPluginMode(const std::string& path) {
     }
     if (isDir(path)) {
         if (isFile(path + "/init.ark") || isFile(path + "/plugin.ark")) return "ark";
+        if (isFile(path + "/ark-plugin.dylib") || isFile(path + "/ark-plugin.so") || isFile(path + "/ark-plugin.dll"))
+            return "native-lib";
         if (isExec(path + "/ark-plugin") || isExec(path + "/ark-plugin.exe")) return "rpc";
         for (const char* sub : {"conf.d", "functions", "completions"}) {
             if (isDir(path + "/" + sub)) {
@@ -1008,19 +1627,19 @@ int loadPlugin(const std::string& path, const std::string& reqMode, ShellState& 
 
     // Respect per-shell compat toggles!
     if ((mode == "bash" || mode == "bash-bridge") && !arkcompat::bashEnabled()) {
-        recordLoaded({name, fullPath, "bash", mode, false});
+        recordLoaded({name, fullPath, "bash", mode, false, "", ""});
         return 0;
     }
     if ((mode == "zsh" || mode == "zsh-bridge") && !arkcompat::zshEnabled()) {
-        recordLoaded({name, fullPath, "zsh", mode, false});
+        recordLoaded({name, fullPath, "zsh", mode, false, "", ""});
         return 0;
     }
     if ((mode == "fish" || mode == "fish-bridge") && !arkcompat::fishEnabled()) {
-        recordLoaded({name, fullPath, "fish", mode, false});
+        recordLoaded({name, fullPath, "fish", mode, false, "", ""});
         return 0;
     }
     if ((mode == "pwsh" || mode == "pwsh-bridge" || mode == "powershell") && !arkcompat::pwshEnabled()) {
-        recordLoaded({name, fullPath, "pwsh", mode, false});
+        recordLoaded({name, fullPath, "pwsh", mode, false, "", ""});
         return 0;
     }
     if (mode == "rpc") {
@@ -1029,6 +1648,15 @@ int loadPlugin(const std::string& path, const std::string& reqMode, ShellState& 
             bin = isExec(fullPath + "/ark-plugin.exe") ? (fullPath + "/ark-plugin.exe") : (fullPath + "/ark-plugin");
         }
         return loadRpcPlugin(bin, name, state);
+    }
+    if (mode == "native-lib" || mode == "abi" || mode == "cpp" || mode == "c") {
+        std::string lib = fullPath;
+        if (isDir(fullPath)) {
+            if (isFile(fullPath + "/ark-plugin.dylib")) lib = fullPath + "/ark-plugin.dylib";
+            else if (isFile(fullPath + "/ark-plugin.so")) lib = fullPath + "/ark-plugin.so";
+            else if (isFile(fullPath + "/ark-plugin.dll")) lib = fullPath + "/ark-plugin.dll";
+        }
+        return loadNativeLibPlugin(lib, name, state);
     }
 
     // Deprecated `*-bridge` modes for Bash/Zsh/Fish now route straight to Ark's
@@ -1050,7 +1678,7 @@ int loadPlugin(const std::string& path, const std::string& reqMode, ShellState& 
         q += "'";
         std::string srcCmd = endsWith(entry, ".psm1") ? ("Import-Module " + q) : (". " + q);
         int rc = runForeignBridge(sh, srcCmd, entry, {}, state);
-        recordLoaded({name, entry, sh, "native+pwsh", rc == 0});
+        recordLoaded({name, entry, sh, "native+pwsh", rc == 0, "", ""});
         return rc;
     }
 
@@ -1069,7 +1697,7 @@ int loadPlugin(const std::string& path, const std::string& reqMode, ShellState& 
             for (const auto& f : listFilesWithExt(fullPath, ".fish"))
                 rc = arkfish::execFishSource(readFileStr(f), f, state);
         }
-        recordLoaded({name, fullPath, "fish", "native", rc == 0});
+        recordLoaded({name, fullPath, "fish", "native", rc == 0, "", ""});
         return rc;
     }
 
@@ -1110,7 +1738,7 @@ int loadPlugin(const std::string& path, const std::string& reqMode, ShellState& 
         state.zshIndexMode = prevZshIdx;
         state.scriptName = prevScript;
     }
-    recordLoaded({name, fullPath, mode, "native", rc == 0});
+    recordLoaded({name, fullPath, mode, "native", rc == 0, "", ""});
     return rc;
 }
 
@@ -1155,9 +1783,86 @@ void loadStartup(ShellState& state) {
     std::string rpcDir = root + "/rpc-plugins";
     if (arkcompat::rpcPluginsEnabled() && isDir(rpcDir)) {
         for (const auto& f : listFilesWithExt(rpcDir, "")) {
-            if (isExec(f)) loadRpcPlugin(f, baseNameOf(f), state);
+            if (isExec(f) && !isNativeSharedLib(f)) loadRpcPlugin(f, baseNameOf(f), state);
         }
     }
+
+    // 4. Auto-load native shared-library plugins (.dylib/.so/.dll) in ~/.config/ark/native-plugins/
+    std::string nativeDir = root + "/native-plugins";
+    if (isDir(nativeDir)) {
+        for (const auto& f : listFilesWithExt(nativeDir, "")) {
+            if (isNativeSharedLib(f)) loadNativeLibPlugin(f, baseNameOf(f), state);
+        }
+    }
+}
+
+std::vector<arkcomplete::CompletionItem> queryPluginCompletions(
+    const std::string& cmd,
+    const std::vector<std::string>& words,
+    size_t wordIdx,
+    const std::string& curWord,
+    ShellState& state,
+    bool& suppressFiles) {
+    std::vector<arkcomplete::CompletionItem> out;
+    if (cmd.empty()) return out;
+
+    // 1. Native in-process C/C++/Rust library completers (nanosecond dispatch)
+    if (!g_nativePlugins.empty()) {
+        ArkContext ctx;
+        ctx.state = &state;
+        std::vector<const char*> cwords;
+        cwords.reserve(words.size());
+        for (const auto& w : words) cwords.push_back(w.c_str());
+        for (auto& kv : g_nativePlugins) {
+            for (auto& c : kv.second.completers) {
+                if (c.cmd != cmd && c.cmd != "*") continue;
+                ArkCompletionList clist;
+                int sup = 0;
+                c.fn(&ctx, cmd.c_str(), (int)cwords.size(), cwords.data(),
+                     (int)wordIdx, curWord.c_str(), &clist, &sup, c.userdata);
+                if (sup) suppressFiles = true;
+                for (auto& item : clist.items) {
+                    if (curWord.empty() || item.text.rfind(curWord, 0) == 0)
+                        out.push_back(std::move(item));
+                }
+            }
+        }
+    }
+
+    // 2. Out-of-process JSON-RPC plugin completers
+    for (auto& kv : g_rpcPlugins) {
+        auto& plug = kv.second;
+        bool matches = false;
+        for (const auto& target : plug.completions) {
+            if (target == cmd || target == "*") { matches = true; break; }
+        }
+        if (!matches) continue;
+        Value params = Value::record();
+        params.set("command", Value::str(cmd));
+        std::vector<Value> wlist;
+        for (const auto& w : words) wlist.push_back(Value::str(w));
+        params.set("words", Value::makeList(std::move(wlist)));
+        params.set("word_index", Value::integer((long long)wordIdx));
+        params.set("current_word", Value::str(curWord));
+        params.set("cwd", Value::str(state.cwd));
+        Value res;
+        if (!rpcCall(plug, "complete", params, res, std::min(plug.timeoutMs, 1500))) continue;
+        if (const Value* sup = res.find("suppress_files"); sup && sup->truthy()) suppressFiles = true;
+        if (const Value* items = res.find("items"); items && items->isList()) {
+            for (const auto& it : items->list) {
+                std::string text, desc;
+                if (it.isRecord()) {
+                    if (const Value* tv = it.find("text")) text = tv->asString();
+                    if (const Value* dv = it.find("desc")) desc = dv->asString();
+                } else {
+                    text = it.asString();
+                }
+                if (!text.empty() && (curWord.empty() || text.rfind(curWord, 0) == 0))
+                    out.push_back(arkcomplete::CompletionItem{std::move(text), std::move(desc)});
+            }
+        }
+    }
+    return out;
 }
 
 int b_ark_bridge(const std::vector<std::string>& argv, ShellState& state) {
@@ -1222,14 +1927,83 @@ int b_ark_plugin(const std::vector<std::string>& argv, ShellState& state) {
             return 0;
         }
         for (const auto& p : g_loaded) {
-            std::cout << (p.active ? "● " : "○ ") << p.name
-                      << "  [" << p.kind << "/" << p.mode << "]  " << p.path << "\n";
+            std::cout << (p.active ? "● " : "○ ") << p.name;
+            if (!p.version.empty()) std::cout << " v" << p.version;
+            std::cout << "  [" << p.kind << "/" << p.mode << "]  " << p.path;
+            if (!p.description.empty()) std::cout << "  — " << p.description;
+            std::cout << "\n";
         }
         return 0;
     }
     const std::string& sub = argv[1];
     if (sub == "compat" || sub == "status" || sub == "syntax") {
         std::cout << arkcompat::summary() << "\n";
+        return 0;
+    }
+    if (sub == "info" && argv.size() >= 3) {
+        const std::string& pname = argv[2];
+        if (auto it = g_rpcPlugins.find(pname); it != g_rpcPlugins.end()) {
+            const auto& p = it->second;
+            std::cout << "name: " << p.name << "\nkind: rpc (JSON-RPC 2.0)\npath: " << p.execPath << "\n";
+            if (!p.version.empty()) std::cout << "version: " << p.version << "\n";
+            if (!p.description.empty()) std::cout << "description: " << p.description << "\n";
+            std::cout << "pid: " << p.pid << "\ntimeout_ms: " << p.timeoutMs << "\n";
+            std::cout << "commands:"; for (const auto& c : p.commands) std::cout << " " << c; std::cout << "\n";
+            std::cout << "hooks:"; for (const auto& h : p.hooks) std::cout << " " << h; std::cout << "\n";
+            std::cout << "completions:"; for (const auto& c : p.completions) std::cout << " " << c; std::cout << "\n";
+            return 0;
+        }
+        if (auto it = g_nativePlugins.find(pname); it != g_nativePlugins.end()) {
+            const auto& p = it->second;
+            std::cout << "name: " << p.name << "\nkind: native-lib (C/C++ ABI v" << ARK_PLUGIN_ABI_VERSION
+                      << ")\npath: " << p.libPath << "\n";
+            if (!p.version.empty()) std::cout << "version: " << p.version << "\n";
+            if (!p.description.empty()) std::cout << "description: " << p.description << "\n";
+            std::cout << "commands:"; for (const auto& kv : p.commands) std::cout << " " << kv.first; std::cout << "\n";
+            std::cout << "hooks:"; for (const auto& h : p.hooks) std::cout << " " << h.event; std::cout << "\n";
+            std::cout << "completions:"; for (const auto& c : p.completers) std::cout << " " << c.cmd; std::cout << "\n";
+            return 0;
+        }
+        for (const auto& lp : g_loaded) {
+            if (lp.name == pname) {
+                std::cout << "name: " << lp.name << "\nkind: " << lp.kind << "/" << lp.mode << "\npath: " << lp.path << "\n";
+                return 0;
+            }
+        }
+        std::cerr << "ark-plugin: not loaded: " << pname << "\n";
+        return 1;
+    }
+    if (sub == "unload" && argv.size() >= 3) {
+        const std::string& pname = argv[2];
+        bool removed = false;
+        if (auto it = g_rpcPlugins.find(pname); it != g_rpcPlugins.end()) {
+            BlockSigchld guard;
+            if (it->second.toChild >= 0) close(it->second.toChild);
+            if (it->second.fromChild >= 0) close(it->second.fromChild);
+            if (it->second.pid > 0) {
+                kill(it->second.pid, SIGTERM);
+                int st = 0;
+                waitpidRetry(it->second.pid, &st, 0);
+            }
+            for (const auto& c : it->second.commands) state.functions.erase(c);
+            g_rpcPlugins.erase(it);
+            removed = true;
+        }
+        if (auto it = g_nativePlugins.find(pname); it != g_nativePlugins.end()) {
+            if (it->second.shutdownFn) { try { it->second.shutdownFn(); } catch (...) {} }
+            for (const auto& kv : it->second.commands) state.functions.erase(kv.first);
+            for (const auto& pid : it->second.pillIds) arkchrome::removePill(pid);
+            if (it->second.handle) platform::dlClose(it->second.handle);
+            g_nativePlugins.erase(it);
+            removed = true;
+        }
+        g_loaded.erase(std::remove_if(g_loaded.begin(), g_loaded.end(),
+                                      [&](const LoadedPlugin& lp) { return lp.name == pname; }),
+                       g_loaded.end());
+        if (!removed) {
+            std::cerr << "ark-plugin: not loaded (or script plugin cannot be unloaded): " << pname << "\n";
+            return 1;
+        }
         return 0;
     }
     if (sub == "load" && argv.size() >= 3) {
@@ -1254,6 +2028,21 @@ int b_ark_plugin(const std::vector<std::string>& argv, ShellState& state) {
     if (sub == "rpc-hook" && argv.size() >= 4) {
         std::vector<std::string> args(argv.begin() + 4, argv.end());
         return invokeRpcCommand(argv[2], "hook", argv[3], args, state);
+    }
+    if (sub == "rpc-keybind" && argv.size() >= 5) {
+        return invokeRpcCommand(argv[2], "keybind", argv[3], {argv[4]}, state);
+    }
+    if (sub == "native-call" && argv.size() >= 4) {
+        std::vector<std::string> args(argv.begin() + 4, argv.end());
+        return invokeNativeCommand(argv[2], argv[3], args, state);
+    }
+    if (sub == "native-hook" && argv.size() >= 5) {
+        size_t idx = (size_t)std::strtoull(argv[3].c_str(), nullptr, 10);
+        std::vector<std::string> args(argv.begin() + 5, argv.end());
+        return invokeNativeHook(argv[2], idx, argv[4], args, state);
+    }
+    if (sub == "native-keybind" && argv.size() >= 4) {
+        return invokeNativeKeybind(argv[2], argv[3], state);
     }
     if (sub == "install" && argv.size() >= 3) {
         std::string src = argv[2], mode = "auto", name;
@@ -1324,7 +2113,7 @@ int b_ark_plugin(const std::vector<std::string>& argv, ShellState& state) {
         loadStartup(state);
         return 0;
     }
-    std::cerr << "usage: ark-plugin <list|compat|load|install|bridge|reload> ...\n";
+    std::cerr << "usage: ark-plugin <list|status|info|load|unload|install|bridge|reload> ...\n";
     return 2;
 }
 

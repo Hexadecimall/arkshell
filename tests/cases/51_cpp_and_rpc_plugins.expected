@@ -1,0 +1,14 @@
+NAT_HI_OK
+set CPP_NATIVE_VAR=from_native_cpp
+ENV=from_native_cpp
+NAT_TABLE_OK
+NAT_INFO_OK
+NAT_UNLOAD=0
+RPC_HI_OK
+cpp-rpc stream: chunk 1
+cpp-rpc stream: done
+set CPP_RPC_VAR=from_cpp_rpc
+RPC_ENV=from_cpp_rpc
+RPC_TABLE_OK
+RPC_INFO_OK
+RPC_UNLOAD=0

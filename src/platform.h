@@ -132,4 +132,10 @@ bool ptyTryWait(Pty* p, int& exitStatus);
 void ptyTerminate(Pty* p, int exitCode = 130);
 void ptyClose(Pty* p);
 
+// --------------------------------------------------------- dynamic libraries
+// Load native C/C++/Rust shared library plugins (.dylib / .so / .dll).
+void* dlOpen(const std::string& path, std::string& errOut);
+void* dlSym(void* handle, const char* symbol);
+void  dlClose(void* handle);
+
 } // namespace platform

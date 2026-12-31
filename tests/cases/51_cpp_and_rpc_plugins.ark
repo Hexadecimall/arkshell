@@ -1,0 +1,29 @@
+# Verify native C++ in-process (.dylib/.so) and C++ JSON-RPC 2.0 plugins end-to-end
+ext=so
+if [ "$(uname -s)" = "Darwin" ]; then ext=dylib; fi
+tmpd=$(mktemp -d /tmp/ark_plug_test.XXXXXX)
+
+# 1. Build and load native C++ shared-library plugin
+c++ -std=c++20 -O2 -shared -fPIC -Isdk/cpp sdk/cpp/examples/native_demo.cpp -o "$tmpd/native_demo.$ext"
+ark-plugin load "$tmpd/native_demo.$ext" --as cppnat
+cpp-native hi | grep -q "cpp-native: hi (cwd=" && echo "NAT_HI_OK"
+cpp-native env
+echo "ENV=$CPP_NATIVE_VAR"
+cpp-native table | grep -q "cpp-native-demo" && echo "NAT_TABLE_OK"
+ark-plugin info cppnat | grep -q "native-lib" && echo "NAT_INFO_OK"
+ark-plugin unload cppnat
+echo "NAT_UNLOAD=$?"
+
+# 2. Build and load C++ JSON-RPC 2.0 plugin (commands, streaming, tables, env)
+c++ -std=c++20 -O2 -Isdk/cpp sdk/cpp/examples/rpc_demo.cpp -o "$tmpd/rpc_demo"
+ark-plugin load "$tmpd/rpc_demo" --as cpprpc
+cpp-rpc hi | grep -q "cpp-rpc: hi (cwd=" && echo "RPC_HI_OK"
+cpp-rpc stream
+cpp-rpc env
+echo "RPC_ENV=$CPP_RPC_VAR"
+cpp-rpc table | grep -q "cpp-rpc-demo" && echo "RPC_TABLE_OK"
+ark-plugin info cpprpc | grep -q "JSON-RPC 2.0" && echo "RPC_INFO_OK"
+ark-plugin unload cpprpc
+echo "RPC_UNLOAD=$?"
+
+rm -rf "$tmpd"

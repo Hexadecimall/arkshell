@@ -1662,6 +1662,25 @@ void ptyClose(Pty* p) {
     delete p;
 }
 
+void* dlOpen(const std::string& path, std::string& errOut) {
+    errOut.clear();
+    HMODULE h = LoadLibraryA(path.c_str());
+    if (!h) {
+        DWORD code = GetLastError();
+        errOut = "LoadLibraryA failed (error " + std::to_string((unsigned long)code) + ")";
+    }
+    return reinterpret_cast<void*>(h);
+}
+
+void* dlSym(void* handle, const char* symbol) {
+    if (!handle || !symbol) return nullptr;
+    return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(handle), symbol));
+}
+
+void dlClose(void* handle) {
+    if (handle) FreeLibrary(reinterpret_cast<HMODULE>(handle));
+}
+
 } // namespace platform
 
 #endif // _WIN32

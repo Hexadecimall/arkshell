@@ -9,6 +9,7 @@
 #include "hooks.h"
 #include "jobs.h"
 #include "platform.h"
+#include "plugins.h"
 #include "win_compat.h"
 #include <algorithm>
 #include <cctype>
@@ -1144,6 +1145,14 @@ std::vector<CompletionItem> completeCommandArgs(
     ensureNativeLoaded(cmd, state);
 
     std::vector<CompletionItem> items;
+
+    // 1b. Registered JSON-RPC & native C/C++/Rust plugin completers
+    {
+        bool plugSuppress = false;
+        auto pres = arkplugins::queryPluginCompletions(cmd, words, wordIdx, curWord, state, plugSuppress);
+        if (plugSuppress) suppressFiles = true;
+        items.insert(items.end(), pres.begin(), pres.end());
+    }
 
     // 2. Session-registered Bash specs (`complete -F/-W/... cmd`)
     bool rlIcase = arkedit::readlineBool("completion-ignore-case", false);

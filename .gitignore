@@ -15,6 +15,11 @@
 /build-win/
 /build-linux-*/
 /build-asan/
+sdk/rust/*/target/
+sdk/rust/*/Cargo.lock
+sdk/**/*.dylib
+sdk/**/*.so
+sdk/**/*.dll
 *.exe
 *.o
 *.d

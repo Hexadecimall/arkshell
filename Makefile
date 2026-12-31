@@ -16,7 +16,7 @@ DEP := $(OBJ:.o=.d)
 # against an OLD struct layout links against new ones -- an ABI mismatch that
 # corrupts the heap (manifested as random "pointer being freed was not
 # allocated" / "__next_prime overflow" aborts). Learned the hard way, twice.
-CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Isrc -MMD -MP
+CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Isrc -Isdk/cpp -MMD -MP
 
 # GPU telemetry (chrome's HwStats) reads IOKit/IOAccelerator on macOS -- link the
 # frameworks there only, so the Linux build is unaffected.
@@ -25,7 +25,7 @@ UNAME_S := $(shell uname)
 ifeq ($(UNAME_S),Darwin)
 LDLIBS += -framework IOKit -framework CoreFoundation
 else ifeq ($(UNAME_S),Linux)
-LDLIBS += -lutil -lpthread
+LDLIBS += -lutil -lpthread -ldl
 endif
 endif
 
@@ -46,7 +46,7 @@ build/%.o: src/%.cpp
 # are bundled), MinGW-w64 (`x86_64-w64-mingw32-g++`), or Zig (`zig c++ -target
 # x86_64-windows-gnu`). Override with `make windows WIN_CXX=...`.
 WIN_CXX ?= $(shell if command -v llvm >/dev/null 2>&1 && llvm c++ -target x86_64-windows-gnu -std=c++20 -include iostream -fsyntax-only -x c++ /dev/null >/dev/null 2>&1; then echo "llvm c++ -target x86_64-windows-gnu"; elif command -v x86_64-w64-mingw32-g++ >/dev/null 2>&1; then echo x86_64-w64-mingw32-g++; else echo "zig c++ -target x86_64-windows-gnu"; fi)
-WIN_CXXFLAGS := -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Isrc -MMD -MP
+WIN_CXXFLAGS := -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Isrc -Isdk/cpp -MMD -MP
 WIN_LDFLAGS := -s
 WIN_LDLIBS := -lws2_32 -ladvapi32
 WIN_SRC := $(filter-out src/platform_posix.cpp,$(wildcard src/*.cpp))
@@ -90,9 +90,9 @@ windows-sign: windows
 LINUX_ARCH ?= x86_64
 LINUX_GLIBC ?= 2.28
 LINUX_CXX ?= $(shell if command -v llvm >/dev/null 2>&1 && llvm c++ -target $(LINUX_ARCH)-linux-musl -std=c++20 -include iostream -fsyntax-only -x c++ /dev/null >/dev/null 2>&1; then echo "llvm c++ -target $(LINUX_ARCH)-linux-musl"; else echo "zig c++ -target $(LINUX_ARCH)-linux-gnu.$(LINUX_GLIBC)"; fi)
-LINUX_CXXFLAGS := -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Isrc -MMD -MP
+LINUX_CXXFLAGS := -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Isrc -Isdk/cpp -MMD -MP
 LINUX_LDFLAGS := -s
-LINUX_LDLIBS ?= $(if $(findstring musl,$(LINUX_CXX)),,-lutil -lpthread)
+LINUX_LDLIBS ?= $(if $(findstring musl,$(LINUX_CXX)),,-lutil -lpthread -ldl)
 LINUX_SRC := $(filter-out src/platform_windows.cpp,$(wildcard src/*.cpp))
 LINUX_OBJ := $(LINUX_SRC:src/%.cpp=build-linux-$(LINUX_ARCH)/%.o)
 LINUX_DEP := $(LINUX_OBJ:.o=.d)

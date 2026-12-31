@@ -12,6 +12,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
@@ -436,6 +437,25 @@ void ptyClose(Pty* p) {
     if (!p) return;
     if (p->master >= 0) close(p->master);
     delete p;
+}
+
+void* dlOpen(const std::string& path, std::string& errOut) {
+    errOut.clear();
+    void* h = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        const char* e = ::dlerror();
+        errOut = e ? e : "dlopen failed";
+    }
+    return h;
+}
+
+void* dlSym(void* handle, const char* symbol) {
+    if (!handle || !symbol) return nullptr;
+    return ::dlsym(handle, symbol);
+}
+
+void dlClose(void* handle) {
+    if (handle) ::dlclose(handle);
 }
 
 } // namespace platform
