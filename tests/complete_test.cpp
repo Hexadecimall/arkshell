@@ -1,4 +1,5 @@
 #include "../src/complete.h"
+#include "../src/arkfeatures.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
@@ -166,6 +167,32 @@ static void test_quote_completion_as() {
     assert(quoteCompletionAs("alpha.txt", 0) == "alpha.txt");
 }
 
+static void test_manpage_and_help_flag_completion() {
+    // Ark built-in CLI flags (instant, cross-platform)
+    auto arkFlags = manPageFlagsWithDesc("ark", "--syn");
+    assert(!arkFlags.empty());
+    bool foundPwsh = false;
+    for (const auto& f : arkFlags) if (f.flag == "--syntax-pwsh=") foundPwsh = true;
+    assert(foundPwsh);
+
+    // PowerShell cmdlet flags (case-insensitive, cross-platform including Windows)
+    auto gciFlags = manPageFlagsWithDesc("Get-ChildItem", "-rec");
+    assert(gciFlags.size() == 1 && gciFlags[0].flag == "-Recurse" && !gciFlags[0].desc.empty());
+
+    // Man-page scraping for `ls` must find real flags and NOT BSD synopsis clusters
+    auto lsFlags = manPageFlagsWithDesc("ls", "-");
+    assert(!lsFlags.empty());
+    bool hasL = false;
+    for (const auto& f : lsFlags) {
+        if (f.flag == "-l") hasL = true;
+        assert(f.flag.size() < 28); // never leak `-ABCFGHILOPRSTUW...`
+    }
+    assert(hasL);
+
+    // Windows path unquote preserves backslashes cleanly
+    assert(unquoteWord("C:\\Users\\demo") == "C:\\Users\\demo");
+}
+
 int main() {
     test_word_under_cursor_simple();
     test_word_under_cursor_mid_word();
@@ -184,5 +211,6 @@ int main() {
     test_quote_completion();
     test_quote_completion_as();
     test_word_under_cursor_quoted();
+    test_manpage_and_help_flag_completion();
     std::cout << "all complete word/position tests passed\n";
 }

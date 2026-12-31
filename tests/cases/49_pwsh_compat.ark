@@ -1,4 +1,4 @@
-# PowerShell compatibility layer (ARK_COMPAT_PWSH)
+# Native PowerShell syntax & cmdlets (ARK_SYNTAX_PWSH)
 tmp=/tmp/ark_pwsh_test_$$
 rm -rf "$tmp"
 New-Item -ItemType Directory -Path "$tmp" >/dev/null
@@ -54,5 +54,5 @@ ps_greet "alias_ok"
 # $SHELL is populated
 test -n "$SHELL" && echo "shell_set:yes"
 
-# Disabling ARK_COMPAT_PWSH=0 disables cmdlet & $env: handling cleanly
-ARK_COMPAT_PWSH=0 ./ark -c 'type Write-Output >/dev/null 2>&1 || echo pwsh_disabled'
+# Disabling ARK_SYNTAX_PWSH=0 disables cmdlet & $env: handling cleanly
+ARK_SYNTAX_PWSH=0 ./ark -c 'type Write-Output >/dev/null 2>&1 || echo pwsh_disabled'

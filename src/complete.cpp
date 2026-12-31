@@ -38,13 +38,24 @@ std::pair<size_t, std::string> wordUnderCursor(const std::string& buf, size_t cu
 // `'My Doc` looks up the real filename "My Doc". Unterminated quotes are
 // normal mid-typing and are handled the same as closed ones.
 std::string unquoteWord(const std::string& w) {
+    bool winDrive = (w.size() >= 3 && std::isalpha((unsigned char)w[0]) && w[1] == ':' && w[2] == '\\');
     std::string out;
     bool inS = false, inD = false;
     for (size_t i = 0; i < w.size(); i++) {
         char c = w[i];
         if (c == '\'' && !inD) { inS = !inS; continue; }
         if (c == '"' && !inS) { inD = !inD; continue; }
-        if (c == '\\' && !inS && i + 1 < w.size()) { out += w[++i]; continue; }
+        if (c == '\\' && !inS && i + 1 < w.size()) {
+            if (winDrive && w[i + 1] != ' ') { out += c; continue; }
+#ifdef _WIN32
+            if (!inD && (std::isalnum((unsigned char)w[i + 1]) || w[i + 1] == '.' || w[i + 1] == '_' || w[i + 1] == '-')) {
+                out += c;
+                continue;
+            }
+#endif
+            out += w[++i];
+            continue;
+        }
         out += c;
     }
     return out;
@@ -52,9 +63,15 @@ std::string unquoteWord(const std::string& w) {
 
 // Does this text need quoting to survive as a single shell word?
 static bool needsQuoting(const std::string& s) {
+    bool winPath = (s.size() >= 3 && std::isalpha((unsigned char)s[0]) && s[1] == ':' && s[2] == '\\');
     static const std::string special = " \t\n|&;<>()$`\\\"'*?[]{}#!";
-    for (char c : s)
+    for (char c : s) {
+        if (c == '\\' && winPath) continue;
+#ifdef _WIN32
+        if (c == '\\') continue;
+#endif
         if (special.find(c) != std::string::npos) return true;
+    }
     return false;
 }
 
@@ -371,8 +388,17 @@ std::vector<std::string> completePath(const std::string& partial) {
     // also means the caller's separator step sees a value already ending in '/'
     // and doesn't tack a space on.
     if (partial == "~") return {"~/"};
+#ifdef _WIN32
+    if (partial.size() == 2 && std::isalpha((unsigned char)partial[0]) && partial[1] == ':')
+        return {partial + "\\"};
+#endif
     std::string dir, prefix;
-    auto slash = partial.find_last_of('/');
+#ifdef _WIN32
+    auto slash = partial.find_last_of("/\\");
+#else
+    bool winDrive = (partial.size() >= 3 && std::isalpha((unsigned char)partial[0]) && partial[1] == ':' && partial[2] == '\\');
+    auto slash = winDrive ? partial.find_last_of("/\\") : partial.find_last_of('/');
+#endif
     if (slash == std::string::npos) {
         dir = "";
         prefix = partial;
@@ -392,7 +418,14 @@ std::vector<std::string> completePath(const std::string& partial) {
         std::string name = entry->d_name;
         if (name == "." || name == "..") continue;
         if (!showHidden && !name.empty() && name[0] == '.') continue;
+#ifdef _WIN32
+        bool match = name.size() >= prefix.size();
+        for (size_t k = 0; match && k < prefix.size(); k++)
+            if (std::tolower((unsigned char)name[k]) != std::tolower((unsigned char)prefix[k])) match = false;
+        if (match) {
+#else
         if (name.rfind(prefix, 0) == 0) {
+#endif
             results.push_back(dir + name); // `dir` (possibly "" or "~/") preserved as typed
         }
     }

@@ -32,6 +32,7 @@ void Lexer::skipSpacesAndComments() {
         while (!atEnd()) {
             if (peek() == ' ' || peek() == '\t') { advance(); continue; }
             if (peek() == '\\' && peek(1) == '\n') { advance(); advance(); continue; }
+            if (peek() == '\\' && peek(1) == '\r' && peek(2) == '\n') { advance(); advance(); advance(); continue; }
             break;
         }
         if (peek() == '#') {
@@ -100,6 +101,26 @@ Token Lexer::lexWord() {
     size_t startPos = pos_;
     std::string out;
     int bracketDepth = 0;
+    // Recognize Windows paths so backslashes act as literal path separators
+    // instead of POSIX escape chars (`C:\Users\name` stays `C:\Users\name`,
+    // never `C:Usersname`, and `cd C:\` stays `C:\` rather than continuing).
+    bool winPathWord = (pos_ + 2 < src_.size() &&
+                        std::isalpha((unsigned char)src_[pos_]) &&
+                        src_[pos_ + 1] == ':' && src_[pos_ + 2] == '\\');
+#ifdef _WIN32
+    if (!winPathWord && pos_ + 2 < src_.size() && src_[pos_] == '\\' && src_[pos_ + 1] == '\\' &&
+        (std::isalnum((unsigned char)src_[pos_ + 2]) || src_[pos_ + 2] == '.' || src_[pos_ + 2] == '_')) {
+        for (size_t sp = pos_ + 3; sp < src_.size() && !std::isspace((unsigned char)src_[sp]); sp++) {
+            if (src_[sp] == '\\') { winPathWord = true; break; }
+        }
+    }
+    if (!winPathWord && pos_ + 1 < src_.size() && src_[pos_] == '.' && src_[pos_ + 1] == '\\') {
+        winPathWord = true;
+    }
+    if (!winPathWord && pos_ + 2 < src_.size() && src_[pos_] == '.' && src_[pos_ + 1] == '.' && src_[pos_ + 2] == '\\') {
+        winPathWord = true;
+    }
+#endif
     auto hasClosingBracketOnLine = [&]() {
         int bd = 0;
         for (size_t p = pos_; p < src_.size() && src_[p] != '\n'; p++) {
@@ -192,6 +213,10 @@ Token Lexer::lexWord() {
             while (!atEnd() && peek() != '"') {
                 if (peek() == '\\' && peek(1) == '\n') {
                     advance(); advance(); // line continuation inside "...": drop both
+                } else if (peek() == '\\' && peek(1) == '\r' && peek(2) == '\n') {
+                    advance(); advance(); advance();
+                } else if (peek() == '\\' && peek(1) == '\0') {
+                    throw ParseError(line_, col_, "incomplete line continuation", true);
                 } else if (peek() == '\\' && peek(1) == '$') {
                     advance(); // drop backslash
                     out += '\x02';
@@ -268,19 +293,45 @@ Token Lexer::lexWord() {
         }
         if (c == '\\') {
             advance();
-            if (!atEnd()) {
-                if (peek() == '\n') advance(); // line continuation: drop backslash+newline
-                else {
-                    // A backslash escapes the next char, making it fully LITERAL --
-                    // no field-splitting, no globbing, no expansion -- exactly like
-                    // single-quoting that one char. Wrap it in the single-quote
-                    // sentinel (\x02) so every later stage skips it; without this the
-                    // backslash was just dropped and an escaped space still split the
-                    // word, so `/path\ with\ spaces` broke into three arguments.
+            if (winPathWord) {
+                // Inside a Windows path (`C:\Users\name`, `C:\Users\demo\`, `.\dir\file`),
+                // preserve `\` literally (even before `\n` or EOF!) while still honoring
+                // `\ ` for escaped spaces (`C:\Program\ Files`).
+                if (!atEnd() && peek() == ' ') {
                     out += '\x02';
                     out += advance();
                     out += '\x02';
+                } else {
+                    out += '\x02';
+                    out += '\\';
+                    out += '\x02';
                 }
+                continue;
+            }
+            if (atEnd()) {
+                throw ParseError(line_, col_, "incomplete line continuation", true);
+            }
+            if (peek() == '\n') advance(); // line continuation: drop backslash+newline
+            else if (peek() == '\r' && peek(1) == '\n') { advance(); advance(); }
+#ifdef _WIN32
+            else if (!out.empty() && out[0] != '-' &&
+                     (std::isalnum((unsigned char)peek()) || peek() == '.' || peek() == '_' || peek() == '-')) {
+                // Relative Windows path like `src\main.cpp`: keep `\` literally.
+                out += '\x02';
+                out += '\\';
+                out += '\x02';
+            }
+#endif
+            else {
+                // A backslash escapes the next char, making it fully LITERAL --
+                // no field-splitting, no globbing, no expansion -- exactly like
+                // single-quoting that one char. Wrap it in the single-quote
+                // sentinel (\x02) so every later stage skips it; without this the
+                // backslash was just dropped and an escaped space still split the
+                // word, so `/path\ with\ spaces` broke into three arguments.
+                out += '\x02';
+                out += advance();
+                out += '\x02';
             }
             continue;
         }

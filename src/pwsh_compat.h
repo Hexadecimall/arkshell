@@ -42,6 +42,11 @@ bool looksLikePwshSyntax(const std::string& src);
 // control builtins like `exit`/`export ARK_*`/`ark-*`).
 bool shouldRunAsPwsh(const std::string& src, const ShellState& state);
 
+// True when a PowerShell snippet is syntactically incomplete (trailing backtick
+// line continuation, unclosed braces/parens/brackets/quotes/here-strings, or
+// trailing pipe) and the interactive REPL should prompt for continuation input.
+bool isIncompletePwsh(const std::string& src);
+
 // Execute a PowerShell snippet/script with live CWD, env, and variable sync back
 // into `state`. Uses `pwsh`/`powershell` when available, with a built-in native
 // C++ PowerShell evaluator fallback when no external PowerShell binary is installed.

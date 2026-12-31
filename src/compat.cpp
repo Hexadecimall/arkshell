@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <regex>
 #include <sstream>
+#include <unordered_set>
 #include <vector>
 
 namespace arkcompat {
@@ -35,74 +37,57 @@ SyntaxMode parseSyntaxMode(const char* v, SyntaxMode def) {
     return def;
 }
 
-// Evaluates the optional comma-separated ARK_COMPAT preset mask
-// (e.g. "bash,zsh,fish", "bash,fish", "all", "none"). Returns `def` when
-// ARK_COMPAT is unset or empty.
-bool presetIncludes(const char* key, bool def) {
-    const char* raw = getenv("ARK_COMPAT");
-    if (!raw || !*raw) return def;
-    std::string s = lowerTrim(raw);
-    if (s == "all" || s == "*") return true;
-    if (s == "none" || s == "off" || s == "0") return false;
-    size_t pos = 0;
-    while (pos <= s.size()) {
-        size_t comma = s.find(',', pos);
-        std::string tok = lowerTrim(comma == std::string::npos ? s.substr(pos) : s.substr(pos, comma - pos));
-        if (tok == key || tok == "all") return true;
-        if (comma == std::string::npos) break;
-        pos = comma + 1;
+std::string stripQuotedForDetect(const std::string& src) {
+    std::string out = src;
+    bool inSq = false, inDq = false;
+    for (size_t i = 0; i < out.size(); i++) {
+        char c = out[i];
+        if (!inSq && !inDq && c == '\\' && i + 1 < out.size()) { i++; continue; }
+        if (!inDq && c == '\'') { inSq = !inSq; continue; }
+        if (!inSq && c == '"')  { inDq = !inDq; continue; }
+        if (inSq) out[i] = ' ';
     }
-    return false;
+    return out;
+}
+
+std::string firstWordToken(const std::string& src) {
+    size_t i = src.find_first_not_of(" \t\r\n");
+    if (i == std::string::npos) return "";
+    size_t j = i;
+    while (j < src.size() && !std::isspace((unsigned char)src[j]) &&
+           src[j] != ';' && src[j] != '|' && src[j] != '(') j++;
+    return src.substr(i, j - i);
 }
 
 } // namespace
 
-bool bashEnabled() {
-    bool def = presetIncludes("bash", true);
-    return parseBoolFlag(getenv("ARK_COMPAT_BASH"), def);
-}
-
-bool zshEnabled() {
-    bool def = presetIncludes("zsh", true);
-    return parseBoolFlag(getenv("ARK_COMPAT_ZSH"), def);
-}
-
-bool fishEnabled() {
-    bool def = presetIncludes("fish", true);
-    return parseBoolFlag(getenv("ARK_COMPAT_FISH"), def);
-}
-
-bool pwshEnabled() {
-    bool def = presetIncludes("pwsh", false) || presetIncludes("powershell", true);
-    return parseBoolFlag(getenv("ARK_COMPAT_PWSH"), def);
-}
-
-bool pluginsEnabled() {
-    return parseBoolFlag(getenv("ARK_COMPAT_PLUGINS"), true);
-}
-
-bool rpcPluginsEnabled() {
-    return pluginsEnabled() && parseBoolFlag(getenv("ARK_COMPAT_RPC_PLUGINS"), true);
-}
-
 SyntaxMode syntaxBashMode() {
-    if (!bashEnabled()) return SyntaxMode::Off;
     return parseSyntaxMode(getenv("ARK_SYNTAX_BASH"), SyntaxMode::Auto);
 }
 
 SyntaxMode syntaxZshMode() {
-    if (!zshEnabled()) return SyntaxMode::Off;
     return parseSyntaxMode(getenv("ARK_SYNTAX_ZSH"), SyntaxMode::Auto);
 }
 
 SyntaxMode syntaxFishMode() {
-    if (!fishEnabled()) return SyntaxMode::Off;
     return parseSyntaxMode(getenv("ARK_SYNTAX_FISH"), SyntaxMode::Auto);
 }
 
 SyntaxMode syntaxPwshMode() {
-    if (!pwshEnabled()) return SyntaxMode::Off;
     return parseSyntaxMode(getenv("ARK_SYNTAX_PWSH"), SyntaxMode::Auto);
+}
+
+bool bashEnabled() { return syntaxBashMode() != SyntaxMode::Off; }
+bool zshEnabled()  { return syntaxZshMode()  != SyntaxMode::Off; }
+bool fishEnabled() { return syntaxFishMode() != SyntaxMode::Off; }
+bool pwshEnabled() { return syntaxPwshMode() != SyntaxMode::Off; }
+
+bool pluginsEnabled() {
+    return parseBoolFlag(getenv("ARK_PLUGINS"), true);
+}
+
+bool rpcPluginsEnabled() {
+    return pluginsEnabled() && parseBoolFlag(getenv("ARK_RPC_PLUGINS"), true);
 }
 
 const char* syntaxModeName(SyntaxMode m) {
@@ -112,6 +97,78 @@ const char* syntaxModeName(SyntaxMode m) {
         case SyntaxMode::Always: return "always";
     }
     return "auto";
+}
+
+bool looksLikeZshSyntax(const std::string& src) {
+    if (src.empty()) return false;
+    std::string masked = stripQuotedForDetect(src);
+    std::string w0 = firstWordToken(src);
+
+    // 1. Zsh parameter expansion flags: `${(k)var}`, `${(f)...}`, `${(L)...}`, etc.
+    if (masked.find("${(") != std::string::npos) return true;
+    // 2. Zsh subscript flags: `[(r)...]`, `[(R)...]`, `[(i)...]`, `[(I)...]`, `[(k)...]`
+    static const std::regex kZshSubFlag(R"(\[\([rRiIwkK][^)]*\))");
+    if (std::regex_search(masked, kZshSubFlag)) return true;
+    // 3. Zsh extended glob flags: `(#i)`, `(#a1)`, `(#q...)`, `(#m)`, `(#b)`
+    static const std::regex kZshGlobFlag(R"(\(#[iaqmbcI][^)]*\))");
+    if (std::regex_search(masked, kZshGlobFlag)) return true;
+    // 4. Zsh anonymous function: `() { ... }`
+    static const std::regex kZshAnonFn(R"((?:^|[;\n|&])[ \t]*\(\)[ \t]*\{)");
+    if (std::regex_search(masked, kZshAnonFn)) return true;
+    // 5. Zsh `=(cmd)` temp-file process substitution
+    static const std::regex kZshEqProcSub(R"((?:^|[ \t])=\()");
+    if (std::regex_search(masked, kZshEqProcSub)) return true;
+    // 6. Zsh colon history modifiers inside `${var:t|h|r|e|u|l|a|A|P}` (not numeric slice `${var:0:2}`)
+    static const std::regex kZshMod(R"(\$\{[A-Za-z_][A-Za-z0-9_]*:[threulaAPqQ](?::[threulaAPqQ])*\})");
+    if (std::regex_search(masked, kZshMod)) return true;
+    // 7. Zsh-specific builtins / syntax leaders
+    static const std::unordered_set<std::string> kZshCmds = {
+        "setopt", "unsetopt", "autoload", "zstyle", "bindkey", "zle",
+        "compdef", "compctl", "zmodload", "zparseopts", "add-zsh-hook",
+        "repeat", "emulate", "vared", "rehash",
+    };
+    if (kZshCmds.count(w0) > 0) return true;
+    if (w0 == "print" && (masked.find(" -P") != std::string::npos ||
+                          masked.find(" -l") != std::string::npos ||
+                          masked.find(" -r") != std::string::npos))
+        return true;
+    if (w0 == "typeset" && (masked.find(" -U") != std::string::npos ||
+                            masked.find(" -T") != std::string::npos))
+        return true;
+    return false;
+}
+
+bool looksLikeBashSyntax(const std::string& src) {
+    if (src.empty()) return false;
+    std::string masked = stripQuotedForDetect(src);
+    std::string w0 = firstWordToken(src);
+
+    // 1. Bash-specific builtins
+    static const std::unordered_set<std::string> kBashCmds = {
+        "shopt", "mapfile", "readarray", "compgen", "coproc",
+    };
+    if (kBashCmds.count(w0) > 0) return true;
+    if (w0 == "declare" && (masked.find(" -A") != std::string::npos ||
+                            masked.find(" -a") != std::string::npos ||
+                            masked.find(" -n") != std::string::npos ||
+                            masked.find(" -l") != std::string::npos ||
+                            masked.find(" -u") != std::string::npos))
+        return true;
+    if (w0 == "bind" && masked.find(" -x") != std::string::npos) return true;
+    // 2. Bash indirect / keys / prefix expansion `${!arr[@]}`, `${!var}`
+    if (masked.find("${!") != std::string::npos) return true;
+    // 3. Bash case-conversion & transform operators: `${v^^}`, `${v,,}`, `${v@Q}`
+    static const std::regex kBashParamOp(R"(\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?(?:\^\^|,,|@[QEPaAuULK])\})");
+    if (std::regex_search(masked, kBashParamOp)) return true;
+    // 4. Bash special arrays
+    if (masked.find("BASH_REMATCH") != std::string::npos ||
+        masked.find("BASH_VERSINFO") != std::string::npos ||
+        masked.find("PIPESTATUS") != std::string::npos)
+        return true;
+    // 5. Bash extglob `@(...)`, `!(...)`, `+(...)`
+    static const std::regex kBashExtglob(R"((?:^|[ \t/=])[@+!]\([^)]+\))");
+    if (std::regex_search(masked, kBashExtglob)) return true;
+    return false;
 }
 
 bool completeNativeEnabled() {
@@ -192,18 +249,21 @@ std::vector<std::string> customConfigPaths() {
     return out;
 }
 
+std::string activeConfigPath() {
+    auto custom = customConfigPaths();
+    if (!custom.empty()) return custom[0];
+    const char* h = getenv("HOME");
+    return std::string(h ? h : "") + "/.config/ark/ark.config";
+}
+
 std::string summary() {
     std::ostringstream os;
-    os << "compat: bash=" << (bashEnabled() ? "on" : "off")
-       << " zsh=" << (zshEnabled() ? "on" : "off")
-       << " fish=" << (fishEnabled() ? "on" : "off")
-       << " pwsh=" << (pwshEnabled() ? "on" : "off")
-       << " plugins=" << (pluginsEnabled() ? "on" : "off")
-       << " rpc=" << (rpcPluginsEnabled() ? "on" : "off")
-       << " | syntax: bash=" << syntaxModeName(syntaxBashMode())
+    os << "syntax: bash=" << syntaxModeName(syntaxBashMode())
        << " zsh=" << syntaxModeName(syntaxZshMode())
        << " fish=" << syntaxModeName(syntaxFishMode())
        << " pwsh=" << syntaxModeName(syntaxPwshMode())
+       << " | plugins=" << (pluginsEnabled() ? "on" : "off")
+       << " rpc=" << (rpcPluginsEnabled() ? "on" : "off")
        << " | complete: native=" << (completeNativeEnabled() ? "on" : "off")
        << " fish=" << (completeFishEnabled() ? "on" : "off")
        << " bash=" << (completeBashEnabled() ? "on" : "off")

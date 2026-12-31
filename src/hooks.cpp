@@ -694,6 +694,14 @@ static bool runBuiltinWidget(const std::string& name, LiveEditorContext& ctx) {
         if (ctx.historyPrefixSearch) ctx.historyPrefixSearch(false);
         ctx.needsRedraw = true; return true;
     }
+    if (name == "previous-history" || name == "up-line-or-history") {
+        if (ctx.historyStep) ctx.historyStep(true);
+        ctx.needsRedraw = true; return true;
+    }
+    if (name == "next-history" || name == "down-line-or-history") {
+        if (ctx.historyStep) ctx.historyStep(false);
+        ctx.needsRedraw = true; return true;
+    }
     if (name == "accept-line" || name == "execute") { ctx.acceptLine = true; return true; }
     if (name == "send-break" || name == "cancel" || name == "abort") { ctx.cancelLine = true; return true; }
     if (name == "kill-line") {
@@ -1026,16 +1034,25 @@ int b_bind(const std::vector<std::string>& argv, ShellState&) {
         return 0;
     }
     // Fish / Ark form: `bind <key> <action...>`
+    // Recognize built-in editor widget names when passed as a single token so
+    // `bind '\ck' kill-line` runs the native widget instead of spawning a command.
     std::string action = specs[1];
     for (size_t k = 2; k < specs.size(); k++) action += " " + specs[k];
-    bindKey(specs[0], action, false, true);
+    bool isWidget = (specs.size() == 2) &&
+                    (std::find(kRlFuncs.begin(), kRlFuncs.end(), action) != kRlFuncs.end() ||
+                     action == "up-line-or-history" || action == "down-line-or-history" ||
+                     action == "history-beginning-search-backward" || action == "history-beginning-search-forward" ||
+                     action == "send-break" || action == "cancel" || action == "repaint" ||
+                     action == "redisplay" || action == "reset-prompt" || action == "noop" ||
+                     action == "do-nothing" || !lookupWidget(action).empty());
+    bindKey(specs[0], action, false, !isWidget);
     return 0;
 }
 
 // Zsh `bindkey [-s|-r|-e|-v|-M map] [key [widget]]`
 int b_bindkey(const std::vector<std::string>& argv, ShellState& state) {
     if (!arkcompat::zshEnabled()) {
-        std::cerr << "bindkey: zsh compatibility disabled (set ARK_COMPAT_ZSH=1)\n";
+        std::cerr << "bindkey: zsh syntax disabled (set ARK_SYNTAX_ZSH=auto)\n";
         return 1;
     }
     if (argv.size() == 1 || (argv.size() == 2 && argv[1] == "-L")) {

@@ -1,4 +1,5 @@
 #include "../src/lexer.h"
+#include "../src/parser.h"
 #include <cassert>
 #include <iostream>
 
@@ -94,6 +95,50 @@ static void test_nested_command_substitution_stays_one_word() {
     assert(toks[1].text == "$(echo $(echo deep))");
 }
 
+static void test_trailing_backslash_continuation_and_win_paths() {
+    bool threwIncomplete = false;
+    try {
+        Lexer lex("ark -h\\");
+        (void)lex.tokenize();
+    } catch (const ParseError& e) {
+        threwIncomplete = e.incomplete;
+    }
+    assert(threwIncomplete);
+
+    threwIncomplete = false;
+    try {
+        Lexer lex("echo hi \\");
+        (void)lex.tokenize();
+    } catch (const ParseError& e) {
+        threwIncomplete = e.incomplete;
+    }
+    assert(threwIncomplete);
+
+    {
+        Lexer lex("ark -h\\\n--version");
+        auto toks = lex.tokenize();
+        assert(toks.size() == 3);
+        assert(toks[1].text == "-h--version");
+    }
+
+    {
+        Lexer lex("echo C:\\Users\\demo");
+        auto toks = lex.tokenize();
+        assert(toks.size() == 3);
+        std::string plain;
+        for (char ch : toks[1].text) if (ch != '\x01' && ch != '\x02') plain += ch;
+        assert(plain == "C:\\Users\\demo");
+    }
+    {
+        Lexer lex("cd C:\\");
+        auto toks = lex.tokenize();
+        assert(toks.size() == 3);
+        std::string plain;
+        for (char ch : toks[1].text) if (ch != '\x01' && ch != '\x02') plain += ch;
+        assert(plain == "C:\\");
+    }
+}
+
 int main() {
     test_simple_words();
     test_single_quotes_are_literal();
@@ -104,5 +149,6 @@ int main() {
     test_keywords();
     test_bare_command_substitution_stays_one_word();
     test_nested_command_substitution_stays_one_word();
+    test_trailing_backslash_continuation_and_win_paths();
     std::cout << "all lexer word/quote tests passed\n";
 }

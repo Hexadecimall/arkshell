@@ -45,8 +45,8 @@ bash_plug_hi
 zsh_plug_hi
 fish_plug_hi
 
-# Verify toggling ARK_COMPAT_ZSH=0 skips zsh plugin while keeping bash+fish active
-ARK_COMPAT_ZSH=0 ./ark -c "ark-plugin load '$pdir/zsh_plug'; ark-plugin load '$pdir/bash_plug'; type zsh_plug_hi >/dev/null 2>&1 || echo zsh_skipped; bash_plug_hi"
+# Verify toggling ARK_SYNTAX_ZSH=0 skips zsh plugin while keeping bash+fish active
+ARK_SYNTAX_ZSH=0 ./ark -c "ark-plugin load '$pdir/zsh_plug'; ark-plugin load '$pdir/bash_plug'; type zsh_plug_hi >/dev/null 2>&1 || echo zsh_skipped; bash_plug_hi"
 
 # Foreign-shell bridge (bash & zsh): env, alias, and bridged function proxy!
 cat > "$pdir/foreign_bash.sh" <<'EOF'

@@ -37,4 +37,9 @@ namespace arkinput {
     // rather than buffered user input. Returns 1 on a byte, 0 on EOF, -1 on
     // error, -2 on timeout.
     int readRawTimed(char& out, int timeoutMs);
+
+    // Move any extra bytes buffered by readRawTimed() (e.g. from a Windows
+    // console burst during DSR) back into the shared FIFO in exact order so
+    // pasted lines can never be stranded.
+    void flushRawPending();
 }

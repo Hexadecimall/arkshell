@@ -686,6 +686,18 @@ bool looksLikeFishSyntax(const std::string& src) {
         }
         if ((w0 == "and" || w0 == "or") && w.size() >= 2) return true;
         if (w0 == "not" && w.size() >= 2) return true;
+        // Unambiguous Fish `set` flags (`set -g`, `set -gx`, `set -l`, `set -U`, `set -q`, `set --export`)
+        if (w0 == "set" && w.size() >= 2 && w[1].size() >= 2 && w[1][0] == '-') {
+            const std::string& fl = w[1];
+            if (fl == "--global" || fl == "--local" || fl == "--universal" || fl == "--export" || fl == "--query" || fl == "--erase")
+                return true;
+            if (fl[1] != '-') {
+                for (size_t k = 1; k < fl.size(); k++) {
+                    if (fl[k] == 'g' || fl[k] == 'l' || fl[k] == 'U' || fl[k] == 'q' || fl[k] == 'S')
+                        return true;
+                }
+            }
+        }
     }
     if (hasPosixCloser) return false;
     return hasFishOpener && hasEnd;
@@ -1167,7 +1179,7 @@ std::string transpileFishToArk(const std::string& fishSrc) {
 
 int execFishSource(const std::string& fishSrc, const std::string& filename, ShellState& state) {
     if (!arkcompat::fishEnabled()) {
-        std::cerr << "ark: fish compatibility disabled (set ARK_COMPAT_FISH=1 to run " << filename << ")\n";
+        std::cerr << "ark: fish syntax disabled (set ARK_SYNTAX_FISH=auto to run " << filename << ")\n";
         return 1;
     }
     struct FishModeGuard {

@@ -51,3 +51,8 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                                      ShellState* state = nullptr,
                                      const std::string& rightPrompt = "",
                                      const std::function<std::pair<std::string, std::string>()>& rebuildPrompt = {});
+
+// True if the most recent readLine() call was cancelled via Ctrl-C or Escape
+// (as opposed to submitting an empty line with Enter). Used by the REPL loop to
+// abort multi-line continuations cleanly.
+bool readLineWasCancelled();

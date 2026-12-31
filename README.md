@@ -60,10 +60,11 @@ for f in *.md; do echo "$f"; done | wc -l
 #  · live syntax highlighting; unknown commands flash red before you hit Enter
 #  · Tab completes flags straight from a command's man page + fish/bash/zsh completions
 
-# mix shell syntaxes seamlessly, or lock one on with ARK_SYNTAX_*
-ARK_SYNTAX_ZSH=1 ark -c 'a=(one two); echo ${a[1]}'       # one (1-indexed Zsh arrays)
-ARK_SYNTAX_FISH=1 ark -c 'set x hi; echo $x (echo fish)'  # hi fish
-ARK_SYNTAX_PWSH=auto ark -c '1..4 | Where-Object { $_ -gt 2 } | ForEach-Object { $_ * 10 }'
+# all 4 languages auto-detect natively by default (`ARK_SYNTAX_*=auto`), or lock one on with =1
+ark -c 'z=(one two); echo ${(U)z[1]}'                                  # ONE (auto Zsh)
+ark -c 'set x hi; echo $x (echo fish)'                                 # hi fish (auto Fish)
+ark -c '1..4 | Where-Object { $_ -gt 2 } | ForEach-Object { $_ * 10 }' # 30 / 40 (auto PowerShell)
+ARK_SYNTAX_ZSH=1 ark -c 'a=(one two); echo ${a[1]}'                    # one (locked 1-indexed Zsh)
 
 ARK_NU_MODE=1 ark -c 'ls'        # nushell-style bordered table
 uvar EDITOR nvim                 # a variable that persists across windows AND reboots
@@ -85,13 +86,14 @@ Most "modern shells" are a config layer on top of zsh. **ark isn't.** It's a rea
 
 - **Full POSIX / Bash / Zsh / Fish / PowerShell language** — pipelines, `&&`/`||`/`;`, subshells, `if`/`for`/`while`/`until`/`case`/`select`, functions, `local`, `break`/`continue`/`return`, here-docs (`<<`, `<<-`, `<<'EOF'`), here-strings (`<<<`), process substitution (`<(...)` / `>(...)`), sparse & associative arrays, redirections, and background jobs with real job control (Ctrl-Z/`fg`/`bg`).
 - **Rich expansion** — `${VAR:-def}` `${VAR#pfx}` `${VAR%sfx}` `${VAR/a/b}` `${VAR:off:len}`, Zsh expansion flags & modifiers, `$(cmd)`, arithmetic `$(( ))` / `(( ))`, brace expansion `{a,b}`/`{1..9}`, recursive `**` globs, tilde, and `$env:VAR` (PowerShell).
-- **Per-shell compatibility & syntax toggles** — enable any combination of Bash, Zsh, Fish, and PowerShell (`ARK_COMPAT="bash,zsh,fish,pwsh"` / `ARK_COMPAT_*`), and control per-shell syntax activation with `ARK_SYNTAX_BASH`, `ARK_SYNTAX_ZSH`, `ARK_SYNTAX_FISH`, and `ARK_SYNTAX_PWSH` (`auto`, `1`/`always`, or `0`/`off`, also via `--syntax-<shell>=...`).
-- **Native PowerShell support** — 40+ native in-process cmdlets (`Get-ChildItem`, `Get-Content`, `Set-Content`, `Test-Path`, `Select-String`, `Where-Object`, `ForEach-Object`, `Sort-Object`, `Measure-Object`, `ConvertFrom-Json`, `ConvertTo-Json`, `New-Guid`, etc.), `$env:VAR` / `$var = val`, `&` call operator, `.ps1` execution, and automatic full PowerShell syntax detection (`ARK_SYNTAX_PWSH=auto`) with bidirectional CWD/env/variable sync to `pwsh`/`powershell` (plus a built-in native fallback when `pwsh` is not installed).
-- **Full-custom mode (`ARK_FULL_CUSTOM=1`)** — ditches all Ark HUD, chrome, banner, and prompt so your own config (`ARK_CUSTOM_CONFIG=~/.zshrc`, Oh My Zsh, custom prompts, etc.) owns the entire shell experience, while respecting `HISTFILE`.
+- **Native multi-language syntax with `auto` for every language** — Bash, Zsh, Fish, and PowerShell are implemented natively inside ark (no external shell emulation required). Each language defaults to `auto` (`ARK_SYNTAX_BASH`, `ARK_SYNTAX_ZSH`, `ARK_SYNTAX_FISH`, `ARK_SYNTAX_PWSH`), auto-detecting its syntax on demand, or can be locked always-on (`1`/`always`) or turned off (`0`/`off`, also via `--syntax-<lang>=...`).
+- **Native PowerShell & Windows path support** — 40+ native in-process cmdlets (`Get-ChildItem`, `Get-Content`, `Set-Content`, `Test-Path`, `Select-String`, `Where-Object`, `ForEach-Object`, `Sort-Object`, `Measure-Object`, `ConvertFrom-Json`, `ConvertTo-Json`, `New-Guid`, etc.), `$env:VAR` / `$var = val`, `&` call operator, `.ps1` execution, native Windows paths (`C:\Users\name` keeps its backslashes intact), and instant PowerShell expression/pipeline evaluation with automatic `pwsh`/`powershell` fallback for .NET APIs.
+- **Full-custom mode (`ARK_FULL_CUSTOM=1`) & `$CONFIG`** — ditches all Ark HUD, chrome, banner, and prompt so your own config (`ARK_CUSTOM_CONFIG=~/.zshrc`, Oh My Zsh, custom prompts, etc.) owns the entire shell experience; `$CONFIG` always points to the active config file, and `ark-config` (alias `ark-settings`) opens whichever config you currently have loaded.
 - **fish-style autosuggestions** — dim ghost text from history + files, context-aware (a match from the current directory wins). Accept with →/Ctrl-F/Tab.
 - **Real-time syntax highlighting** — commands, flags, strings, variables colored as you type; unknown commands flagged before you hit Enter.
-- **Multi-engine Tab completion** — native `.ark` completions, Fish `.fish` completions, lazy Bash (`COMPREPLY`) and Zsh (`compadd`) completion bridges, a background home-tree index, man-page flag scraping, and custom completion folders (`ARK_COMPLETIONS_DIR`, `ARK_COMPLETION_DIRS`, `ark-completions`).
-- **Native & JSON-RPC plugin system** — load `.ark`, `.zsh`, `.bash`, `.fish`, `.ps1`, or external JSON-RPC executable plugins (Rust, Go, etc.) with custom commands, hooks, ghost-text providers, and status-bar pills (`ark-plugin`, `ark-bridge`).
+- **Multi-engine Tab completion** — native `.ark` completions, Fish `.fish` completions, lazy Bash (`COMPREPLY`) and Zsh (`compadd`) completion bridges, a background home-tree index, cross-platform man-page / `--help` / PowerShell-cmdlet flag completion (macOS, Linux, and Windows), and custom completion folders (`ARK_COMPLETIONS_DIR`, `ARK_COMPLETION_DIRS`, `ark-completions`).
+- **Custom keybindings & bracketed multi-line paste** — rebind keys using Bash Readline (`bind`, `bind -x`, `bind -f ~/.inputrc`), Zsh (`bindkey`, `bindkey -s`, `zle -N`), or Fish (`bind <key> <action>`); multi-line clipboard pastes and trailing-`\` continuations work cleanly in the line editor.
+- **Native & JSON-RPC plugin system** — load `.ark`, `.zsh`, `.bash`, `.fish`, `.ps1`, or external JSON-RPC executable plugins (Rust, Go, etc.) with custom commands, hooks, ghost-text providers, and status-bar pills (`ark-plugin`, `ARK_PLUGINS`, `ARK_RPC_PLUGINS`).
 - **Metadata globbing** — `*.log(.mh-1)` (modified in the last hour), `*(/)` (dirs), `*(.L+1000)` (files over 1000 bytes), `*(x)` (executable), and more.
 - **Universal variables & live shared history** — `uvar NAME VALUE` persists across every window *and* survives reboot; history syncs live across tabs/panes (`private` pauses it).
 - **Spelling correction & install hints** — `gti` → "did you mean `git`?"; an unknown-but-real tool offers to install it via your package manager (`brew`/`apt`/`dnf`/`pacman`/`winget`/`scoop`…), one keypress.
@@ -100,14 +102,14 @@ Most "modern shells" are a config layer on top of zsh. **ark isn't.** It's a rea
 ## Multi-shell syntax & custom config examples
 
 ```sh
-# Lock a shell's syntax always-on (in ~/.config/ark/ark.config or CLI flags)
-export ARK_SYNTAX_ZSH=1           # always Zsh syntax (1-indexed arrays, Zsh expansions)
-export ARK_SYNTAX_BASH=1          # always Bash syntax (0-indexed arrays, extglob)
-export ARK_SYNTAX_FISH=1          # always Fish syntax (`set`, `(cmd)`, `end`, `and`/`or`)
-export ARK_SYNTAX_PWSH=auto       # auto-switch on full PowerShell syntax when seen (1 = always)
+# All 4 native languages default to `auto` — lock one always-on (`1`) or turn it off (`0`):
+export ARK_SYNTAX_BASH=auto       # auto-detect Bash syntax (1 = always 0-indexed arrays, extglob)
+export ARK_SYNTAX_ZSH=auto        # auto-detect Zsh syntax (1 = always 1-indexed arrays, Zsh expansions)
+export ARK_SYNTAX_FISH=auto       # auto-detect Fish syntax (1 = always `set`, `(cmd)`, `end`, `and`/`or`)
+export ARK_SYNTAX_PWSH=auto       # auto-detect PowerShell syntax (1 = always PowerShell syntax)
 
 # Or run from the command line without editing ark.config:
-ark --syntax-pwsh=auto
+ark --syntax-pwsh=1
 ark --syntax-zsh=1
 ark --full-custom=1 --custom-config=~/.zshrc
 ```
@@ -133,7 +135,7 @@ chsh -s "$(brew --prefix)/bin/ark"
 
 ## Configuration
 
-On first run ark writes `~/.config/ark/ark.config` — a fully commented catalogue of every setting, ready to uncomment. Edit it with `ark-settings`, reload live with `ark-reload`, and inspect active compatibility/syntax modes with `ark-plugin compat`. Every feature is an `ARK_*` toggle documented there. Want it to look like a stock shell? `export ARK_DEFAULT_TERMINAL=1`. Want to hand complete control over to an existing `~/.zshrc` or custom config? `export ARK_FULL_CUSTOM=1` and `export ARK_CUSTOM_CONFIG="$HOME/.zshrc"`.
+On first run ark writes `~/.config/ark/ark.config` — a fully commented catalogue of every setting, ready to uncomment. `$CONFIG` always holds the active config path; edit whichever config is loaded with `ark-config` (alias `ark-settings`), reload live with `ark-reload`, and inspect active language/plugin modes with `ark-plugin status`. Every feature is an `ARK_*` toggle documented there. Want it to look like a stock shell? `export ARK_DEFAULT_TERMINAL=1`. Want to hand complete control over to an existing `~/.zshrc` or custom config? `export ARK_FULL_CUSTOM=1` and `export ARK_CUSTOM_CONFIG="$HOME/.zshrc"`.
 
 When a new ark release adds settings, they're **appended** to your existing config — your own aliases and functions are never rewritten, even when a shipped example shares their name. A backup is written first, and deleting a suggestion you don't want makes it stay gone. Anything you actively set that ark no longer understands is reported at startup, with a nearest-match hint if it looks like a typo.
 

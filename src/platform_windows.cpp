@@ -42,7 +42,47 @@ namespace {
 
 std::mutex g_procMutex;
 std::unordered_map<pid_t, HANDLE> g_procHandles;
-std::atomic<bool> g_ctrlCHit{false};
+std::atomic<int> g_ctrlCCount{0};
+
+void terminateProcessTree(DWORD rootPid, HANDLE rootHandle, UINT exitCode) {
+    if (rootPid != 0) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            std::vector<std::pair<DWORD, DWORD>> procs; // (pid, ppid)
+            PROCESSENTRY32 pe{};
+            pe.dwSize = sizeof(pe);
+            if (Process32First(snap, &pe)) {
+                do {
+                    procs.emplace_back(pe.th32ProcessID, pe.th32ParentProcessID);
+                } while (Process32Next(snap, &pe));
+            }
+            CloseHandle(snap);
+
+            std::vector<DWORD> tree;
+            tree.push_back(rootPid);
+            for (size_t i = 0; i < tree.size(); i++) {
+                DWORD parent = tree[i];
+                for (const auto& [cpid, cppid] : procs) {
+                    if (cppid == parent && cpid != parent &&
+                        std::find(tree.begin(), tree.end(), cpid) == tree.end()) {
+                        tree.push_back(cpid);
+                    }
+                }
+            }
+            // Terminate descendants bottom-up before terminating the root.
+            for (size_t i = tree.size(); i > 1; i--) {
+                HANDLE ch = OpenProcess(PROCESS_TERMINATE, FALSE, tree[i - 1]);
+                if (ch) {
+                    TerminateProcess(ch, exitCode);
+                    CloseHandle(ch);
+                }
+            }
+        }
+    }
+    if (rootHandle && rootHandle != INVALID_HANDLE_VALUE) {
+        TerminateProcess(rootHandle, exitCode);
+    }
+}
 
 void registerProcessHandle(pid_t pid, HANDLE hProc) {
     if (pid <= 0 || !hProc || hProc == INVALID_HANDLE_VALUE) return;
@@ -71,7 +111,7 @@ HANDLE peekProcessHandle(pid_t pid) {
 
 BOOL WINAPI arkConsoleCtrlHandler(DWORD ctrlType) {
     if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT) {
-        g_ctrlCHit.store(true, std::memory_order_relaxed);
+        g_ctrlCCount.fetch_add(1, std::memory_order_relaxed);
         return TRUE; // Never let Ctrl-C terminate ark itself
     }
     return FALSE;
@@ -793,25 +833,73 @@ pid_t ark_waitpid(pid_t pid, int* status, int options) {
     HANDLE h = peekProcessHandle(pid);
     bool fromMap = (h != nullptr);
     if (!h) {
-        h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+        h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, (DWORD)pid);
+        if (!h) h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
         if (!h) { errno = ECHILD; return -1; }
     }
-    DWORD res = WaitForSingleObject(h, waitMs);
-    if (res == WAIT_TIMEOUT) {
+    if (options & WNOHANG) {
+        DWORD res = WaitForSingleObject(h, 0);
+        if (res == WAIT_TIMEOUT) {
+            if (!fromMap) CloseHandle(h);
+            return 0;
+        }
+        if (res == WAIT_OBJECT_0) {
+            DWORD code = 0;
+            GetExitCodeProcess(h, &code);
+            if (fromMap) takeProcessHandle(pid);
+            CloseHandle(h);
+            if (status) *status = ((int)(code & 0xff)) << 8;
+            return pid;
+        }
         if (!fromMap) CloseHandle(h);
-        return 0;
+        errno = ECHILD;
+        return -1;
     }
-    if (res == WAIT_OBJECT_0) {
-        DWORD code = 0;
-        GetExitCodeProcess(h, &code);
-        if (fromMap) takeProcessHandle(pid);
-        CloseHandle(h);
-        if (status) *status = ((int)(code & 0xff)) << 8;
-        return pid;
+
+    int baseCtrlC = g_ctrlCCount.load(std::memory_order_relaxed);
+    bool sawCtrlC = false;
+    auto firstCtrlC = std::chrono::steady_clock::now();
+    for (;;) {
+        DWORD res = WaitForSingleObject(h, 50);
+        if (res == WAIT_OBJECT_0) {
+            DWORD code = 0;
+            GetExitCodeProcess(h, &code);
+            if (fromMap) takeProcessHandle(pid);
+            CloseHandle(h);
+            if (status) {
+                if (sawCtrlC && (code == 0xC000013A || code == 130))
+                    *status = (SIGINT & 0x7f);
+                else
+                    *status = ((int)(code & 0xff)) << 8;
+            }
+            return pid;
+        }
+        if (res != WAIT_TIMEOUT) {
+            if (!fromMap) CloseHandle(h);
+            errno = ECHILD;
+            return -1;
+        }
+        int curCtrlC = g_ctrlCCount.load(std::memory_order_relaxed);
+        if (curCtrlC > baseCtrlC) {
+            if (!sawCtrlC) {
+                sawCtrlC = true;
+                firstCtrlC = std::chrono::steady_clock::now();
+            }
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - firstCtrlC).count();
+            // Give the child a brief grace window after the first Ctrl-C to exit
+            // cleanly on its own CTRL_C_EVENT; force-kill the whole process tree
+            // after 250ms or immediately on a second Ctrl-C press.
+            if (curCtrlC >= baseCtrlC + 2 || elapsed >= 250) {
+                terminateProcessTree((DWORD)pid, h, 130);
+                WaitForSingleObject(h, 500);
+                if (fromMap) takeProcessHandle(pid);
+                CloseHandle(h);
+                if (status) *status = (SIGINT & 0x7f);
+                return pid;
+            }
+        }
     }
-    if (!fromMap) CloseHandle(h);
-    errno = ECHILD;
-    return -1;
 }
 
 int ark_usleep(unsigned usec) {
@@ -946,6 +1034,14 @@ void initTerminal() {
         if (!self.empty()) ark_setenv("SHELL", self.c_str(), 1);
     }
 
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    if (hIn && hIn != INVALID_HANDLE_VALUE) {
+        DWORD inMode = 0;
+        if (GetConsoleMode(hIn, &inMode)) {
+            inMode |= ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT;
+            SetConsoleMode(hIn, inMode);
+        }
+    }
     SetConsoleCtrlHandler(arkConsoleCtrlHandler, TRUE);
 }
 
@@ -1128,6 +1224,10 @@ void restoreTerminal() {
     }
 }
 
+int ctrlCCount() {
+    return g_ctrlCCount.load(std::memory_order_relaxed);
+}
+
 // ------------------------------------------------------------------ raw mode
 struct SavedMode { HANDLE in, out; DWORD inMode, outMode; };
 
@@ -1240,19 +1340,45 @@ pid_t spawnAsync(const std::vector<std::string>& argv,
 int spawnWait(const std::vector<std::string>& argv,
               const std::vector<SpawnRedirect>& redirs,
               int& exitStatus) {
+    bool redirStdin = false;
+    for (const auto& r : redirs) if (r.childFd == STDIN_FILENO) redirStdin = true;
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD savedInMode = 0;
+    bool changedInMode = false;
+    if (!redirStdin && hIn && hIn != INVALID_HANDLE_VALUE && GetConsoleMode(hIn, &savedInMode)) {
+        if (!(savedInMode & ENABLE_PROCESSED_INPUT)) {
+            DWORD m = (savedInMode | ENABLE_PROCESSED_INPUT) & ~ENABLE_VIRTUAL_TERMINAL_INPUT;
+            if (SetConsoleMode(hIn, m)) changedInMode = true;
+        }
+    }
     int err = 0;
     pid_t pid = spawnAsync(argv, redirs, err);
-    if (pid < 0) return err;
+    if (pid < 0) {
+        if (changedInMode) SetConsoleMode(hIn, savedInMode);
+        return err;
+    }
     int st = 0;
     ark_waitpid(pid, &st, 0);
-    exitStatus = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    if (changedInMode) SetConsoleMode(hIn, savedInMode);
+    if (WIFSIGNALED(st)) {
+        int sig = WTERMSIG(st);
+        if (sig == SIGINT || sig == SIGQUIT) {
+            HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+            DWORD w = 0;
+            if (hOut && hOut != INVALID_HANDLE_VALUE) WriteConsoleA(hOut, "\n", 1, &w, nullptr);
+        }
+        exitStatus = 128 + sig;
+    } else {
+        exitStatus = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    }
     return 0;
 }
 
 bool runCapture(const std::vector<std::string>& argv,
                 int timeoutMs,
                 std::string& outStdout,
-                int* exitCodeOut) {
+                int* exitCodeOut,
+                bool mergeStderr) {
     outStdout.clear();
     int err = 0;
     std::vector<std::string> launchArgv;
@@ -1267,14 +1393,16 @@ bool runCapture(const std::vector<std::string>& argv,
     SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
 
     HANDLE nulIn  = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
-    HANDLE nulErr = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    HANDLE nulErr = mergeStderr ? INVALID_HANDLE_VALUE
+                                : CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
 
     STARTUPINFOA si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput  = (nulIn != INVALID_HANDLE_VALUE) ? nulIn : GetStdHandle(STD_INPUT_HANDLE);
     si.hStdOutput = outWrite;
-    si.hStdError  = (nulErr != INVALID_HANDLE_VALUE) ? nulErr : outWrite;
+    si.hStdError  = mergeStderr ? outWrite
+                                : ((nulErr != INVALID_HANDLE_VALUE) ? nulErr : outWrite);
 
     std::string cmdline = buildCommandLine(launchArgv);
     std::vector<char> mutableCmd(cmdline.begin(), cmdline.end());
@@ -1516,6 +1644,11 @@ bool ptyTryWait(Pty* p, int& exitStatus) {
     p->cachedExit = (int)(code & 0xff);
     exitStatus = p->cachedExit;
     return true;
+}
+
+void ptyTerminate(Pty* p, int exitCode) {
+    if (!p) return;
+    terminateProcessTree(p->pi.dwProcessId, p->pi.hProcess, (UINT)exitCode);
 }
 
 void ptyClose(Pty* p) {

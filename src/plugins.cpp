@@ -602,20 +602,41 @@ int runForeignBridge(const std::string& shellKind, const std::string& snippet,
                      const std::vector<std::string>& extraArgs,
                      ShellState& state) {
     if (shellKind == "bash" && !arkcompat::bashEnabled()) {
-        std::cerr << "ark-bridge: bash compatibility disabled (set ARK_COMPAT_BASH=1)\n";
+        std::cerr << "ark-bridge: bash syntax disabled (set ARK_SYNTAX_BASH=auto)\n";
         return 1;
     }
     if (shellKind == "zsh" && !arkcompat::zshEnabled()) {
-        std::cerr << "ark-bridge: zsh compatibility disabled (set ARK_COMPAT_ZSH=1)\n";
+        std::cerr << "ark-bridge: zsh syntax disabled (set ARK_SYNTAX_ZSH=auto)\n";
         return 1;
     }
     if (shellKind == "fish" && !arkcompat::fishEnabled()) {
-        std::cerr << "ark-bridge: fish compatibility disabled (set ARK_COMPAT_FISH=1)\n";
+        std::cerr << "ark-bridge: fish syntax disabled (set ARK_SYNTAX_FISH=auto)\n";
         return 1;
     }
     if ((shellKind == "pwsh" || shellKind == "powershell") && !arkcompat::pwshEnabled()) {
-        std::cerr << "ark-bridge: PowerShell compatibility disabled (set ARK_COMPAT_PWSH=1)\n";
+        std::cerr << "ark-bridge: PowerShell syntax disabled (set ARK_SYNTAX_PWSH=auto)\n";
         return 1;
+    }
+
+    // Native execution for Bash, Zsh, and Fish: external shell emulation is
+    // deprecated because Ark implements Bash, Zsh, and Fish natively in-process!
+    if (shellKind == "bash" || shellKind == "zsh" || shellKind == "fish") {
+        if (shellKind == "fish") {
+            return arkfish::execFishSource(snippet, sourceFileForProxies.empty() ? "ark-bridge" : sourceFileForProxies, state);
+        }
+        bool prevZshIdx = state.zshIndexMode;
+        bool prevKsh = state.shellOpts.count("ksharrays") ? state.shellOpts["ksharrays"] : false;
+        if (shellKind == "zsh") {
+            state.zshIndexMode = true;
+            state.shellOpts["ksharrays"] = false;
+        } else {
+            state.zshIndexMode = false;
+            state.shellOpts["ksharrays"] = true;
+        }
+        int rc = execSourceInState(snippet, state, /*retainAst=*/true);
+        state.zshIndexMode = prevZshIdx;
+        state.shellOpts["ksharrays"] = prevKsh;
+        return rc;
     }
 
     // PowerShell bridge (`ark-bridge pwsh "<snippet>"`): runs in `pwsh` (or Windows `powershell`),
@@ -706,6 +727,7 @@ exit $__rc
         int err = platform::spawnWait({psExe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psScript}, {}, rc);
         ::unsetenv("ARK_BRIDGE_DELTA");
         ::unsetenv("ARK_BRIDGE_SNIPPET");
+        if (isatty(STDOUT_FILENO)) platform::restoreTerminal();
         std::string delta;
         {
             std::ifstream in(tmpPath, std::ios::binary);
@@ -713,6 +735,7 @@ exit $__rc
         }
         ::unlink(tmpPath.c_str());
         if (err != 0) return 127;
+        if (rc == 130) return 130;
         applyBridgeDelta(delta, "pwsh",
                          sourceFileForProxies.empty() ? ("inline:" + snippet) : sourceFileForProxies,
                          state);
@@ -1008,30 +1031,26 @@ int loadPlugin(const std::string& path, const std::string& reqMode, ShellState& 
         return loadRpcPlugin(bin, name, state);
     }
 
-    // Explicit bridge modes
-    if (mode == "bash-bridge" || mode == "zsh-bridge" || mode == "fish-bridge" ||
-        mode == "pwsh" || mode == "pwsh-bridge" || mode == "powershell") {
-        std::string sh = (mode == "pwsh" || mode == "pwsh-bridge" || mode == "powershell")
-                             ? "pwsh"
-                             : mode.substr(0, mode.find('-'));
+    // Deprecated `*-bridge` modes for Bash/Zsh/Fish now route straight to Ark's
+    // native plugin loaders (only PowerShell external `.ps1`/`.psm1` uses pwsh fallback).
+    if (mode == "bash-bridge") mode = "bash";
+    else if (mode == "zsh-bridge") mode = "zsh";
+    else if (mode == "fish-bridge") mode = "fish";
+
+    if (mode == "pwsh" || mode == "pwsh-bridge" || mode == "powershell") {
+        std::string sh = "pwsh";
         std::string entry = fullPath;
         if (isDir(fullPath)) {
-            auto files = listFilesWithExt(fullPath, sh == "zsh" ? ".plugin.zsh" : (sh == "fish" ? ".fish" : (sh == "pwsh" ? ".ps1" : ".sh")));
-            if (files.empty()) files = listFilesWithExt(fullPath, sh == "pwsh" ? ".psm1" : ("." + sh));
+            auto files = listFilesWithExt(fullPath, ".ps1");
+            if (files.empty()) files = listFilesWithExt(fullPath, ".psm1");
             if (!files.empty()) entry = files[0];
         }
-        std::string srcCmd;
-        if (sh == "pwsh") {
-            std::string q = "'";
-            for (char c : entry) q += (c == '\'') ? "''" : std::string(1, c);
-            q += "'";
-            srcCmd = endsWith(entry, ".psm1") ? ("Import-Module " + q) : (". " + q);
-        } else {
-            srcCmd = (sh == "fish") ? ("source " + fishSingleQuote(entry))
-                                    : ("source " + shellSingleQuote(entry));
-        }
+        std::string q = "'";
+        for (char c : entry) q += (c == '\'') ? "''" : std::string(1, c);
+        q += "'";
+        std::string srcCmd = endsWith(entry, ".psm1") ? ("Import-Module " + q) : (". " + q);
         int rc = runForeignBridge(sh, srcCmd, entry, {}, state);
-        recordLoaded({name, entry, sh, "bridge", rc == 0});
+        recordLoaded({name, entry, sh, "native+pwsh", rc == 0});
         return rc;
     }
 
@@ -1209,7 +1228,7 @@ int b_ark_plugin(const std::vector<std::string>& argv, ShellState& state) {
         return 0;
     }
     const std::string& sub = argv[1];
-    if (sub == "compat" || sub == "status") {
+    if (sub == "compat" || sub == "status" || sub == "syntax") {
         std::cout << arkcompat::summary() << "\n";
         return 0;
     }

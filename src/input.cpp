@@ -1,4 +1,5 @@
 #include "input.h"
+#include "platform.h"
 #include <cerrno>
 #include <deque>
 #ifdef _WIN32
@@ -22,6 +23,9 @@ namespace {
 // all interactive input is read from the main thread (the REPL / line editor and
 // the chrome reassert both run there), so no locking is needed.
 std::deque<unsigned char> g_fifo;
+#ifdef _WIN32
+std::deque<unsigned char> g_rawPending;
+#endif
 
 #ifdef _WIN32
 bool isConsoleHandle(HANDLE h) {
@@ -136,8 +140,13 @@ long readWinBytesIntoFifo(bool retryEINTR) {
     if (!hIn || hIn == INVALID_HANDLE_VALUE) return 0;
 
     if (isConsoleHandle(hIn)) {
+        int baseCtrlC = platform::ctrlCCount();
         for (;;) {
-            int st = waitWinStdin(retryEINTR ? -1 : 250);
+            int st = waitWinStdin(retryEINTR ? 100 : 250);
+            if (platform::ctrlCCount() != baseCtrlC) {
+                g_fifo.push_back((unsigned char)0x03);
+                return 1;
+            }
             if (st == 0 || st == -2) {
                 if (retryEINTR) continue;
                 errno = EINTR;
@@ -148,6 +157,10 @@ long readWinBytesIntoFifo(bool retryEINTR) {
             DWORD got = 0;
             if (!ReadFile(hIn, buf, sizeof(buf), &got, nullptr)) {
                 DWORD err = GetLastError();
+                if (platform::ctrlCCount() != baseCtrlC) {
+                    g_fifo.push_back((unsigned char)0x03);
+                    return 1;
+                }
                 if (err == ERROR_OPERATION_ABORTED) {
                     if (retryEINTR) continue;
                     errno = EINTR;
@@ -192,7 +205,19 @@ void pushFront(const char* data, size_t n) {
     for (size_t i = n; i > 0; i--) g_fifo.push_front((unsigned char)data[i - 1]);
 }
 
+void flushRawPending() {
+#ifdef _WIN32
+    while (!g_rawPending.empty()) {
+        g_fifo.push_back(g_rawPending.front());
+        g_rawPending.pop_front();
+    }
+#endif
+}
+
 long readByte(char& out, bool retryEINTR) {
+#ifdef _WIN32
+    if (g_fifo.empty() && !g_rawPending.empty()) flushRawPending();
+#endif
     if (!g_fifo.empty()) {
         out = (char)g_fifo.front();
         g_fifo.pop_front();
@@ -216,12 +241,16 @@ long readByte(char& out, bool retryEINTR) {
 }
 
 bool hasBuffered() {
+#ifdef _WIN32
+    if (!g_rawPending.empty()) return true;
+#endif
     return !g_fifo.empty();
 }
 
 bool available(int timeoutMs) {
     if (!g_fifo.empty()) return true;
 #ifdef _WIN32
+    if (!g_rawPending.empty()) return true;
     return waitWinStdin(timeoutMs) == 1;
 #else
     for (;;) {
@@ -240,10 +269,9 @@ int readRawTimed(char& out, int timeoutMs) {
     if (hIn == INVALID_HANDLE_VALUE) hIn = GetStdHandle(STD_INPUT_HANDLE);
     if (!hIn || hIn == INVALID_HANDLE_VALUE) return -1;
 
-    static std::deque<unsigned char> rawPending;
-    if (!rawPending.empty()) {
-        out = (char)rawPending.front();
-        rawPending.pop_front();
+    if (!g_rawPending.empty()) {
+        out = (char)g_rawPending.front();
+        g_rawPending.pop_front();
         return 1;
     }
     int st = waitWinStdin(timeoutMs);
@@ -251,12 +279,11 @@ int readRawTimed(char& out, int timeoutMs) {
     if (st < 0) return -1;
 
     if (isConsoleHandle(hIn)) {
-        char buf[64];
+        char ch = 0;
         DWORD got = 0;
-        if (!ReadFile(hIn, buf, sizeof(buf), &got, nullptr)) return -1;
+        if (!ReadFile(hIn, &ch, 1, &got, nullptr)) return -1;
         if (got == 0) return 0;
-        out = buf[0];
-        for (DWORD i = 1; i < got; i++) rawPending.push_back((unsigned char)buf[i]);
+        out = ch;
         return 1;
     }
     int n = _read(0, &out, 1);

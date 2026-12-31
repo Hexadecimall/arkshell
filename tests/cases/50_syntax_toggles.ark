@@ -27,4 +27,23 @@ New-Guid | Select-String -Pattern '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][
 ./ark --syntax-pwsh=1 -c '"always_ps".ToUpper()'
 
 # 7. ARK_SYNTAX_PWSH=0 disables auto PowerShell syntax switching
-ARK_SYNTAX_PWSH=0 ./ark -c 'ark-plugin compat' | grep -o 'pwsh=off'
+ARK_SYNTAX_PWSH=0 ./ark -c 'ark-plugin status' | grep -o 'pwsh=off'
+
+# 8. Auto syntax detection for ALL 4 languages (Zsh, Bash, Fish, PowerShell)
+./ark -c 'z=(one two three); echo "auto_zsh:${(U)z[1]}:${z[2]}"'
+./ark -c 'declare -a b=(zero one two); echo "auto_bash:${b[0]}:${b[1]^^}"'
+./ark -c 'set -gx fauto auto_fish; echo "auto_fish:$fauto:"(echo sub)'
+./ark -c '"auto_ps".ToUpper()'
+
+# 9. Windows paths preserve backslashes literally (never stripped into C:Users...)
+echo C:\Users\demo
+echo C:\Users\demo\
+echo C:\Program\ Files\App
+
+# 10. $CONFIG reflects default ark.config or active ARK_CUSTOM_CONFIG; ark-config + ark-settings alias exist
+./ark -c 'echo "cfg_def:$(basename "$CONFIG")"'
+tmpcfg="/tmp/ark_cfg_test_50.zsh"
+touch "$tmpcfg"
+./ark --custom-config="$tmpcfg" -c 'echo "cfg_custom:$(basename "$CONFIG")"'
+rm -f "$tmpcfg"
+type ark-config >/dev/null && type ark-settings >/dev/null && echo "cfg_cmds:ok"

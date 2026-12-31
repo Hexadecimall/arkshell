@@ -85,6 +85,13 @@ static void test_each_unknown_reported_once() {
     assert(w.size() == 1);
 }
 
+static void test_deprecated_compat_settings_warn() {
+    auto w = arkcfg::settingWarnings("export ARK_COMPAT_ZSH=1\nexport ARK_COMPAT_PLUGINS=1\n");
+    assert(w.size() == 2);
+    assert(hasSubstr(w, "ARK_SYNTAX_ZSH"));
+    assert(hasSubstr(w, "ARK_PLUGINS"));
+}
+
 int main() {
     test_missing_reports_only_absent_entries();
     test_user_edited_function_is_not_re_offered();
@@ -95,6 +102,7 @@ int main() {
     test_known_setting_never_warns();
     test_warning_reports_line_number();
     test_each_unknown_reported_once();
+    test_deprecated_compat_settings_warn();
     std::cout << "all config-sync tests passed\n";
     return 0;
 }

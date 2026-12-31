@@ -14,6 +14,7 @@
 #include "arkfeatures.h"
 #include "highlight.h"
 #include "history.h"
+#include "input.h"
 #include "jobs.h"
 #include "lexer.h"
 #include "parser.h"
@@ -358,7 +359,7 @@ static void applyFullCustomDefaults(ShellState& state, bool resetSoft = false) {
              "ARK_SPELLCHECK", "ARK_BREW_SUGGEST", "ARK_AUTOCORRECT",
              "ARK_LIVE_AUTOCORRECT", "ARK_AUTO_PATH", "ARK_AUTOCD",
              "ARK_LS_COLOR", "ARK_INDEX", "ARK_MANPAGE_COMPLETE",
-             "ARK_PAGER", "ARK_FRESHLINE",
+             "ARK_FRESHLINE",
              "ARK_CLEAR_ON_ENTER", "ARK_CLEAR_ON_EXIT"}) {
         setVar(softOff, "0", softOverwrite);
     }
@@ -798,7 +799,7 @@ int main(int argc, char** argv) {
         }
         if (f == "--help" || f == "-h") {
             std::cout <<
-                "ark " ARK_VERSION " -- an interactive shell blending bash, zsh, fish & nushell ideas\n\n"
+                "ark " ARK_VERSION " -- a native cross-platform shell with built-in Bash, Zsh, Fish, PowerShell & Nushell syntax\n\n"
                 "Usage:\n"
                 "  ark [options]                 start an interactive shell\n"
                 "  ark -c \"commands\" [name arg…] run the string, then exit\n"
@@ -814,14 +815,14 @@ int main(int argc, char** argv) {
                 "                       --full-custom=1   (ditch Ark HUD/chrome/prompt; use your config)\n"
                 "                       --custom-config=~/.zshrc   (boot from custom config file)\n"
                 "                       --chrome=0        (= ARK_CHROME=0, no pinned bars)\n"
-                "                       --compat=bash,zsh,fish,pwsh   --compat-pwsh=0\n"
-                "                       --syntax-bash=1|auto|0        --syntax-zsh=1|auto|0\n"
-                "                       --syntax-fish=1|auto|0        --syntax-pwsh=1|auto|0\n"
+                "                       --syntax-bash=auto|1|0        --syntax-zsh=auto|1|0\n"
+                "                       --syntax-fish=auto|1|0        --syntax-pwsh=auto|1|0\n"
+                "                       --plugins=0|1                 --rpc-plugins=0|1\n"
                 "                       --completions-dir=~/my-comp   --completion-dirs=d1:d2\n"
                 "                       --scrollback=0    --banner=0    --scroll-step=1\n\n"
-                "Plugins: `ark-plugin list|load|install|bridge|compat`  (Bash, Zsh, Fish, PowerShell, Ark, JSON-RPC)\n"
+                "Plugins: `ark-plugin list|load|install|status`  (Ark, Bash, Zsh, Fish, PowerShell, JSON-RPC)\n"
                 "Completions: `ark-completions dirs|list|which|set-dir|add-dir|external|sync`\n"
-                "Config:  ~/.config/ark/ark.config  (run `ark-settings` inside ark to edit)\n"
+                "Config:  $CONFIG (default ~/.config/ark/ark.config; run `ark-config` to edit)\n"
                 "More:    every knob is an ARK_* env var; the config file lists them all.\n";
             return 0;
         }
@@ -857,6 +858,12 @@ int main(int argc, char** argv) {
     };
     applyDefaultTerminalDefaults();
 
+    auto syncConfigEnv = [](ShellState& st) {
+        std::string activeCfg = arkcompat::activeConfigPath();
+        st.vars["CONFIG"] = activeCfg;
+        st.exportedVars.insert("CONFIG");
+        setenv("CONFIG", activeCfg.c_str(), 1);
+    };
     auto applySyntaxToggles = [](ShellState& st) {
         auto zm = arkcompat::syntaxZshMode();
         auto bm = arkcompat::syntaxBashMode();
@@ -867,6 +874,43 @@ int main(int argc, char** argv) {
             st.zshIndexMode = false;
             st.shellOpts["ksharrays"] = true;
             st.shellOpts["extglob"] = true;
+        }
+    };
+    struct ScopedAutoSyntax {
+        ShellState& st;
+        bool savedZshIdx = false;
+        bool hadKsh = false, savedKsh = false;
+        bool hadExt = false, savedExt = false;
+        bool active = false;
+        ScopedAutoSyntax(const std::string& src, ShellState& s) : st(s) {
+            auto zm = arkcompat::syntaxZshMode();
+            auto bm = arkcompat::syntaxBashMode();
+            if (zm == arkcompat::SyntaxMode::Always || bm == arkcompat::SyntaxMode::Always) return;
+            bool wantZsh = (zm == arkcompat::SyntaxMode::Auto) && arkcompat::looksLikeZshSyntax(src);
+            bool wantBash = (bm == arkcompat::SyntaxMode::Auto) && arkcompat::looksLikeBashSyntax(src);
+            if (!wantZsh && !wantBash) return;
+            savedZshIdx = st.zshIndexMode;
+            hadKsh = st.shellOpts.count("ksharrays") > 0;
+            if (hadKsh) savedKsh = st.shellOpts["ksharrays"];
+            hadExt = st.shellOpts.count("extglob") > 0;
+            if (hadExt) savedExt = st.shellOpts["extglob"];
+            active = true;
+            if (wantZsh && !wantBash) {
+                st.zshIndexMode = true;
+                st.shellOpts["ksharrays"] = false;
+            } else if (wantBash && !wantZsh) {
+                st.zshIndexMode = false;
+                st.shellOpts["ksharrays"] = true;
+                st.shellOpts["extglob"] = true;
+            }
+        }
+        ~ScopedAutoSyntax() {
+            if (!active) return;
+            if (!st.shellOpts.count("_ark_emulate_set")) {
+                st.zshIndexMode = savedZshIdx;
+                if (hadKsh) st.shellOpts["ksharrays"] = savedKsh;
+                if (hadExt) st.shellOpts["extglob"] = savedExt;
+            }
         }
     };
     auto shouldRunAsFish = [](const std::string& src) -> bool {
@@ -917,6 +961,7 @@ int main(int argc, char** argv) {
         reapplyCliOverrides();
         applyFullCustomDefaults(state);
         applySyntaxToggles(state);
+        syncConfigEnv(state);
         if (cliInteractive) { state.inInteractive = true; state.optHistory = true; }
         int rc = 0;
         if (arkpwsh::shouldRunAsPwsh(cmd, state)) {
@@ -924,6 +969,7 @@ int main(int argc, char** argv) {
         } else if (shouldRunAsFish(cmd)) {
             rc = arkfish::execFishSource(cmd, state.scriptName, state);
         } else {
+            ScopedAutoSyntax autoSyn(cmd, state);
             rc = execSource(cmd, state);
         }
         arkhooks::runExit(state);
@@ -951,6 +997,7 @@ int main(int argc, char** argv) {
         state.argStack.push_back(params);
         state.scriptName = scriptPath;
         applySyntaxToggles(state);
+        syncConfigEnv(state);
         bool isFish = scriptPath.size() >= 5 && scriptPath.compare(scriptPath.size() - 5, 5, ".fish") == 0;
         bool isPs1 = scriptPath.size() >= 4 &&
                      (scriptPath.compare(scriptPath.size() - 4, 4, ".ps1") == 0 ||
@@ -961,6 +1008,7 @@ int main(int argc, char** argv) {
         } else if ((isFish && arkcompat::fishEnabled()) || arkcompat::syntaxFishMode() == arkcompat::SyntaxMode::Always) {
             rc = arkfish::execFishSource(src, scriptPath, state);
         } else {
+            ScopedAutoSyntax autoSyn(src, state);
             rc = execSource(src, state);
         }
         arkhooks::runExit(state);
@@ -969,6 +1017,7 @@ int main(int argc, char** argv) {
 
     if (!isatty(STDIN_FILENO)) {
         applySyntaxToggles(state);
+        syncConfigEnv(state);
         std::string source((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
         if (arkpwsh::shouldRunAsPwsh(source, state)) {
             int rc = arkpwsh::execPwshSource(source, state);
@@ -981,6 +1030,7 @@ int main(int argc, char** argv) {
             return rc;
         }
         try {
+            ScopedAutoSyntax autoSyn(source, state);
             Lexer lex(source);
             Parser parser(lex.tokenize(), source);
             auto ast = parser.parse();
@@ -1111,6 +1161,7 @@ int main(int argc, char** argv) {
     applyDefaultTerminalDefaults();
     applyFullCustomDefaults(state, /*resetSoft=*/false);
     applySyntaxToggles(state);
+    syncConfigEnv(state);
     // If the user's config (ark.config or ARK_CUSTOM_CONFIG) pointed HISTFILE
     // at another history file (e.g. ~/.bash_history or ~/.zsh_history), honor it!
     if (!getenv("ARK_REMOTE")) {
@@ -1265,7 +1316,7 @@ int main(int argc, char** argv) {
         int promptRow = 0, promptCol = 0;
         long promptSeq = -1;   // scrollback ring seq of this prompt+command line
         std::string promptClock;
-        if (!continuing && arrowPromptMode(&state) && isatty(STDOUT_FILENO)) {
+        if (!continuing && arrowPromptMode(&state) && isatty(STDOUT_FILENO) && !arkinput::hasBuffered()) {
             promptClock = currentClock();
             // RawMode is REQUIRED around queryCursorPos: it reads the terminal's
             // reply byte-by-byte, but in cooked mode the line discipline holds
@@ -1289,6 +1340,12 @@ int main(int argc, char** argv) {
                             cmdValidator,
                             [&jobTable] { jobspanel::show(jobTable); }, &state, rprompt, promptRebuilder);
         if (!got) break; // Ctrl-D / EOF
+        if (readLineWasCancelled()) {
+            pending.clear();
+            continuing = false;
+            state.lastStatus = 130;
+            continue;
+        }
         // Session mux (ARK_SCROLLBACK=1): record the completed prompt+command
         // line into the scrollback ring so it survives scroll-back. Store the
         // command SYNTAX-HIGHLIGHTED (exactly as readLine drew it live), so
@@ -1318,6 +1375,10 @@ int main(int argc, char** argv) {
         applySyntaxToggles(state);
         bool runAsPwsh = arkpwsh::shouldRunAsPwsh(pending, state);
         if (runAsPwsh) {
+            if (arkpwsh::isIncompletePwsh(pending)) {
+                continuing = true;
+                continue;
+            }
             doReassertChrome();
             clearLastOffer();
             scrollback::setCapturing(true);
@@ -1355,7 +1416,10 @@ int main(int argc, char** argv) {
             auto cmdT0 = std::chrono::steady_clock::now();
             bool prevFishM = state.fishMode;
             if (runAsFish) state.fishMode = true;
-            execNode(root, state);
+            {
+                ScopedAutoSyntax autoSyn(pending, state);
+                execNode(root, state);
+            }
             state.fishMode = prevFishM;
             auto cmdMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - cmdT0).count();
@@ -1373,7 +1437,8 @@ int main(int argc, char** argv) {
             bool execRowOk = false;
             if (state.lastStatus != 0 && promptRow > 0 &&
                 (arrowPromptMode(&state) || scrollback::enabled()) &&
-                isatty(STDOUT_FILENO) && pending.find('\n') == std::string::npos) {
+                isatty(STDOUT_FILENO) && !arkinput::hasBuffered() &&
+                pending.find('\n') == std::string::npos) {
                 RawMode g;
                 execRowOk = queryCursorPos(execRow, execCol);
             }

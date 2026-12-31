@@ -62,6 +62,10 @@ bool isTerminalFd(int fd);
 // clear win32-input-mode ?9001l / focus ?1004l / stuck progress OSC 9;4;0).
 void restoreTerminal();
 
+// Monotonic count of console Ctrl-C / Ctrl-Break events observed (Windows).
+// Returns 0 on POSIX (where SIGINT is handled via POSIX signal semantics).
+int ctrlCCount();
+
 // ------------------------------------------------------------------ raw mode
 // Put stdin into character-at-a-time raw mode (VT escape sequences enabled)
 // and return an opaque handle holding the previous mode. Pass to leaveRawMode()
@@ -98,7 +102,8 @@ int spawnWait(const std::vector<std::string>& argv,
 bool runCapture(const std::vector<std::string>& argv,
                 int timeoutMs,
                 std::string& outStdout,
-                int* exitCodeOut = nullptr);
+                int* exitCodeOut = nullptr,
+                bool mergeStderr = false);
 
 // Bidirectional pipe subprocess (used by clangd LSP and JSON-RPC plugins).
 struct PipeProcess {
@@ -124,6 +129,7 @@ bool ptyPollReadable(Pty* p, int timeoutMs);
 void ptyResize(Pty* p, int rows, int cols);
 int  ptyWait(Pty* p, int& exitStatus);
 bool ptyTryWait(Pty* p, int& exitStatus);
+void ptyTerminate(Pty* p, int exitCode = 130);
 void ptyClose(Pty* p);
 
 } // namespace platform

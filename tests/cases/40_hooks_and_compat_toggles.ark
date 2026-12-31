@@ -40,9 +40,9 @@ autoload -Uz my_auto_fn
 my_auto_fn works
 rm -rf "$fpdir"
 
-# Compat toggle matrix (can toggle ANY combination simultaneously!)
-ARK_COMPAT=bash,zsh,fish ./ark -c 'ark-plugin compat'
-ARK_COMPAT=bash ./ark -c 'ark-plugin compat'
-ARK_COMPAT=zsh,fish ./ark -c 'ark-plugin compat'
-ARK_COMPAT=none ./ark -c 'ark-plugin compat'
-ARK_COMPAT=all ARK_COMPAT_FISH=0 ARK_COMPLETE_ZSH=0 ./ark -c 'ark-plugin compat'
+# Native per-language syntax toggle matrix (auto / 1 / 0 for Bash, Zsh, Fish, PowerShell)
+./ark -c 'ark-plugin status'
+ARK_SYNTAX_ZSH=0 ARK_SYNTAX_FISH=0 ARK_SYNTAX_PWSH=0 ./ark -c 'ark-plugin status'
+ARK_SYNTAX_BASH=0 ARK_SYNTAX_PWSH=0 ./ark -c 'ark-plugin status'
+ARK_SYNTAX_BASH=0 ARK_SYNTAX_ZSH=0 ARK_SYNTAX_FISH=0 ARK_SYNTAX_PWSH=0 ./ark -c 'ark-plugin status'
+ARK_SYNTAX_FISH=0 ARK_COMPLETE_ZSH=0 ./ark -c 'ark-plugin status'

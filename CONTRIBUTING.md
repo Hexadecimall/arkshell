@@ -9,8 +9,10 @@ surface area, so contributions of all sizes are welcome.
 git clone https://github.com/Hexadecimall/arkshell.git
 cd arkshell
 make            # -> ./ark   (needs a C++20 compiler: clang++ or g++)
-make unittest   # per-module unit tests (tests/*_test.cpp)
-make test       # integration tests (tests/cases/)
+make check      # integration tests + settings/spawn guards + C++ unit tests
+make windows    # -> ./ark.exe (cross-compile via zig c++ or MinGW-w64)
+make linux      # -> ./ark-linux-x86_64 (cross-compile via zig c++)
+make linux-arm64 # -> ./ark-linux-aarch64
 ```
 
 Run the shell without the status-bar chrome while developing:
@@ -24,15 +26,14 @@ ARK_CHROME_TOP=off ./ark -c 'echo $((2**10))'
 - **Add a test.** Bug fix → a failing test that your change makes pass. New
   behavior → a unit test in the relevant `tests/*_test.cpp` and/or an
   integration case in `tests/cases/`.
-- `make unittest && make test` must be green. CI runs the same on macOS + Linux.
+- `make check` (`make test && make unittest`) must be green. CI runs on macOS, Linux, and Windows.
 - Match the surrounding style (the codebase favors dense, well-commented C++
   with a *why* on the non-obvious bits).
 - Keep changes focused — one logical change per PR is easier to review.
 
 ## Good first issues
 
-- Scripting-compat gaps vs bash/zsh (report a script that misbehaves — repros are
-  gold).
+- Native Bash, Zsh, Fish, or PowerShell syntax edge cases (report a snippet that misbehaves — repros are gold).
 - Missing expansions/builtins.
 - Completion and highlighting edge cases.
 

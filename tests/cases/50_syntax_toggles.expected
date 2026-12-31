@@ -18,3 +18,13 @@ True
 True
 ALWAYS_PS
 pwsh=off
+auto_zsh:ONE:two
+auto_bash:zero:ONE
+auto_fish:auto_fish:sub
+AUTO_PS
+C:\Users\demo
+C:\Users\demo\
+C:\Program Files\App
+cfg_def:ark.config
+cfg_custom:ark_cfg_test_50.zsh
+cfg_cmds:ok

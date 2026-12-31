@@ -1,4 +1,5 @@
 #include "completer.h"
+#include "arkfeatures.h"
 #include "builtins.h"
 #include "compat.h"
 #include "complete.h"
@@ -1220,6 +1221,27 @@ std::vector<CompletionItem> completeCommandArgs(
     if (items.empty() && arkcompat::completeZshEnabled()) {
         auto res = queryZshBridge(cmd, words, wordIdx, curWord, state);
         items.insert(items.end(), res.begin(), res.end());
+    }
+
+    // 6. Dynamic man-page / --help / PowerShell-cmdlet flag completion fallback.
+    // Runs BEFORE filename/index completion in edit.cpp and sets suppressFiles
+    // when flags match so stray filenames never drown out option flags.
+    const char* mpOff = getenv("ARK_MANPAGE_COMPLETE");
+    if (items.empty() && wordIdx >= 1 && !curWord.empty() && curWord[0] == '-' &&
+        !(mpOff && std::string(mpOff) == "0")) {
+        std::string subcmd;
+        if (wordIdx >= 2 && words.size() > 1 && !words[1].empty() && words[1][0] != '-') {
+            bool plainSub = std::islower((unsigned char)words[1][0]);
+            for (char ch : words[1]) {
+                if (!(std::isalnum((unsigned char)ch) || ch == '-' || ch == '_')) { plainSub = false; break; }
+            }
+            if (plainSub) subcmd = words[1];
+        }
+        auto mflags = manPageFlagsWithDesc(cmd, curWord, subcmd);
+        if (!mflags.empty()) {
+            for (auto& mf : mflags) items.push_back(CompletionItem{std::move(mf.flag), std::move(mf.desc)});
+            suppressFiles = true;
+        }
     }
 
     // Deduplicate preserving first description

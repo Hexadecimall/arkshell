@@ -46,6 +46,7 @@ struct LiveEditorContext {
     bool cancelLine = false;
     std::string postDisplay; // ZLE $POSTDISPLAY / ghost override
     std::function<void(bool)> historyPrefixSearch; // true=backward, false=forward
+    std::function<void(bool)> historyStep;         // true=previous, false=next
 };
 
 struct KeyBinding {

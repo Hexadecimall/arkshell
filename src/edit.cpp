@@ -47,6 +47,9 @@ RawMode::RawMode() { saved = platform::enterRawMode(); }
 RawMode::~RawMode() { platform::leaveRawMode(saved); }
 
 static std::atomic<bool> g_tick{false};
+static bool g_readLineCancelled = false;
+
+bool readLineWasCancelled() { return g_readLineCancelled; }
 
 void installIdleTicker() {
 #ifdef _WIN32
@@ -172,7 +175,17 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                                      ShellState* state,
                                      const std::string& rightPromptInit,
                                      const std::function<std::pair<std::string, std::string>()>& rebuildPrompt) {
+    g_readLineCancelled = false;
     RawMode raw;
+    struct BracketedPasteGuard {
+        bool active = false;
+        explicit BracketedPasteGuard(bool enable) : active(enable) {
+            if (active) { std::cout << "\x1b[?2004h" << std::flush; }
+        }
+        void pause() { if (active) { std::cout << "\x1b[?2004l" << std::flush; } }
+        void resume() { if (active) { std::cout << "\x1b[?2004h" << std::flush; } }
+        ~BracketedPasteGuard() { if (active) { std::cout << "\x1b[?2004l" << std::flush; } }
+    } pasteGuard(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && isatty(STDERR_FILENO));
     std::string rightPrompt = rightPromptInit;
     int jobsKeyByte = -1;
     if (const char* jk = getenv("ARK_JOBS_KEY")) { int v = atoi(jk); if (v >= 0 && v < 32) jobsKeyByte = v; }
@@ -218,6 +231,23 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 prefixSearchCursor = -1;
                 buf = pendingLine;
                 cursor = std::min(pfx.size(), buf.size());
+            }
+        },
+        [&](bool prev) {
+            const auto& lines = history.lines();
+            if (prev) {
+                if (histIndex > 0) {
+                    if (histIndex == (int)lines.size()) pendingLine = buf;
+                    histIndex--;
+                    buf = lines[(size_t)histIndex];
+                    cursor = buf.size();
+                }
+            } else {
+                if (histIndex < (int)lines.size()) {
+                    histIndex++;
+                    buf = (histIndex == (int)lines.size()) ? pendingLine : lines[(size_t)histIndex];
+                    cursor = buf.size();
+                }
             }
         }};
     struct LiveCtxGuard {
@@ -454,8 +484,8 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         for (int i = 0; i < nseg; i++) {
             if (i > 0) out += "\r\n";
             out += !highlight ? segs[i]
-                 : (i == 0 && validate) ? highlightLineValidated(segs[i], isValidCommand)
-                                        : highlightLine(segs[i]);
+                 : validate ? highlightLineValidated(segs[i], isValidCommand)
+                            : highlightLine(segs[i]);
         }
         if (ng > 0) {
             out += "\x1b[38;2;86;95;137m";
@@ -743,14 +773,17 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             liveCtx.acceptLine = false; liveCtx.cancelLine = false;
             bool toggleRaw = kb.isShellCmd && !rlMuted();
             if (toggleRaw && raw.saved) {
+                pasteGuard.pause();
                 platform::leaveRawMode(raw.saved);
                 raw.saved = nullptr;
             }
             arkedit::invokeBinding(kb, liveCtx);
             if (toggleRaw && !raw.saved) {
                 raw.saved = platform::enterRawMode();
+                pasteGuard.resume();
             }
             if (liveCtx.cancelLine) {
+                g_readLineCancelled = true;
                 if (lastHadGhost) redraw(true);
                 gotoEndOfInput();
                 std::cout << "\x1b[K\n" << std::flush;
@@ -783,8 +816,17 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             }
         }
 
-        if (c == '\r' || c == '\n') { snapLiveIfScrolled(); maybeExpandAbbr(); endLine(); return buf; }
+        if (c == '\r' || c == '\n') {
+            if (c == '\r' && arkinput::available(0)) {
+                char nextC = 0;
+                if (arkinput::readByte(nextC, /*retryEINTR=*/true) > 0 && nextC != '\n') {
+                    arkinput::pushFront(&nextC, 1);
+                }
+            }
+            snapLiveIfScrolled(); maybeExpandAbbr(); endLine(); return buf;
+        }
         if (c == 3) {
+            g_readLineCancelled = true;
             snapLiveIfScrolled();
             // Ctrl-C at the prompt: leave the typed text on screen, show "^C",
             // drop to a fresh prompt, and DISCARD the line (return empty so the
@@ -963,8 +1005,8 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                     auto [gws, gword] = wordUnderCursor(buf, cursor);
                     (void)gws;
                     std::string glk = unquoteWord(gword);
-                    if (!glk.empty() && glk.back() != '/' && isDirectory(glk)) {
-                        buf += '/';
+                    if (!glk.empty() && glk.back() != '/' && glk.back() != '\\' && isDirectory(glk)) {
+                        buf += (glk.find('\\') != std::string::npos ? '\\' : '/');
                         cursor = buf.size();
                     }
                     redraw();
@@ -984,6 +1026,8 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             // word after `ls ` completed fine. Matches bash, which switches to
             // filename completion as soon as the word contains a '/'.
             bool pathLike = lookup.find('/') != std::string::npos ||
+                            lookup.find('\\') != std::string::npos ||
+                            (lookup.size() >= 2 && std::isalpha((unsigned char)lookup[0]) && lookup[1] == ':') ||
                             (!lookup.empty() && (lookup[0] == '~' || lookup[0] == '.'));
             bool asPath = !cmdPos || pathLike;
             // If the word was opened with a quote, completions stay in that
@@ -1042,15 +1086,13 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 }
             }
 
-            if (candidates.empty() && !suppressFiles) {
-                candidates = asPath ? completePath(lookup) : completeCommand(lookup);
-            }
-            if ((candidates.empty() && !suppressFiles) || cmdPos) {
-                for (auto& hit : completeFromIndex(word, cmdPos)) candidates.push_back(hit);
-            }
-            // Dynamic Man-Page Completions fallback if programmable completers found nothing.
+            // Direct man-page / --help / PowerShell-cmdlet flag fallback (also covers
+            // sessions without ShellState or when programmable completers found nothing).
+            // Must run BEFORE completePath / completeFromIndex so random filenames never
+            // drown out flag completions!
             const char* mpOff = getenv("ARK_MANPAGE_COMPLETE");
-            if (candidates.empty() && !cmdPos && !word.empty() && word[0] == '-' && !(mpOff && std::string(mpOff) == "0")) {
+            if (candidates.empty() && !cmdPos && !lookup.empty() && lookup[0] == '-' &&
+                !(mpOff && std::string(mpOff) == "0")) {
                 std::string firstWord = curCmdFirstWord;
                 if (firstWord.empty()) {
                     size_t p = cmdStart;
@@ -1058,7 +1100,20 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                     size_t e = buf.find_first_of(" \t", p);
                     firstWord = (e == std::string::npos) ? buf.substr(p) : buf.substr(p, e - p);
                 }
-                for (auto& f : manPageFlags(firstWord, word)) candidates.push_back(f);
+                for (auto& mf : manPageFlagsWithDesc(firstWord, lookup)) {
+                    candidates.push_back(mf.flag);
+                    if (!mf.desc.empty()) descMap[mf.flag] = mf.desc;
+                }
+                if (!candidates.empty()) suppressFiles = true;
+            }
+            if (!candidates.empty() && !cmdPos && !lookup.empty() && lookup[0] == '-') {
+                asPath = false;
+            }
+            if (candidates.empty() && !suppressFiles) {
+                candidates = asPath ? completePath(lookup) : completeCommand(lookup);
+            }
+            if ((candidates.empty() && !suppressFiles) || cmdPos) {
+                for (auto& hit : completeFromIndex(word, cmdPos)) candidates.push_back(hit);
             }
             std::sort(candidates.begin(), candidates.end());
             candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
@@ -1115,13 +1170,15 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             // all, because the whole separator step sat inside the "it grew"
             // branch. Only for a single candidate -- with several, "src" among
             // {src, src2} is a real directory but slashing it would lock out src2.
-            if (candidates.size() == 1 && !prefix.empty() && prefix.back() != '/') {
-                char sep = (asPath && isDirectory(prefix)) ? '/' : ' ';
+            if (candidates.size() == 1 && !prefix.empty() && prefix.back() != '/' && prefix.back() != '\\') {
+                char sep = (asPath && isDirectory(prefix))
+                               ? (prefix.find('\\') != std::string::npos ? '\\' : '/')
+                               : ' ';
                 size_t at = cursor;
-                // A directory's '/' belongs INSIDE the closing quote --
+                // A directory's separator belongs INSIDE the closing quote --
                 // 'My Docs/' rather than 'My Docs'/ -- so the path stays one
                 // tidy quoted token as you keep descending.
-                if (sep == '/' && at > 0 && (buf[at - 1] == '\'' || buf[at - 1] == '"')) at--;
+                if ((sep == '/' || sep == '\\') && at > 0 && (buf[at - 1] == '\'' || buf[at - 1] == '"')) at--;
                 if (at >= buf.size() || buf[at] != sep) {
                     buf.insert(at, 1, sep);
                     cursor++;
@@ -1188,6 +1245,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                     }
                 }
                 // Standalone Escape: cancel the line cleanly.
+                g_readLineCancelled = true;
                 if (lastHadGhost) redraw(/*suppressGhost=*/true);
                 gotoEndOfInput();
                 std::cout << "\x1b[K\n" << std::flush;
@@ -1257,6 +1315,51 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 }
             } else {
                 continue; // unrecognized 2-byte escape, discard
+            }
+
+            // Bracketed paste (DECSET ?2004h): ESC [ 200 ~ <pasted bytes> ESC [ 201 ~
+            // Capture the entire pasted payload (including multi-line commands) as one
+            // edit buffer insertion instead of executing only the first line.
+            if (first == '[' && final == '~' && params == "200") {
+                snapLiveIfScrolled();
+                std::string pasted;
+                static constexpr char kEndSeq[] = "\x1b[201~";
+                static constexpr size_t kEndLen = 6;
+                size_t matchPos = 0;
+                static constexpr size_t kMaxPasteBytes = 1024 * 1024;
+                while (pasted.size() < kMaxPasteBytes) {
+                    char pc = 0;
+                    if (readByte(pc) <= 0) break;
+                    if (pc == kEndSeq[matchPos]) {
+                        matchPos++;
+                        if (matchPos == kEndLen) break;
+                        continue;
+                    }
+                    if (matchPos > 0) {
+                        pasted.append(kEndSeq, matchPos);
+                        matchPos = 0;
+                        if (pc == kEndSeq[0]) { matchPos = 1; continue; }
+                    }
+                    pasted += pc;
+                }
+                std::string norm;
+                norm.reserve(pasted.size());
+                for (size_t pi = 0; pi < pasted.size(); pi++) {
+                    unsigned char uc = (unsigned char)pasted[pi];
+                    if (uc == '\r') {
+                        if (pi + 1 < pasted.size() && pasted[pi + 1] == '\n') pi++;
+                        norm += '\n';
+                    } else if (uc == '\n' || uc == '\t' || (uc >= 0x20 && uc != 0x7f)) {
+                        norm += (char)uc;
+                    }
+                }
+                while (!norm.empty() && norm.back() == '\n') norm.pop_back();
+                if (!norm.empty()) {
+                    buf.insert(cursor, norm);
+                    cursor += norm.size();
+                    redraw();
+                }
+                continue;
             }
 
             // Windows Terminal / ConPTY win32-input-mode: ESC [ Vk ; Sc ; Uc ; Kd ; Cs ; Rc _

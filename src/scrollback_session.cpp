@@ -691,6 +691,9 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
     std::string escCarry;
     int lastR = 0, lastC = 0;
     platform::terminalSize(lastR, lastC);
+    int baseCtrlC = platform::ctrlCCount();
+    int ctrlCPresses = 0;
+    bool killedByCtrlC = false;
 
     auto processChunk = [&](const char* data, size_t len) {
         scrollback::VtEvent ev = vt.feed(data, len);
@@ -761,8 +764,32 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
         while (arkinput::available(0)) {
             char ch = 0;
             if (arkinput::readRawTimed(ch, 0) == 1) {
-                platform::ptyWrite(pty, &ch, 1);
+                if (ch == 0x03) {
+                    ctrlCPresses++;
+                    platform::ptyWrite(pty, &ch, 1);
+                    if (ctrlCPresses >= 2) {
+                        platform::ptyTerminate(pty, 130);
+                        status = 130;
+                        killedByCtrlC = true;
+                        break;
+                    }
+                } else {
+                    platform::ptyWrite(pty, &ch, 1);
+                }
             } else {
+                break;
+            }
+        }
+        if (killedByCtrlC) break;
+        if (platform::ctrlCCount() != baseCtrlC) {
+            baseCtrlC = platform::ctrlCCount();
+            ctrlCPresses++;
+            char etx = 0x03;
+            platform::ptyWrite(pty, &etx, 1);
+            if (ctrlCPresses >= 2) {
+                platform::ptyTerminate(pty, 130);
+                status = 130;
+                killedByCtrlC = true;
                 break;
             }
         }
@@ -784,7 +811,8 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
     platform::restoreTerminal();
     g_captureActive.store(false, std::memory_order_relaxed);
 
-    platform::ptyWait(pty, status);
+    if (!killedByCtrlC) platform::ptyWait(pty, status);
+    else status = 130;
     platform::ptyClose(pty);
     return status;
 }

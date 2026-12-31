@@ -1255,6 +1255,9 @@ bool queryCursorPos(int& outRow, int& outCol) {
     // it" inside IntelliJ. When compat mode is on we never query; every caller
     // already has a graceful "couldn't read the cursor" path.
     if (const char* c = getenv("ARK_NO_DSR"); c && std::string(c) == "1") return false;
+    struct RawPendingFlushGuard {
+        ~RawPendingFlushGuard() { arkinput::flushRawPending(); }
+    } rawFlushGuard;
     printf("\x1b[6n");
     fflush(stdout);
 

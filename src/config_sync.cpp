@@ -139,8 +139,6 @@ const std::vector<std::string>& knownSettings() {
         "ARK_BANNER_ACCENT", "ARK_BANNER_INFO", "ARK_BANNER_LOGO",
         "ARK_BANNER_SUBTITLE", "ARK_BREW_SUGGEST", "ARK_CHROME", "ARK_CHROME_TOP",
         "ARK_CLEAR_ON_ENTER", "ARK_CLEAR_ON_EXIT",
-        "ARK_COMPAT", "ARK_COMPAT_BASH", "ARK_COMPAT_FISH", "ARK_COMPAT_PLUGINS",
-        "ARK_COMPAT_PWSH", "ARK_COMPAT_RPC_PLUGINS", "ARK_COMPAT_ZSH",
         "ARK_COMPLETE_BASH", "ARK_COMPLETE_EXTERNAL_DIRS", "ARK_COMPLETE_FISH",
         "ARK_COMPLETE_NATIVE", "ARK_COMPLETE_ZSH", "ARK_COMPLETIONS_DIR",
         "ARK_COMPLETION_DIRS",
@@ -150,7 +148,8 @@ const std::vector<std::string>& knownSettings() {
         "ARK_SCROLL_STEP", "ARK_TAB_LIST_THRESHOLD",
         "ARK_LIVE_AUTOCORRECT", "ARK_LS_COLOR", "ARK_MANPAGE_COMPLETE",
         "ARK_NONINTERACTIVE", "ARK_NO_DSR", "ARK_NU_MODE", "ARK_OVERLAY", "ARK_PACKAGE_MANAGER",
-        "ARK_PLAIN_CHROME", "ARK_PRIVATE", "ARK_REMOTE", "ARK_SEARCH_DIRS", "ARK_SPELLCHECK",
+        "ARK_PLAIN_CHROME", "ARK_PLUGINS", "ARK_PRIVATE", "ARK_REMOTE", "ARK_RPC_PLUGINS",
+        "ARK_SEARCH_DIRS", "ARK_SPELLCHECK",
         "ARK_SYNTAX_BASH", "ARK_SYNTAX_FISH", "ARK_SYNTAX_HIGHLIGHT", "ARK_SYNTAX_PWSH",
         "ARK_SYNTAX_ZSH", "ARK_VALIDATE",
     };
@@ -162,6 +161,13 @@ const std::vector<Deprecation>& deprecatedSettings() {
     // name from knownSettings(). An entry here produces a precise startup
     // warning instead of the generic "ark does not recognise this".
     static const std::vector<Deprecation> d = {
+        { "ARK_COMPAT",              "ARK_SYNTAX_BASH/ZSH/FISH/PWSH", "shell emulation deprecated; all 4 languages run natively (auto/1/0)" },
+        { "ARK_COMPAT_BASH",         "ARK_SYNTAX_BASH",  "shell emulation deprecated; use ARK_SYNTAX_BASH=auto|1|0" },
+        { "ARK_COMPAT_ZSH",          "ARK_SYNTAX_ZSH",   "shell emulation deprecated; use ARK_SYNTAX_ZSH=auto|1|0" },
+        { "ARK_COMPAT_FISH",         "ARK_SYNTAX_FISH",  "shell emulation deprecated; use ARK_SYNTAX_FISH=auto|1|0" },
+        { "ARK_COMPAT_PWSH",         "ARK_SYNTAX_PWSH",  "shell emulation deprecated; use ARK_SYNTAX_PWSH=auto|1|0" },
+        { "ARK_COMPAT_PLUGINS",      "ARK_PLUGINS",      "renamed to ARK_PLUGINS" },
+        { "ARK_COMPAT_RPC_PLUGINS",  "ARK_RPC_PLUGINS",  "renamed to ARK_RPC_PLUGINS" },
         { "ARK_CC",                  "", "removed: arky/ark-py IDE is no longer bundled in ark" },
         { "ARK_CXX",                 "", "removed: arky/ark-py IDE is no longer bundled in ark" },
         { "ARK_PY_BIN",              "", "removed: arky/ark-py IDE is no longer bundled in ark" },

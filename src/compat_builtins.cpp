@@ -1427,8 +1427,8 @@ int b_emulate(const std::vector<std::string>& argv, ShellState& state) {
         std::cout << (state.shellOpts["ksharrays"] ? "sh" : "zsh") << "\n";
         return 0;
     }
-    if (mode == "zsh") { state.zshIndexMode = true; state.shellOpts["ksharrays"] = false; }
-    else if (mode == "sh" || mode == "bash" || mode == "ksh") { state.zshIndexMode = false; state.shellOpts["ksharrays"] = true; }
+    if (mode == "zsh") { state.zshIndexMode = true; state.shellOpts["ksharrays"] = false; state.shellOpts["_ark_emulate_set"] = true; }
+    else if (mode == "sh" || mode == "bash" || mode == "ksh") { state.zshIndexMode = false; state.shellOpts["ksharrays"] = true; state.shellOpts["_ark_emulate_set"] = true; }
     return 0;
 }
 

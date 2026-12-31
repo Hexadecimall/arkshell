@@ -59,8 +59,15 @@ std::string brewFormulaFor(const std::string& cmd, const std::string& brew = {})
 // True if `token` is an available Homebrew cask (installs with `--cask`).
 bool brewIsCask(const std::string& token, const std::string& brew = {});
 
-// ── Dynamic Man-Page Completions ────────────────────────────────────────────
-// Option flags (-x / --long) parsed out of `man <cmd>`, cached per command so
-// the subprocess runs at most once per command per session. `prefix` filters
-// (e.g. "--co" -> "--color", "--count"); empty prefix returns all flags.
+// ── Dynamic Man-Page / Help / Cmdlet Flag Completions ──────────────────────
+// Option flags (-x / --long / -Parameter) parsed from `man <cmd>`, `<cmd> --help`
+// / `-h` / `/?`, local man files, or PowerShell cmdlet metadata — cached per
+// command (and optional subcommand) across macOS, Linux, and Windows.
+struct ManFlag {
+    std::string flag;
+    std::string desc;
+};
+std::vector<ManFlag> manPageFlagsWithDesc(const std::string& cmd,
+                                          const std::string& prefix,
+                                          const std::string& subcmd = "");
 std::vector<std::string> manPageFlags(const std::string& cmd, const std::string& prefix);

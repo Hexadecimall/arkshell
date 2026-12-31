@@ -12,9 +12,11 @@
 #include "win_compat.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -936,6 +938,29 @@ int cmdGetDate(const std::vector<std::string>& argv) {
     return 0;
 }
 
+#ifndef _WIN32
+static volatile sig_atomic_t g_pwshSigintFlag = 0;
+
+struct ScopedPwshSigint {
+    struct sigaction oldSa{};
+    bool active = false;
+    ScopedPwshSigint() {
+        g_pwshSigintFlag = 0;
+        if (sigaction(SIGINT, nullptr, &oldSa) == 0 && oldSa.sa_handler == SIG_IGN) {
+            struct sigaction sa{};
+            sa.sa_handler = [](int) { g_pwshSigintFlag = 1; };
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = 0;
+            if (sigaction(SIGINT, &sa, &oldSa) == 0) active = true;
+        }
+    }
+    ~ScopedPwshSigint() {
+        if (active) sigaction(SIGINT, &oldSa, nullptr);
+    }
+    bool hit() const { return g_pwshSigintFlag != 0; }
+};
+#endif
+
 int cmdStartSleep(const std::vector<std::string>& argv) {
     double secs = 0.0;
     bool hasVal = false;
@@ -950,7 +975,30 @@ int cmdStartSleep(const std::vector<std::string>& argv) {
         }
     }
     if (!hasVal || secs <= 0) return 0;
-    std::this_thread::sleep_for(std::chrono::milliseconds((long long)(secs * 1000.0)));
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds((long long)(secs * 1000.0));
+#ifdef _WIN32
+    int baseCtrlC = platform::ctrlCCount();
+#else
+    ScopedPwshSigint sigGuard;
+#endif
+    for (;;) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        std::this_thread::sleep_for(std::chrono::milliseconds(remMs > 50 ? 50 : remMs));
+#ifdef _WIN32
+        if (platform::ctrlCCount() != baseCtrlC) {
+            std::cout << "\n" << std::flush;
+            return 130;
+        }
+#else
+        if (sigGuard.hit()) {
+            std::cout << "\n" << std::flush;
+            return 130;
+        }
+#endif
+    }
     return 0;
 }
 
@@ -2109,9 +2157,20 @@ bool tryEvalNativePwshFallback(const std::string& src, ShellState& state, int& r
             }
         }
         int lastRc = 0;
+#ifdef _WIN32
+        int baseCtrlC = platform::ctrlCCount();
+#else
+        ScopedPwshSigint sigGuard;
+#endif
         for (const auto& el : elems) {
+#ifdef _WIN32
+            if (platform::ctrlCCount() != baseCtrlC) { std::cout << "\n" << std::flush; rcOut = 130; return true; }
+#else
+            if (sigGuard.hit()) { std::cout << "\n" << std::flush; rcOut = 130; return true; }
+#endif
             state.vars[varName] = el;
             lastRc = execSourceInState(body, state, false);
+            if (lastRc == 130) break;
         }
         rcOut = lastRc;
         return true;
@@ -2146,7 +2205,7 @@ bool looksLikePwshSyntax(const std::string& src) {
         "export", "unset", "alias", "unalias", "bindkey", "zstyle",
         "autoload", "emulate", "zle", "complete", "compdef", "compctl",
         "abbr", "status", "string", "begin", "source", ".", "eval",
-        "ark-plugin", "ark-bridge", "ark-completions", "ark-settings", "ark-reload",
+        "ark-plugin", "ark-bridge", "ark-completions", "ark-config", "ark-settings", "ark-reload",
         "pwsh-eval", "ps-run",
     };
     if (kPosixLeaders.count(w0low) > 0) return false;
@@ -2248,7 +2307,8 @@ bool shouldRunAsPwsh(const std::string& src, const ShellState& /*state*/) {
     std::string w0 = toLower(firstWordOf(trimmed));
     static const std::unordered_set<std::string> kArkControl = {
         "exit", "logout", "export", "unset", "source", ".",
-        "ark-settings", "ark-reload", "ark-reindex", "ark-plugin",
+        "bind", "bindkey", "zle",
+        "ark-config", "ark-settings", "ark-reload", "ark-reindex", "ark-plugin",
         "ark-bridge", "ark-completions", "private", "uvar",
         "jobs", "fg", "bg", "history", "pwsh-eval", "ps-run",
     };
@@ -2258,19 +2318,114 @@ bool shouldRunAsPwsh(const std::string& src, const ShellState& /*state*/) {
     return true;
 }
 
+bool isIncompletePwsh(const std::string& src) {
+    bool inSq = false, inDq = false;
+    bool inHereSq = false, inHereDq = false;
+    int braceDepth = 0, parenDepth = 0, bracketDepth = 0;
+    for (size_t i = 0; i < src.size(); ) {
+        if (inHereSq) {
+            if ((i == 0 || src[i - 1] == '\n') && src.compare(i, 2, "'@") == 0) {
+                inHereSq = false; i += 2; continue;
+            }
+            i++; continue;
+        }
+        if (inHereDq) {
+            if ((i == 0 || src[i - 1] == '\n') && src.compare(i, 2, "\"@") == 0) {
+                inHereDq = false; i += 2; continue;
+            }
+            i++; continue;
+        }
+        char c = src[i];
+        if (inSq) {
+            if (c == '\'') {
+                if (i + 1 < src.size() && src[i + 1] == '\'') { i += 2; continue; }
+                inSq = false;
+            }
+            i++; continue;
+        }
+        if (inDq) {
+            if (c == '`' && i + 1 < src.size()) { i += 2; continue; }
+            if (c == '"') inDq = false;
+            i++; continue;
+        }
+        if (c == '#') {
+            while (i < src.size() && src[i] != '\n') i++;
+            continue;
+        }
+        if (c == '@' && i + 1 < src.size() && (src[i + 1] == '"' || src[i + 1] == '\'')) {
+            size_t j = i + 2;
+            if (j < src.size() && src[j] == '\r') j++;
+            if (j < src.size() && src[j] == '\n') {
+                if (src[i + 1] == '\'') inHereSq = true; else inHereDq = true;
+                i = j + 1; continue;
+            }
+        }
+        if (c == '\'') { inSq = true; i++; continue; }
+        if (c == '"')  { inDq = true; i++; continue; }
+        if (c == '`' && i + 1 < src.size()) { i += 2; continue; }
+        if (c == '{') braceDepth++;
+        else if (c == '}' && braceDepth > 0) braceDepth--;
+        else if (c == '(') parenDepth++;
+        else if (c == ')' && parenDepth > 0) parenDepth--;
+        else if (c == '[') bracketDepth++;
+        else if (c == ']' && bracketDepth > 0) bracketDepth--;
+        i++;
+    }
+    if (inSq || inDq || inHereSq || inHereDq || braceDepth > 0 || parenDepth > 0 || bracketDepth > 0)
+        return true;
+
+    // Trim trailing spaces/tabs/CR (NOT newlines) to check line-continuation chars.
+    size_t end = src.size();
+    while (end > 0 && (src[end - 1] == ' ' || src[end - 1] == '\t' || src[end - 1] == '\r')) end--;
+    if (end == 0) return false;
+    char last = src[end - 1];
+    // PowerShell backtick line continuation (odd number of trailing backticks).
+    if (last == '`') {
+        size_t cnt = 0;
+        while (end > cnt && src[end - 1 - cnt] == '`') cnt++;
+        if (cnt % 2 == 1) return true;
+    }
+    // Trailing pipe operator (`|`).
+    if (last == '|') return true;
+    // Trailing POSIX-style backslash (`ark -h\`) when not part of a Windows path (`C:\`, `.\dir\`).
+    if (last == '\\') {
+        size_t cnt = 0;
+        while (end > cnt && src[end - 1 - cnt] == '\\') cnt++;
+        if (cnt % 2 == 1) {
+            size_t tokStart = end - 1;
+            while (tokStart > 0 && !std::isspace((unsigned char)src[tokStart - 1])) tokStart--;
+            std::string tok = src.substr(tokStart, end - 1 - tokStart);
+            bool looksWinPath = (tok.find(':') != std::string::npos ||
+                                 tok.find('\\') != std::string::npos ||
+                                 tok == "." || tok == "..");
+            if (!looksWinPath) return true;
+        }
+    }
+    return false;
+}
+
 int execPwshSource(const std::string& src, ShellState& state,
                    const std::string& scriptPath,
                    const std::vector<std::string>& scriptArgs) {
     if (!arkcompat::pwshEnabled()) {
-        std::cerr << "ark: PowerShell compatibility disabled (set ARK_COMPAT_PWSH=1)\n";
+        std::cerr << "ark: PowerShell syntax disabled (set ARK_SYNTAX_PWSH=auto)\n";
         return 1;
+    }
+
+    // Run Ark's native in-process PowerShell evaluator FIRST (0ms native speed,
+    // instant Ctrl-C, no subprocess overhead for expressions, pipelines, and native cmdlets).
+    if (scriptPath.empty()) {
+        int nativeRc = 0;
+        if (tryEvalNativePwshFallback(src, state, nativeRc)) return nativeRc;
+        // If every line starts with an Ark native cmdlet or standard shell command
+        // (no external .NET APIs or PowerShell control flow needing the CLR), execute natively.
+        if (!looksLikePwshSyntax(src)) {
+            return execSourceInState(quotePsScriptBlocksForArk(src), state, false);
+        }
     }
 
     std::string psExe = findPwshExecutable();
     if (psExe.empty()) {
-        // Pure C++ fallback evaluator when `pwsh`/`powershell` isn't installed.
-        int nativeRc = 0;
-        if (tryEvalNativePwshFallback(src, state, nativeRc)) return nativeRc;
         return execSourceInState(quotePsScriptBlocksForArk(src), state, false);
     }
 
@@ -2306,7 +2461,7 @@ int execPwshSource(const std::string& src, ShellState& state,
 
 int b_pwsh_eval(const std::vector<std::string>& argv, ShellState& state) {
     if (!arkcompat::pwshEnabled()) {
-        std::cerr << "pwsh-eval: PowerShell compatibility disabled (set ARK_COMPAT_PWSH=1)\n";
+        std::cerr << "pwsh-eval: PowerShell syntax disabled (set ARK_SYNTAX_PWSH=auto)\n";
         return 1;
     }
     if (argv.size() < 2) {

@@ -111,6 +111,8 @@ void restoreTerminal() {
     (void)!::write(STDOUT_FILENO, kRestore, sizeof(kRestore) - 1);
 }
 
+int ctrlCCount() { return 0; }
+
 // ------------------------------------------------------------------ raw mode
 void* enterRawMode() {
     termios orig;
@@ -172,21 +174,53 @@ pid_t spawnAsync(const std::vector<std::string>& argv,
     return pid;
 }
 
+static volatile sig_atomic_t g_posixSpawnWaitSigint = 0;
+
 int spawnWait(const std::vector<std::string>& argv,
               const std::vector<SpawnRedirect>& redirs,
               int& exitStatus) {
     int err = 0;
     pid_t pid = spawnAsync(argv, redirs, err);
     if (pid < 0) return err;
+
+    // If the interactive shell has SIGINT ignored, temporarily catch SIGINT
+    // while waiting so spamming Ctrl-C against a stubborn child (e.g. pwsh)
+    // escalates to SIGTERM / SIGKILL instead of hanging forever.
+    bool hookedSigint = false;
+    struct sigaction oldSa{};
+    if (::isatty(STDIN_FILENO) && sigaction(SIGINT, nullptr, &oldSa) == 0 && oldSa.sa_handler == SIG_IGN) {
+        g_posixSpawnWaitSigint = 0;
+        struct sigaction sa{};
+        sa.sa_handler = [](int) { g_posixSpawnWaitSigint = g_posixSpawnWaitSigint + 1; };
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0; // no SA_RESTART: wake waitpid() on Ctrl-C
+        if (sigaction(SIGINT, &sa, &oldSa) == 0) hookedSigint = true;
+    }
+
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    sig_atomic_t handled = 0;
+    for (;;) {
+        pid_t w = waitpid(pid, &status, 0);
+        if (w >= 0) break;
+        if (errno != EINTR) break;
+        if (hookedSigint) {
+            sig_atomic_t cur = g_posixSpawnWaitSigint;
+            if (cur > handled) {
+                handled = cur;
+                if (cur == 2) ::kill(pid, SIGTERM);
+                else if (cur >= 3) ::kill(pid, SIGKILL);
+            }
+        }
+    }
+    if (hookedSigint) sigaction(SIGINT, &oldSa, nullptr);
     return decodeStatus(status, exitStatus);
 }
 
 bool runCapture(const std::vector<std::string>& argv,
                 int timeoutMs,
                 std::string& outStdout,
-                int* exitCodeOut) {
+                int* exitCodeOut,
+                bool mergeStderr) {
     outStdout.clear();
     if (argv.empty()) return false;
     int pfd[2];
@@ -211,9 +245,14 @@ bool runCapture(const std::vector<std::string>& argv,
         signal(SIGPIPE, SIG_DFL); signal(SIGCHLD, SIG_DFL);
         close(pfd[0]);
         dup2(pfd[1], STDOUT_FILENO);
+        if (mergeStderr) dup2(pfd[1], STDERR_FILENO);
         close(pfd[1]);
         int dn = open("/dev/null", O_RDWR);
-        if (dn >= 0) { dup2(dn, STDIN_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (!mergeStderr) dup2(dn, STDERR_FILENO);
+            close(dn);
+        }
         std::vector<char*> cargv;
         for (const auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
         cargv.push_back(nullptr);
@@ -385,6 +424,12 @@ bool ptyTryWait(Pty* p, int& exitStatus) {
     p->pid = -1;
     decodeStatus(status, exitStatus);
     return true;
+}
+
+void ptyTerminate(Pty* p, int /*exitCode*/) {
+    if (!p || p->pid <= 0) return;
+    ::kill(-p->pid, SIGTERM);
+    ::kill(p->pid, SIGTERM);
 }
 
 void ptyClose(Pty* p) {

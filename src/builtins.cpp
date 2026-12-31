@@ -44,13 +44,13 @@ const char* arkDefaultConfig() {
 # ark.config -- sourced at startup (interactive sessions), like ~/.zshrc.
 # Your aliases, exports, and functions here persist across sessions. Everything
 # under the catalogue below is COMMENTED -- uncomment only what you want.
-#   ark-settings   edit this file in your editor
+#   ark-config     edit the active config ($CONFIG; alias: ark-settings)
 #   ark-reload     re-read it into the running shell (no restart)
 
 # --- YOUR SETTINGS -----------------------------------------------------------
 # alias ll='ls -la'
 # alias gs='git status'
-# export EDITOR=nvim        # your editor for `ark-settings`
+# export EDITOR=nvim        # your editor for `ark-config`
 
 # =============================================================================
 #  EVERYTHING ARK CAN DO  --  every knob below; uncomment to change a default
@@ -64,7 +64,7 @@ const char* arkDefaultConfig() {
 # export ARK_AUTOCD=0              # type a directory name to cd into it
 # export ARK_SPELLCHECK=0          # "did you mean X?" on an unknown command
 # export ARK_BREW_SUGGEST=0        # brew reverse lookup for install hints (rg->ripgrep)
-# export ARK_MANPAGE_COMPLETE=0    # Tab-complete flags from a command's man page
+# export ARK_MANPAGE_COMPLETE=0    # Tab-complete flags from man pages / --help / PowerShell cmdlets
 # export ARK_BANNER=0              # neofetch-style startup panel (logo + sysinfo)
 # export ARK_INDEX=0               # background home-tree index (Tab finds anything)
 # export ARK_FRESHLINE=0           # auto-add a newline when output lacks a final one
@@ -123,24 +123,16 @@ const char* arkDefaultConfig() {
 # export ARK_COMPLETIONS_DIR="$HOME/.config/ark/completions" # primary completions folder (all formats)
 # export ARK_COMPLETION_DIRS=""     # colon-separated extra completion folders to read from
 
-# --- COMPATIBILITY & PLUGINS (enable ANY combination at the same time) -------
-# Toggle Bash, Zsh, Fish, native plugins, and JSON-RPC plugins independently
-# or together. ARK_COMPAT accepts a comma list (e.g. "bash,zsh,fish", "all",
-# "none"); individual ARK_COMPAT_* vars override it.
-# export ARK_COMPAT="bash,zsh,fish,pwsh"
-# export ARK_COMPAT_BASH=1          # bash arrays, PROMPT_COMMAND, eval/declare/printf/trap, bash bridge
-# export ARK_COMPAT_ZSH=1           # zsh setopt/emulate/autoload/zstyle/bindkey/zle/precmd_functions, zsh bridge
-# export ARK_COMPAT_FISH=1          # fish .fish runner, set -gx/string/math/abbr/status/emit, fish bridge
-# export ARK_COMPAT_PWSH=1          # PowerShell $env:VAR, cmdlets, .ps1 runner, Verb-Noun fallback, pwsh bridge
-# export ARK_COMPAT_PLUGINS=1       # auto-load ~/.config/ark/conf.d/* and plugins.list (`ark-plugin`)
-# export ARK_COMPAT_RPC_PLUGINS=1   # external JSON-RPC binary plugins in ~/.config/ark/rpc-plugins/
-#
-# Per-shell syntax toggles: "auto" (detect & switch when seen), "1"/"always"
-# (always keep that shell's syntax toggled on), or "0"/"off".
-# export ARK_SYNTAX_BASH=auto       # 1 = always Bash syntax (0-indexed arrays, extglob)
-# export ARK_SYNTAX_ZSH=auto        # 1 = always Zsh syntax (1-indexed arrays, Zsh expansions/globs)
-# export ARK_SYNTAX_FISH=auto       # 1 = always Fish syntax (`set`, `(cmd)`, `end`, `and`/`or`)
-# export ARK_SYNTAX_PWSH=auto       # auto = switch on full PowerShell syntax when seen; 1 = always PowerShell syntax
+# --- NATIVE MULTI-LANGUAGE SYNTAX & PLUGINS ----------------------------------
+# Bash, Zsh, Fish, and PowerShell are built natively into ark (no external shell
+# emulation required). Each language defaults to "auto" (detect & activate when
+# seen), and can be locked always-on ("1" / "always") or disabled ("0" / "off").
+# export ARK_SYNTAX_BASH=auto       # auto = detect Bash syntax; 1 = always Bash (0-indexed arrays, extglob)
+# export ARK_SYNTAX_ZSH=auto        # auto = detect Zsh syntax; 1 = always Zsh (1-indexed arrays, Zsh expansions/globs)
+# export ARK_SYNTAX_FISH=auto       # auto = detect Fish syntax; 1 = always Fish (`set`, `(cmd)`, `end`, `and`/`or`)
+# export ARK_SYNTAX_PWSH=auto       # auto = detect PowerShell syntax; 1 = always PowerShell (cmdlets, `$env:`, pipelines)
+# export ARK_PLUGINS=1              # auto-load ~/.config/ark/conf.d/* and plugins.list (`ark-plugin`)
+# export ARK_RPC_PLUGINS=1          # external JSON-RPC binary plugins in ~/.config/ark/rpc-plugins/
 
 # --- ADVANCED / PERFORMANCE --------------------------------------------------
 # export ARK_DSR_MS=60             # cursor-position query timeout, ms (lower = snappier)
@@ -154,6 +146,15 @@ const char* arkDefaultConfig() {
 #   *(.L+1000)=>1000 bytes (Lk/Lm/Lg)   *(.mh-2)=modified <2h (m units h/d/w; -/+)
 # Line editing:  right-arrow accepts ONE word of the suggestion; Tab/Ctrl-F take all.
 
+# --- KEYBINDINGS (Bash `bind`, Zsh `bindkey` + `zle -N`, Fish `bind`) --------
+# Customize keybindings right in ark.config (supports built-in widgets, macros,
+# shell commands via `bind -x`, and custom ZLE functions via `zle -N`):
+# bind '"\e[A": history-search-backward'       # prefix history search on Up
+# bind '"\e[B": history-search-forward'        # prefix history search on Down
+# bind '"\C-p": previous-history'              # Ctrl-P older history
+# bind -x '"\C-g": git status'                 # run shell command on Ctrl-G
+# bindkey -s '^O' 'ls -la\n'                   # Zsh macro binding
+#
 # --- ALIASES / FUNCTIONS (examples) ------------------------------------------
 # alias la='ls -A'
 # alias ..='cd ..'
@@ -186,7 +187,7 @@ const char* arkDefaultConfig() {
 #  BUILTINS  cd pwd echo(-n -e) export unset set type read alias unalias let
 #            pushd popd dirs source(.) return local break continue jobs fg bg exit
 #            private uvar history  ark-settings ark-reload ark-reindex
-#            ark-plugin ark-bridge ark-completions pwsh-eval
+#            ark-plugin ark-completions pwsh-eval bind bindkey zle
 #  POWERSHELL $env:VAR  $env:VAR="val"  & cmd  Get-ChildItem/Get-Content/Test-Path/...
 #            unknown Verb-Noun cmdlets & .ps1 files automatically bridge to pwsh
 #  LINE EDITING  Ctrl-A/E  Ctrl-K/U kill  Ctrl-W word  Ctrl-Y yank  Alt-</>  Ctrl-R
@@ -841,18 +842,25 @@ static int b_ark_reindex(const std::vector<std::string>&, ShellState&) {
     return 0;
 }
 
-static int b_ark_settings(const std::vector<std::string>&, ShellState& state) {
-    const char* home = getenv("HOME");
-    std::string dir = std::string(home ? home : "") + "/.config/ark";
-    std::string cfg = dir + "/ark.config";
-
-    ::mkdir((std::string(home ? home : "") + "/.config").c_str(), 0755);
-    ::mkdir(dir.c_str(), 0755);
-    struct stat st;
-    if (stat(cfg.c_str(), &st) != 0) {
-        std::ofstream f(cfg);
-        f << arkDefaultConfig();
+static int b_ark_config(const std::vector<std::string>&, ShellState& state) {
+    auto customCfgs = arkcompat::customConfigPaths();
+    std::vector<std::string> targets;
+    if (!customCfgs.empty()) {
+        targets = customCfgs;
+    } else {
+        const char* home = getenv("HOME");
+        std::string dir = std::string(home ? home : "") + "/.config/ark";
+        std::string cfg = dir + "/ark.config";
+        ::mkdir((std::string(home ? home : "") + "/.config").c_str(), 0755);
+        ::mkdir(dir.c_str(), 0755);
+        struct stat st{};
+        if (stat(cfg.c_str(), &st) != 0) {
+            std::ofstream f(cfg);
+            f << arkDefaultConfig();
+        }
+        targets.push_back(cfg);
     }
+    std::string primaryCfg = targets[0];
 
     auto runnable = [](const std::string& e) -> bool {
         return !e.empty() && !platform::resolveExecutable(e).empty();
@@ -869,9 +877,9 @@ static int b_ark_settings(const std::vector<std::string>&, ShellState& state) {
     if (editor.empty()) {
         // No editor at all -- don't fail silently; tell the user where the file
         // is and how to pick an editor, so the config is still editable by hand.
-        std::cerr << "ark-settings: no editor found (tried $VISUAL, $EDITOR, nano, vim, vi).\n"
-                  << "  Set one:   export EDITOR=<your-editor>   (add it to " << cfg << ")\n"
-                  << "  Or edit directly:   " << cfg << "\n";
+        std::cerr << "ark-config: no editor found (tried $VISUAL, $EDITOR, nano, vim, vi).\n"
+                  << "  Set one:   export EDITOR=<your-editor>   (add it to " << primaryCfg << ")\n"
+                  << "  Or edit directly:   " << primaryCfg << "\n";
         return 1;
     }
 
@@ -881,7 +889,9 @@ static int b_ark_settings(const std::vector<std::string>&, ShellState& state) {
     // reporting (so it can't collide with the editor's -- the "<b;x;yM garbage in
     // a TUI" class). The next prompt reasserts chrome. Not captured: an editor
     // wants the real tty, not a PTY -- capture is for line output, not TUIs.
-    return runProgramForBuiltin({editor, cfg}, state, /*interactive=*/true);
+    std::vector<std::string> cmd{editor};
+    for (const auto& t : targets) cmd.push_back(t);
+    return runProgramForBuiltin(cmd, state, /*interactive=*/true);
 }
 
 // `ark-reload`: re-source ~/.config/ark/ark.config into the LIVE session, so an
@@ -950,6 +960,10 @@ static int b_ark_reload(const std::vector<std::string>&, ShellState& state) {
         for (const char* hardOff : {"ARK_CHROME", "ARK_BANNER", "ARK_EXIT_CODE", "ARK_SCROLLBACK", "ARK_OVERLAY"})
             ::setenv(hardOff, "0", 1);
     }
+    std::string activeCfg = arkcompat::activeConfigPath();
+    state.vars["CONFIG"] = activeCfg;
+    state.exportedVars.insert("CONFIG");
+    ::setenv("CONFIG", activeCfg.c_str(), 1);
     return rc;
 }
 
@@ -2030,7 +2044,7 @@ const std::unordered_map<std::string, BuiltinFn>& builtinRegistry() {
         {"jobs", b_jobs}, {"fg", b_fg}, {"bg", b_bg},
         {"alias", b_alias}, {"unalias", b_unalias},
         {"pushd", b_pushd}, {"popd", b_popd}, {"dirs", b_dirs},
-        {"ark-settings", b_ark_settings}, {"ark-reindex", b_ark_reindex}, {"ark-reload", b_ark_reload},
+        {"ark-config", b_ark_config}, {"ark-settings", b_ark_config}, {"ark-reindex", b_ark_reindex}, {"ark-reload", b_ark_reload},
         {"source", b_source}, {".", b_source},
         {"return", b_return}, {"local", b_local},
         {"break", b_break}, {"continue", b_continue},

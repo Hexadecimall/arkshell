@@ -20,9 +20,6 @@ for ark_file in tests/cases/*.ark; do
     if [[ "$(uname -s)" != "Darwin" ]]; then
         want=${want//\/private\/tmp/\/tmp}
         want=${want//\/private\/etc/\/etc}
-        if [[ "$name" == "42_completions_plugins_bridge_rpc" ]] && ! command -v zsh >/dev/null 2>&1; then
-            want=${want//zenv:from_zsh/ark-bridge: \'zsh\' is not installed on \$PATH$'\n'zenv:}
-        fi
     fi
     if [[ "$actual" == "$want" ]]; then
         echo "PASS: $name"
