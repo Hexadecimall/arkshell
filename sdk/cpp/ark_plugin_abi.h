@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define ARK_PLUGIN_ABI_VERSION 1u
-#define ARK_PLUGIN_ABI_MINOR   3u
+#define ARK_PLUGIN_ABI_MINOR   4u
 
 #if defined(_WIN32)
   #define ARK_PLUGIN_EXPORT __declspec(dllexport)
@@ -81,6 +81,19 @@ typedef size_t (*ArkBarRenderFn)(const ArkBarContext* bar, char* out_buf, size_t
 
 /* Startup banner callback: return 1 if plugin rendered a custom banner (suppresses default banner), 0 to fall back. */
 typedef int (*ArkBannerRenderFn)(int cols, int rows, void* userdata);
+
+/* Scroll-mode indicator context passed to custom scroll-bar renderers (ABI v1.4+). */
+typedef struct ArkScrollBarContext {
+    int cols;
+    int rows;
+    int pending_below;   /* physical rows below the current scrolled viewport */
+    int total_rows;      /* total physical rows in scrollback ring */
+    int scrolled_rows;   /* rows scrolled up from live bottom */
+    int has_selection;   /* 1 if text selection is currently highlighted */
+} ArkScrollBarContext;
+
+/* Scroll-bar renderer callback: write ANSI line into out_buf (up to max_len-1), return bytes written (>0 overrides default "▼ N below"). */
+typedef size_t (*ArkScrollBarRenderFn)(const ArkScrollBarContext* sb, char* out_buf, size_t max_len, void* userdata);
 
 typedef struct ArkPluginInfo {
     uint32_t abi_version;      /* Must equal ARK_PLUGIN_ABI_VERSION */
@@ -167,6 +180,9 @@ typedef struct ArkHostApi {
     int         (*set_bottom_bar_renderer)(ArkBarRenderFn fn, void* userdata);
     int         (*set_banner_renderer)(ArkBannerRenderFn fn, void* userdata);
     void        (*repaint_chrome)(void);
+
+    /* ── ABI v1.4+ custom scroll-mode indicator bar ──────────────────────── */
+    int         (*set_scroll_bar_renderer)(ArkScrollBarRenderFn fn, void* userdata);
 } ArkHostApi;
 
 typedef int (*ArkPluginInitFn)(const ArkHostApi* host, ArkPluginInfo* info);

@@ -235,30 +235,42 @@ struct BarContext {
     bool isSsh = false;
 };
 
+struct ScrollBarContext {
+    int cols = 80;
+    int rows = 24;
+    int pendingBelow = 0;
+    int totalRows = 0;
+    int scrolledRows = 0;
+    bool hasSelection = false;
+};
+
 class Plugin {
 public:
-    using CommandHandler  = std::function<int(Context&, const std::vector<std::string>&)>;
-    using HookHandler     = std::function<int(Context&, const std::string&, const std::vector<std::string>&)>;
-    using CompleteHandler = std::function<CompleteResult(Context&, const std::string&, const std::vector<std::string>&, int, const std::string&)>;
-    using KeybindHandler  = std::function<int(Context&, const std::string&)>;
-    using BarHandler      = std::function<std::string(const BarContext&)>;
-    using BannerHandler   = std::function<bool(int, int)>;
+    using CommandHandler   = std::function<int(Context&, const std::vector<std::string>&)>;
+    using HookHandler      = std::function<int(Context&, const std::string&, const std::vector<std::string>&)>;
+    using CompleteHandler  = std::function<CompleteResult(Context&, const std::string&, const std::vector<std::string>&, int, const std::string&)>;
+    using KeybindHandler   = std::function<int(Context&, const std::string&)>;
+    using BarHandler       = std::function<std::string(const BarContext&)>;
+    using BannerHandler    = std::function<bool(int, int)>;
+    using ScrollBarHandler = std::function<std::string(const ScrollBarContext&)>;
 
 private:
-    struct CmdBox    { const ArkHostApi* host; CommandHandler fn; };
-    struct HookBox   { const ArkHostApi* host; HookHandler fn; };
-    struct CompBox   { const ArkHostApi* host; CompleteHandler fn; };
-    struct KeyBox    { const ArkHostApi* host; KeybindHandler fn; };
-    struct BarBox    { BarHandler fn; };
-    struct BannerBox { BannerHandler fn; };
+    struct CmdBox       { const ArkHostApi* host; CommandHandler fn; };
+    struct HookBox      { const ArkHostApi* host; HookHandler fn; };
+    struct CompBox      { const ArkHostApi* host; CompleteHandler fn; };
+    struct KeyBox       { const ArkHostApi* host; KeybindHandler fn; };
+    struct BarBox       { BarHandler fn; };
+    struct BannerBox    { BannerHandler fn; };
+    struct ScrollBarBox { ScrollBarHandler fn; };
 
     const ArkHostApi* host_;
-    std::vector<std::unique_ptr<CmdBox>>    cmdBoxes_;
-    std::vector<std::unique_ptr<HookBox>>   hookBoxes_;
-    std::vector<std::unique_ptr<CompBox>>   compBoxes_;
-    std::vector<std::unique_ptr<KeyBox>>    keyBoxes_;
-    std::vector<std::unique_ptr<BarBox>>    barBoxes_;
-    std::vector<std::unique_ptr<BannerBox>> bannerBoxes_;
+    std::vector<std::unique_ptr<CmdBox>>       cmdBoxes_;
+    std::vector<std::unique_ptr<HookBox>>      hookBoxes_;
+    std::vector<std::unique_ptr<CompBox>>      compBoxes_;
+    std::vector<std::unique_ptr<KeyBox>>       keyBoxes_;
+    std::vector<std::unique_ptr<BarBox>>       barBoxes_;
+    std::vector<std::unique_ptr<BannerBox>>    bannerBoxes_;
+    std::vector<std::unique_ptr<ScrollBarBox>> scrollBarBoxes_;
 
     static size_t barTrampoline(const ArkBarContext* raw, char* out, size_t maxLen, void* ud) {
         if (!raw || !out || maxLen == 0 || !ud) return 0;
@@ -285,6 +297,24 @@ private:
         if (!ud) return 0;
         auto* b = static_cast<BannerBox*>(ud);
         return b->fn(cols, rows) ? 1 : 0;
+    }
+
+    static size_t scrollBarTrampoline(const ArkScrollBarContext* raw, char* out, size_t maxLen, void* ud) {
+        if (!raw || !out || maxLen == 0 || !ud) return 0;
+        auto* b = static_cast<ScrollBarBox*>(ud);
+        ScrollBarContext sc;
+        sc.cols = raw->cols;
+        sc.rows = raw->rows;
+        sc.pendingBelow = raw->pending_below;
+        sc.totalRows = raw->total_rows;
+        sc.scrolledRows = raw->scrolled_rows;
+        sc.hasSelection = raw->has_selection != 0;
+        std::string s = b->fn(sc);
+        if (s.empty()) return 0;
+        size_t n = s.size() < maxLen - 1 ? s.size() : maxLen - 1;
+        std::memcpy(out, s.data(), n);
+        out[n] = '\0';
+        return n;
     }
 
     static int cmdTrampoline(ArkContext* raw, int argc, const char* const* argv, void* ud) {
@@ -402,6 +432,15 @@ public:
         bannerBoxes_.push_back(std::move(box));
         if (ARK_HOST_HAS(host_, set_banner_renderer))
             host_->set_banner_renderer(&bannerTrampoline, ud);
+        return *this;
+    }
+
+    Plugin& scrollBarRenderer(ScrollBarHandler fn) {
+        auto box = std::make_unique<ScrollBarBox>(ScrollBarBox{std::move(fn)});
+        void* ud = box.get();
+        scrollBarBoxes_.push_back(std::move(box));
+        if (ARK_HOST_HAS(host_, set_scroll_bar_renderer))
+            host_->set_scroll_bar_renderer(&scrollBarTrampoline, ud);
         return *this;
     }
 };

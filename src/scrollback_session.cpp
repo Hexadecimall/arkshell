@@ -50,6 +50,7 @@ std::unique_ptr<scrollback::Scrollback> g_ring;
 bool g_scrolled = false;   // true while viewing history (offset > 0)
 int g_top = 2, g_bottom = 23, g_height = 22, g_cols = 80;
 int g_promptLines = 1;     // rows reserved for the active prompt (e.g. 2 for 2-line prompts)
+ScrollBarRenderFn g_scrollBarRenderer;
 
 constexpr const char* kMouseEnableSeq  = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 constexpr size_t      kMouseEnableLen  = 24;
@@ -369,6 +370,19 @@ void repaintSelectionRows(const std::vector<std::string>& livePromptRows, int r1
         g_sel.paintedTop = 0;
         g_sel.paintedBot = 0;
     }
+    // Refresh custom scroll-mode bar too if scrolled so selection/copied badge updates live
+    if (g_ring && !g_ring->atLive() && g_scrollBarRenderer) {
+        int fullRows = g_bottom + 1, fullCols = g_cols;
+        platform::terminalSize(fullRows, fullCols);
+        std::string customBar = g_scrollBarRenderer(
+            g_cols, fullRows, g_ring->pendingBelow() + 1, g_ring->physicalRows(),
+            g_ring->pendingBelow(), drawSel && !g_sel.selectedText.empty());
+        if (!customBar.empty()) {
+            std::string barOut = "\x1b[?2026h\0337\x1b[" + std::to_string(g_bottom) + ";1H\x1b[2K" +
+                                 customBar + "\x1b[0m\0338\x1b[?2026l";
+            (void)!write(STDOUT_FILENO, barOut.data(), barOut.size());
+        }
+    }
 }
 
 std::string buildSelectedPlainText(const std::vector<std::string>& livePromptRows, int r1, int c1, int r2, int c2) {
@@ -449,7 +463,21 @@ void paintRegion() {
     }
     if (scrolled) {
         out += "\x1b[" + std::to_string(g_bottom) + ";1H\x1b[2K";   // clear the reserved row
-        out += "\x1b[7m \xe2\x96\xbc " + std::to_string(g_ring->pendingBelow() + 1) + " below \x1b[0m";
+        int pending = g_ring->pendingBelow() + 1;
+        std::string customBar;
+        if (g_scrollBarRenderer) {
+            int fullRows = g_bottom + 1, fullCols = g_cols;
+            platform::terminalSize(fullRows, fullCols);
+            customBar = g_scrollBarRenderer(
+                g_cols, fullRows, pending, g_ring->physicalRows(),
+                g_ring->pendingBelow(), g_sel.active && !g_sel.selectedText.empty());
+        }
+        if (!customBar.empty()) {
+            out += customBar;
+            out += "\x1b[0m";
+        } else {
+            out += "\x1b[7m \xe2\x96\xbc " + std::to_string(pending) + " below \x1b[0m";
+        }
     }
     out += "\x1b[?2026l";
     (void)!write(STDOUT_FILENO, out.data(), out.size());
@@ -669,6 +697,10 @@ int pageRows() {
 
 void setPromptLines(int n) {
     g_promptLines = std::max(1, std::min(n, 8));
+}
+
+void setScrollBarRenderer(ScrollBarRenderFn fn) {
+    g_scrollBarRenderer = std::move(fn);
 }
 
 bool hasSelection() {

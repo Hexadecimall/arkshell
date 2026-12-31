@@ -84,6 +84,13 @@ int pageRows();
 // reserve enough space for the full prompt instead of clipping its top line.
 void setPromptLines(int n);
 
+// Optional plugin hook (ABI v1.4+) to replace the scroll-mode indicator row
+// ("▼ N below") at the bottom of the scrolled region. Return empty string to
+// fall back to Ark's built-in indicator.
+using ScrollBarRenderFn = std::function<std::string(
+    int cols, int rows, int pendingBelow, int totalRows, int scrolledRows, bool hasSelection)>;
+void setScrollBarRenderer(ScrollBarRenderFn fn);
+
 // True while an interactive mouse text selection is highlighted on screen.
 bool hasSelection();
 

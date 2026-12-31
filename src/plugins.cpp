@@ -3,6 +3,7 @@
 #include "ark_plugin_abi.h"
 #include "arkfeatures.h"
 #include "chrome.h"
+#include "scrollback_session.h"
 #include "compat.h"
 #include "complete.h"
 #include "completer.h"
@@ -125,6 +126,7 @@ struct NativeLibPlugin {
     bool ownsTopBar = false;
     bool ownsBottomBar = false;
     bool ownsBanner = false;
+    bool ownsScrollBar = false;
 };
 
 std::vector<LoadedPlugin> g_loaded;
@@ -151,6 +153,7 @@ void cleanupNativePlugin(NativeLibPlugin& np, ShellState* state) {
     if (np.ownsTopBar) { chromeSetTopBarRenderer(nullptr); np.ownsTopBar = false; }
     if (np.ownsBottomBar) { chromeSetBottomBarRenderer(nullptr); np.ownsBottomBar = false; }
     if (np.ownsBanner) { chromeSetBannerRenderer(nullptr); np.ownsBanner = false; }
+    if (np.ownsScrollBar) { scrollback::setScrollBarRenderer(nullptr); np.ownsScrollBar = false; }
     if (np.handle) {
         platform::dlClose(np.handle);
         np.handle = nullptr;
@@ -1336,6 +1339,32 @@ static int abiSetBannerRenderer(ArkBannerRenderFn fn, void* userdata) {
     return 0;
 }
 
+static int abiSetScrollBarRenderer(ArkScrollBarRenderFn fn, void* userdata) {
+    if (!fn) {
+        scrollback::setScrollBarRenderer(nullptr);
+        return 0;
+    }
+    scrollback::setScrollBarRenderer(
+        [fn, userdata](int cols, int rows, int pendingBelow, int totalRows,
+                       int scrolledRows, bool hasSel) -> std::string {
+            ArkScrollBarContext sc{};
+            sc.cols = cols;
+            sc.rows = rows;
+            sc.pending_below = pendingBelow;
+            sc.total_rows = totalRows;
+            sc.scrolled_rows = scrolledRows;
+            sc.has_selection = hasSel ? 1 : 0;
+            char buf[16384];
+            NativePluginSigchldGuard sigGuard;
+            size_t n = fn(&sc, buf, sizeof(buf), userdata);
+            if (n == 0) return "";
+            if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+            return std::string(buf, n);
+        });
+    if (g_initNativePlugin) g_initNativePlugin->ownsScrollBar = true;
+    return 0;
+}
+
 static void abiRepaintChrome(void) {
     chromeTriggerRepaint();
 }
@@ -1393,6 +1422,7 @@ static const ArkHostApi& getHostAbi() {
         abiSetBottomBarRenderer,
         abiSetBannerRenderer,
         abiRepaintChrome,
+        abiSetScrollBarRenderer,
     };
     return kApi;
 }

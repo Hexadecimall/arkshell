@@ -97,6 +97,33 @@ pub type ArkBarRenderFn = extern "C" fn(
 pub type ArkBannerRenderFn =
     extern "C" fn(cols: c_int, rows: c_int, userdata: *mut c_void) -> c_int;
 
+#[repr(C)]
+pub struct ArkScrollBarContext {
+    pub cols: c_int,
+    pub rows: c_int,
+    pub pending_below: c_int,
+    pub total_rows: c_int,
+    pub scrolled_rows: c_int,
+    pub has_selection: c_int,
+}
+
+pub type ArkScrollBarRenderFn = extern "C" fn(
+    sb: *const ArkScrollBarContext,
+    out_buf: *mut c_char,
+    max_len: usize,
+    userdata: *mut c_void,
+) -> usize;
+
+#[derive(Debug, Clone)]
+pub struct ScrollBarContext {
+    pub cols: usize,
+    pub rows: usize,
+    pub pending_below: usize,
+    pub total_rows: usize,
+    pub scrolled_rows: usize,
+    pub has_selection: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct BarContext {
     pub cols: usize,
@@ -202,9 +229,14 @@ pub struct ArkHostApi {
     pub set_banner_renderer:
         Option<extern "C" fn(Option<ArkBannerRenderFn>, *mut c_void) -> c_int>,
     pub repaint_chrome: Option<extern "C" fn()>,
+
+    // ABI v1.4+ custom scroll-mode status bar
+    pub set_scroll_bar_renderer:
+        Option<extern "C" fn(Option<ArkScrollBarRenderFn>, *mut c_void) -> c_int>,
 }
 
-const V12_MIN_SIZE: usize = std::mem::size_of::<ArkHostApi>() - 4 * std::mem::size_of::<usize>();
+const V12_MIN_SIZE: usize = std::mem::size_of::<ArkHostApi>() - 5 * std::mem::size_of::<usize>();
+const V13_MIN_SIZE: usize = std::mem::size_of::<ArkHostApi>() - 1 * std::mem::size_of::<usize>();
 
 fn host_has(host: *const ArkHostApi, field_end: usize) -> bool {
     if host.is_null() {
@@ -218,6 +250,10 @@ fn host_has_v12(host: *const ArkHostApi) -> bool {
 }
 
 fn host_has_v13(host: *const ArkHostApi) -> bool {
+    host_has(host, V13_MIN_SIZE)
+}
+
+fn host_has_v14(host: *const ArkHostApi) -> bool {
     host_has(host, std::mem::size_of::<ArkHostApi>())
 }
 
@@ -659,6 +695,10 @@ struct BannerBox {
     f: Box<dyn FnMut(usize, usize) -> bool>,
 }
 
+struct ScrollBarBox {
+    f: Box<dyn FnMut(&ScrollBarContext) -> String>,
+}
+
 /// Builder for a native in-process Rust `cdylib` plugin.
 pub struct Plugin {
     host: *const ArkHostApi,
@@ -671,6 +711,7 @@ pub struct Plugin {
     key_boxes: Vec<Box<KeyBox>>,
     bar_boxes: Vec<Box<BarBox>>,
     banner_boxes: Vec<Box<BannerBox>>,
+    scroll_bar_boxes: Vec<Box<ScrollBarBox>>,
 }
 
 impl Plugin {
@@ -693,6 +734,7 @@ impl Plugin {
             key_boxes: Vec::new(),
             bar_boxes: Vec::new(),
             banner_boxes: Vec::new(),
+            scroll_bar_boxes: Vec::new(),
         }
     }
 
@@ -982,6 +1024,53 @@ impl Plugin {
         self.banner_boxes.push(bx);
         if host_has_v13(self.host) {
             if let Some(rf) = unsafe { (*self.host).set_banner_renderer } {
+                rf(Some(tramp), ud);
+            }
+        }
+        self
+    }
+
+    /// Override Ark's scroll-mode indicator row ("▼ N below") with custom ANSI output (ABI v1.4+).
+    pub fn scroll_bar_renderer<F>(&mut self, f: F) -> &mut Self
+    where
+        F: FnMut(&ScrollBarContext) -> String + 'static,
+    {
+        extern "C" fn tramp(
+            raw: *const ArkScrollBarContext,
+            out_buf: *mut c_char,
+            max_len: usize,
+            ud: *mut c_void,
+        ) -> usize {
+            if raw.is_null() || out_buf.is_null() || max_len == 0 || ud.is_null() {
+                return 0;
+            }
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                let b = &mut *(ud as *mut ScrollBarBox);
+                let sb = ScrollBarContext {
+                    cols: (*raw).cols.max(1) as usize,
+                    rows: (*raw).rows.max(1) as usize,
+                    pending_below: (*raw).pending_below.max(0) as usize,
+                    total_rows: (*raw).total_rows.max(0) as usize,
+                    scrolled_rows: (*raw).scrolled_rows.max(0) as usize,
+                    has_selection: (*raw).has_selection != 0,
+                };
+                let s = (b.f)(&sb);
+                if s.is_empty() {
+                    return 0;
+                }
+                let bytes = s.as_bytes();
+                let n = bytes.len().min(max_len - 1);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, n);
+                *out_buf.add(n) = 0;
+                n
+            }));
+            res.unwrap_or(0)
+        }
+        let mut bx = Box::new(ScrollBarBox { f: Box::new(f) });
+        let ud = &mut *bx as *mut ScrollBarBox as *mut c_void;
+        self.scroll_bar_boxes.push(bx);
+        if host_has_v14(self.host) {
+            if let Some(rf) = unsafe { (*self.host).set_scroll_bar_renderer } {
                 rf(Some(tramp), ud);
             }
         }
