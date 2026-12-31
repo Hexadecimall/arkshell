@@ -217,6 +217,22 @@ public:
     void editorAcceptLine() const { if (host_ && host_->editor_request_accept_line) host_->editor_request_accept_line(raw_); }
     void editorClearScreen() const { if (host_ && host_->editor_request_clear_screen) host_->editor_request_clear_screen(raw_); }
     void editorResetPrompt() const { if (host_ && host_->editor_request_reset_prompt) host_->editor_request_reset_prompt(raw_); }
+    void repaintChrome() const { if (ARK_HOST_HAS(host_, repaint_chrome)) host_->repaint_chrome(); }
+};
+
+struct BarContext {
+    int cols = 80;
+    int rows = 24;
+    std::string cwd;
+    std::string gitBranch;
+    int runningJobs = 0;
+    int stoppedJobs = 0;
+    double cpuPercent = 0.0;
+    double memUsedGb = 0.0;
+    double memTotalGb = 0.0;
+    double gpuPercent = -1.0;
+    double sessionSeconds = 0.0;
+    bool isSsh = false;
 };
 
 class Plugin {
@@ -225,18 +241,51 @@ public:
     using HookHandler     = std::function<int(Context&, const std::string&, const std::vector<std::string>&)>;
     using CompleteHandler = std::function<CompleteResult(Context&, const std::string&, const std::vector<std::string>&, int, const std::string&)>;
     using KeybindHandler  = std::function<int(Context&, const std::string&)>;
+    using BarHandler      = std::function<std::string(const BarContext&)>;
+    using BannerHandler   = std::function<bool(int, int)>;
 
 private:
-    struct CmdBox  { const ArkHostApi* host; CommandHandler fn; };
-    struct HookBox { const ArkHostApi* host; HookHandler fn; };
-    struct CompBox { const ArkHostApi* host; CompleteHandler fn; };
-    struct KeyBox  { const ArkHostApi* host; KeybindHandler fn; };
+    struct CmdBox    { const ArkHostApi* host; CommandHandler fn; };
+    struct HookBox   { const ArkHostApi* host; HookHandler fn; };
+    struct CompBox   { const ArkHostApi* host; CompleteHandler fn; };
+    struct KeyBox    { const ArkHostApi* host; KeybindHandler fn; };
+    struct BarBox    { BarHandler fn; };
+    struct BannerBox { BannerHandler fn; };
 
     const ArkHostApi* host_;
-    std::vector<std::unique_ptr<CmdBox>>  cmdBoxes_;
-    std::vector<std::unique_ptr<HookBox>> hookBoxes_;
-    std::vector<std::unique_ptr<CompBox>> compBoxes_;
-    std::vector<std::unique_ptr<KeyBox>>  keyBoxes_;
+    std::vector<std::unique_ptr<CmdBox>>    cmdBoxes_;
+    std::vector<std::unique_ptr<HookBox>>   hookBoxes_;
+    std::vector<std::unique_ptr<CompBox>>   compBoxes_;
+    std::vector<std::unique_ptr<KeyBox>>    keyBoxes_;
+    std::vector<std::unique_ptr<BarBox>>    barBoxes_;
+    std::vector<std::unique_ptr<BannerBox>> bannerBoxes_;
+
+    static size_t barTrampoline(const ArkBarContext* raw, char* out, size_t maxLen, void* ud) {
+        if (!raw || !out || maxLen == 0 || !ud) return 0;
+        auto* b = static_cast<BarBox*>(ud);
+        BarContext bc;
+        bc.cols = raw->cols; bc.rows = raw->rows;
+        bc.cwd = raw->cwd ? raw->cwd : "";
+        bc.gitBranch = raw->git_branch ? raw->git_branch : "";
+        bc.runningJobs = raw->running_jobs; bc.stoppedJobs = raw->stopped_jobs;
+        bc.cpuPercent = raw->cpu_percent;
+        bc.memUsedGb = raw->mem_used_gb; bc.memTotalGb = raw->mem_total_gb;
+        bc.gpuPercent = raw->gpu_percent;
+        bc.sessionSeconds = raw->session_seconds;
+        bc.isSsh = raw->is_ssh != 0;
+        std::string s = b->fn(bc);
+        if (s.empty()) return 0;
+        size_t n = s.size() < maxLen - 1 ? s.size() : maxLen - 1;
+        std::memcpy(out, s.data(), n);
+        out[n] = '\0';
+        return n;
+    }
+
+    static int bannerTrampoline(int cols, int rows, void* ud) {
+        if (!ud) return 0;
+        auto* b = static_cast<BannerBox*>(ud);
+        return b->fn(cols, rows) ? 1 : 0;
+    }
 
     static int cmdTrampoline(ArkContext* raw, int argc, const char* const* argv, void* ud) {
         auto* b = static_cast<CmdBox*>(ud);
@@ -326,6 +375,33 @@ public:
                        const std::string& text, const std::string& colorSpec = "cyan") {
         if (host_ && host_->add_chrome_pill)
             host_->add_chrome_pill(slot.c_str(), id.c_str(), text.c_str(), colorSpec.c_str());
+        return *this;
+    }
+
+    Plugin& topBarRenderer(BarHandler fn) {
+        auto box = std::make_unique<BarBox>(BarBox{std::move(fn)});
+        void* ud = box.get();
+        barBoxes_.push_back(std::move(box));
+        if (ARK_HOST_HAS(host_, set_top_bar_renderer))
+            host_->set_top_bar_renderer(&barTrampoline, ud);
+        return *this;
+    }
+
+    Plugin& bottomBarRenderer(BarHandler fn) {
+        auto box = std::make_unique<BarBox>(BarBox{std::move(fn)});
+        void* ud = box.get();
+        barBoxes_.push_back(std::move(box));
+        if (ARK_HOST_HAS(host_, set_bottom_bar_renderer))
+            host_->set_bottom_bar_renderer(&barTrampoline, ud);
+        return *this;
+    }
+
+    Plugin& bannerRenderer(BannerHandler fn) {
+        auto box = std::make_unique<BannerBox>(BannerBox{std::move(fn)});
+        void* ud = box.get();
+        bannerBoxes_.push_back(std::move(box));
+        if (ARK_HOST_HAS(host_, set_banner_renderer))
+            host_->set_banner_renderer(&bannerTrampoline, ud);
         return *this;
     }
 };

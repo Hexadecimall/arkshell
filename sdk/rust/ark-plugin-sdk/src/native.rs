@@ -55,6 +55,48 @@ pub type ArkHistoryItemFn =
     extern "C" fn(line: *const c_char, cwd: *const c_char, userdata: *mut c_void);
 
 #[repr(C)]
+pub struct ArkBarContext {
+    pub cols: c_int,
+    pub rows: c_int,
+    pub cwd: *const c_char,
+    pub git_branch: *const c_char,
+    pub running_jobs: c_int,
+    pub stopped_jobs: c_int,
+    pub cpu_percent: f64,
+    pub mem_used_gb: f64,
+    pub mem_total_gb: f64,
+    pub gpu_percent: f64,
+    pub session_seconds: f64,
+    pub is_ssh: c_int,
+}
+
+pub type ArkBarRenderFn = extern "C" fn(
+    bar: *const ArkBarContext,
+    out_buf: *mut c_char,
+    max_len: usize,
+    userdata: *mut c_void,
+) -> usize;
+
+pub type ArkBannerRenderFn =
+    extern "C" fn(cols: c_int, rows: c_int, userdata: *mut c_void) -> c_int;
+
+#[derive(Debug, Clone)]
+pub struct BarContext {
+    pub cols: usize,
+    pub rows: usize,
+    pub cwd: String,
+    pub git_branch: String,
+    pub running_jobs: i32,
+    pub stopped_jobs: i32,
+    pub cpu_percent: f64,
+    pub mem_used_gb: f64,
+    pub mem_total_gb: f64,
+    pub gpu_percent: f64,
+    pub session_seconds: f64,
+    pub is_ssh: bool,
+}
+
+#[repr(C)]
 pub struct ArkPluginInfo {
     pub abi_version: u32,
     pub name: *const c_char,
@@ -135,13 +177,31 @@ pub struct ArkHostApi {
     pub for_each_history: Option<
         extern "C" fn(*mut ArkContext, usize, ArkHistoryItemFn, *mut c_void) -> c_int,
     >,
+
+    // ABI v1.3+ full chrome & startup banner takeover
+    pub set_top_bar_renderer: Option<extern "C" fn(Option<ArkBarRenderFn>, *mut c_void) -> c_int>,
+    pub set_bottom_bar_renderer:
+        Option<extern "C" fn(Option<ArkBarRenderFn>, *mut c_void) -> c_int>,
+    pub set_banner_renderer:
+        Option<extern "C" fn(Option<ArkBannerRenderFn>, *mut c_void) -> c_int>,
+    pub repaint_chrome: Option<extern "C" fn()>,
 }
+
+const V12_MIN_SIZE: usize = std::mem::size_of::<ArkHostApi>() - 4 * std::mem::size_of::<usize>();
 
 fn host_has(host: *const ArkHostApi, field_end: usize) -> bool {
     if host.is_null() {
         return false;
     }
     unsafe { ((*host).struct_size as usize) >= field_end }
+}
+
+fn host_has_v12(host: *const ArkHostApi) -> bool {
+    host_has(host, V12_MIN_SIZE)
+}
+
+fn host_has_v13(host: *const ArkHostApi) -> bool {
+    host_has(host, std::mem::size_of::<ArkHostApi>())
 }
 
 unsafe fn cstr_to_string(p: *const c_char) -> String {
@@ -277,7 +337,7 @@ impl Context {
     }
 
     pub fn eval_capture(&self, ark_code: &str) -> (i32, String) {
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if !host_has_v12(self.host) {
             return (-1, String::new());
         }
         let Some(f) = (unsafe { (*self.host).eval_capture }) else {
@@ -301,7 +361,7 @@ impl Context {
     }
 
     pub fn read_stdin(&self, max_bytes: usize) -> String {
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if !host_has_v12(self.host) {
             return String::new();
         }
         let Some(f) = (unsafe { (*self.host).read_stdin }) else {
@@ -321,21 +381,21 @@ impl Context {
     }
 
     pub fn stdin_is_tty(&self) -> bool {
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if !host_has_v12(self.host) {
             return true;
         }
         unsafe { (*self.host).stdin_is_tty }.map_or(true, |f| f(self.raw) != 0)
     }
 
     pub fn stdout_is_tty(&self) -> bool {
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if !host_has_v12(self.host) {
             return true;
         }
         unsafe { (*self.host).stdout_is_tty }.map_or(true, |f| f(self.raw) != 0)
     }
 
     pub fn run_program(&self, argv: &[&str], interactive: bool) -> i32 {
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) || argv.is_empty() {
+        if !host_has_v12(self.host) || argv.is_empty() {
             return -1;
         }
         let Some(f) = (unsafe { (*self.host).run_program }) else {
@@ -358,7 +418,7 @@ impl Context {
     pub fn terminal_size(&self) -> (u16, u16) {
         let mut r: c_int = 24;
         let mut c: c_int = 80;
-        if host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if host_has_v12(self.host) {
             if let Some(f) = unsafe { (*self.host).get_terminal_size } {
                 f(self.raw, &mut r, &mut c);
             }
@@ -367,21 +427,21 @@ impl Context {
     }
 
     pub fn last_status(&self) -> i32 {
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if !host_has_v12(self.host) {
             return 0;
         }
         unsafe { (*self.host).get_last_status }.map_or(0, |f| f(self.raw))
     }
 
     pub fn last_duration_ms(&self) -> i64 {
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if !host_has_v12(self.host) {
             return 0;
         }
         unsafe { (*self.host).get_last_duration_ms }.map_or(0, |f| f(self.raw) as i64)
     }
 
     pub fn config_dir(&self) -> String {
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if !host_has_v12(self.host) {
             return String::new();
         }
         unsafe { (*self.host).get_config_dir }
@@ -389,7 +449,7 @@ impl Context {
     }
 
     pub fn plugin_data_dir(&self, plugin_name: &str) -> String {
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if !host_has_v12(self.host) {
             return String::new();
         }
         let c = to_cstring(plugin_name);
@@ -399,7 +459,7 @@ impl Context {
     }
 
     pub fn uvar(&self, name: &str) -> Option<String> {
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if !host_has_v12(self.host) {
             return None;
         }
         let c = to_cstring(name);
@@ -412,7 +472,7 @@ impl Context {
     }
 
     pub fn set_uvar(&self, name: &str, value: &str) -> bool {
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if !host_has_v12(self.host) {
             return false;
         }
         let k = to_cstring(name);
@@ -422,7 +482,7 @@ impl Context {
     }
 
     pub fn unset_uvar(&self, name: &str) -> bool {
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if !host_has_v12(self.host) {
             return false;
         }
         let k = to_cstring(name);
@@ -430,7 +490,7 @@ impl Context {
     }
 
     pub fn set_alias(&self, name: &str, value: &str) -> bool {
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if !host_has_v12(self.host) {
             return false;
         }
         let k = to_cstring(name);
@@ -440,7 +500,7 @@ impl Context {
     }
 
     pub fn unset_alias(&self, name: &str) -> bool {
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if !host_has_v12(self.host) {
             return false;
         }
         let k = to_cstring(name);
@@ -449,7 +509,7 @@ impl Context {
 
     pub fn history(&self, max_entries: usize) -> Vec<HistoryEntry> {
         let mut out: Vec<HistoryEntry> = Vec::new();
-        if !host_has(self.host, std::mem::size_of::<ArkHostApi>()) {
+        if !host_has_v12(self.host) {
             return out;
         }
         let Some(f) = (unsafe { (*self.host).for_each_history }) else {
@@ -545,6 +605,13 @@ impl Context {
             f(self.raw);
         }
     }
+    pub fn repaint_chrome(&self) {
+        if host_has_v13(self.host) {
+            if let Some(f) = unsafe { (*self.host).repaint_chrome } {
+                f();
+            }
+        }
+    }
 }
 
 struct CmdBox {
@@ -567,6 +634,14 @@ struct KeyBox {
     f: Box<dyn FnMut(&Context, &str) -> i32>,
 }
 
+struct BarBox {
+    f: Box<dyn FnMut(&BarContext) -> String>,
+}
+
+struct BannerBox {
+    f: Box<dyn FnMut(usize, usize) -> bool>,
+}
+
 /// Builder for a native in-process Rust `cdylib` plugin.
 pub struct Plugin {
     host: *const ArkHostApi,
@@ -577,6 +652,8 @@ pub struct Plugin {
     hook_boxes: Vec<Box<HookBox>>,
     comp_boxes: Vec<Box<CompBox>>,
     key_boxes: Vec<Box<KeyBox>>,
+    bar_boxes: Vec<Box<BarBox>>,
+    banner_boxes: Vec<Box<BannerBox>>,
 }
 
 impl Plugin {
@@ -596,6 +673,8 @@ impl Plugin {
             hook_boxes: Vec::new(),
             comp_boxes: Vec::new(),
             key_boxes: Vec::new(),
+            bar_boxes: Vec::new(),
+            banner_boxes: Vec::new(),
         }
     }
 
@@ -786,6 +865,107 @@ impl Plugin {
             let t = to_cstring(text);
             let c = to_cstring(color_spec);
             add(s.as_ptr(), i.as_ptr(), t.as_ptr(), c.as_ptr());
+        }
+        self
+    }
+
+    pub fn top_bar_renderer<F>(&mut self, f: F) -> &mut Self
+    where
+        F: FnMut(&BarContext) -> String + 'static,
+    {
+        self.register_bar_renderer(true, f)
+    }
+
+    pub fn bottom_bar_renderer<F>(&mut self, f: F) -> &mut Self
+    where
+        F: FnMut(&BarContext) -> String + 'static,
+    {
+        self.register_bar_renderer(false, f)
+    }
+
+    fn register_bar_renderer<F>(&mut self, is_top: bool, f: F) -> &mut Self
+    where
+        F: FnMut(&BarContext) -> String + 'static,
+    {
+        extern "C" fn tramp(
+            raw: *const ArkBarContext,
+            out_buf: *mut c_char,
+            max_len: usize,
+            ud: *mut c_void,
+        ) -> usize {
+            if raw.is_null() || out_buf.is_null() || max_len == 0 || ud.is_null() {
+                return 0;
+            }
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                let b = &mut *(ud as *mut BarBox);
+                let bc = BarContext {
+                    cols: (*raw).cols.max(0) as usize,
+                    rows: (*raw).rows.max(0) as usize,
+                    cwd: cstr_to_string((*raw).cwd),
+                    git_branch: cstr_to_string((*raw).git_branch),
+                    running_jobs: (*raw).running_jobs,
+                    stopped_jobs: (*raw).stopped_jobs,
+                    cpu_percent: (*raw).cpu_percent,
+                    mem_used_gb: (*raw).mem_used_gb,
+                    mem_total_gb: (*raw).mem_total_gb,
+                    gpu_percent: (*raw).gpu_percent,
+                    session_seconds: (*raw).session_seconds,
+                    is_ssh: (*raw).is_ssh != 0,
+                };
+                let rendered = (b.f)(&bc);
+                let bytes = rendered.as_bytes();
+                let n = bytes.len().min(max_len.saturating_sub(1));
+                if n > 0 {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, n);
+                    *out_buf.add(n) = 0;
+                }
+                n
+            }));
+            res.unwrap_or(0)
+        }
+        let mut bx = Box::new(BarBox { f: Box::new(f) });
+        let ud = &mut *bx as *mut BarBox as *mut c_void;
+        self.bar_boxes.push(bx);
+        if host_has_v13(self.host) {
+            let reg = unsafe {
+                if is_top {
+                    (*self.host).set_top_bar_renderer
+                } else {
+                    (*self.host).set_bottom_bar_renderer
+                }
+            };
+            if let Some(rf) = reg {
+                rf(Some(tramp), ud);
+            }
+        }
+        self
+    }
+
+    pub fn banner_renderer<F>(&mut self, f: F) -> &mut Self
+    where
+        F: FnMut(usize, usize) -> bool + 'static,
+    {
+        extern "C" fn tramp(cols: c_int, rows: c_int, ud: *mut c_void) -> c_int {
+            if ud.is_null() {
+                return 0;
+            }
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                let b = &mut *(ud as *mut BannerBox);
+                if (b.f)(cols.max(1) as usize, rows.max(1) as usize) {
+                    1
+                } else {
+                    0
+                }
+            }));
+            res.unwrap_or(0)
+        }
+        let mut bx = Box::new(BannerBox { f: Box::new(f) });
+        let ud = &mut *bx as *mut BannerBox as *mut c_void;
+        self.banner_boxes.push(bx);
+        if host_has_v13(self.host) {
+            if let Some(rf) = unsafe { (*self.host).set_banner_renderer } {
+                rf(Some(tramp), ud);
+            }
         }
         self
     }

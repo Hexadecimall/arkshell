@@ -571,7 +571,7 @@ std::string sdkRoot() {
 bool ensureSdkSynced(bool force) {
     std::string root = sdkRoot();
     std::string stampPath = root + "/.version";
-    std::string wantStamp = std::string(ARK_VERSION) + ":abi1.2";
+    std::string wantStamp = std::string(ARK_VERSION) + ":abi1.3";
     if (!force && isFile(stampPath) && isFile(root + "/cpp/ark_plugin_abi.h") &&
         isFile(root + "/rust/ark-plugin-sdk/Cargo.toml") &&
         isFile(root + "/rust/ark-plugin-sdk/src/native.rs")) {

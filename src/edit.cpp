@@ -14,9 +14,11 @@
 #include "win_compat.h"
 #include <regex>
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <atomic>
 #include <cctype>
@@ -161,18 +163,6 @@ static size_t wordBackwardIndex(const std::string& buf, size_t cursor) {
     while (i > 0 && std::isspace((unsigned char)buf[i - 1])) i--;
     while (i > 0 && !std::isspace((unsigned char)buf[i - 1])) i--;
     return i;
-}
-
-// Most recent history entry (searching backward from `startIdx`, exclusive)
-// containing `query` as a substring, or -1 if none match. An empty query
-// never matches anything -- reverse-i-search shows no match until the user
-// actually types something, matching bash.
-static int searchHistoryBackward(const std::vector<std::string>& lines, const std::string& query, int startIdx) {
-    if (query.empty()) return -1;
-    for (int i = startIdx - 1; i >= 0; i--) {
-        if (lines[i].find(query) != std::string::npos) return i;
-    }
-    return -1;
 }
 
 std::optional<std::string> readLine(const std::string& prompt, History& history,
@@ -1074,86 +1064,404 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             }
             continue;
         }
-        if (c == 18) { // Ctrl-R: reverse incremental history search
+        if (c == 18) { // Ctrl-R: interactive fuzzy reverse-i-search (floating rounded box)
             snapLiveIfScrolled();
             std::string savedBuf = buf;
             size_t savedCursor = cursor;
-            std::string query;
-            int matchIdx = -1;
+            // Pre-seed query if the user typed a short single-line prefix before pressing Ctrl-R
+            std::string query = (buf.find('\n') == std::string::npos && buf.size() <= 48) ? buf : "";
 
-            auto redrawSearch = [&]() {
-                std::string matched = matchIdx >= 0 ? history.lines()[matchIdx] : "";
-                std::cout << "\r\x1b[K(reverse-i-search)'" << query << "': " << matched << std::flush;
+            // Build deduplicated history list (most recent first)
+            struct HistCand {
+                std::string text;
+                std::string oneLine;
+                bool sameCwd = false;
             };
-            redrawSearch();
+            std::vector<HistCand> allItems;
+            {
+                const auto& hlines = history.lines();
+                const auto& hcwds = history.cwds();
+                std::unordered_set<std::string> seen;
+                allItems.reserve(hlines.size());
+                for (int i = (int)hlines.size() - 1; i >= 0; i--) {
+                    const std::string& rawL = hlines[(size_t)i];
+                    if (rawL.empty() || !seen.insert(rawL).second) continue;
+                    std::string flat;
+                    flat.reserve(rawL.size());
+                    for (char ch : rawL) {
+                        if (ch == '\n' || ch == '\r') flat += " ↵ ";
+                        else if (ch == '\t') flat += ' ';
+                        else if ((unsigned char)ch >= 32) flat += ch;
+                    }
+                    bool local = (i < (int)hcwds.size() && !hcwds[(size_t)i].empty() && hcwds[(size_t)i] == curCwd);
+                    allItems.push_back(HistCand{rawL, std::move(flat), local});
+                }
+            }
+
+            struct FuzzyHit {
+                double score = 0.0;
+                size_t itemIdx = 0;
+                std::vector<size_t> pos;
+            };
+
+            auto isBoundary = [](char ch) {
+                return ch == '/' || ch == '\\' || ch == '.' || ch == '_' || ch == '-' || ch == ' ';
+            };
+
+            auto fuzzyMatch = [&](const std::string& q, const std::string& text, bool sameCwd,
+                                  double& outScore, std::vector<size_t>& outPos) -> bool {
+                outPos.clear();
+                outScore = sameCwd ? 15.0 : 0.0;
+                if (q.empty()) return true;
+                std::string lowT = text;
+                for (char& ch : lowT) ch = (char)std::tolower((unsigned char)ch);
+                std::vector<std::string> terms;
+                {
+                    size_t p = 0;
+                    while (p < q.size()) {
+                        while (p < q.size() && q[p] == ' ') p++;
+                        if (p >= q.size()) break;
+                        size_t s = p;
+                        while (p < q.size() && q[p] != ' ') p++;
+                        std::string t = q.substr(s, p - s);
+                        for (char& ch : t) ch = (char)std::tolower((unsigned char)ch);
+                        terms.push_back(std::move(t));
+                    }
+                }
+                if (terms.empty()) return true;
+                for (const auto& term : terms) {
+                    size_t idx = lowT.find(term);
+                    if (idx != std::string::npos) {
+                        double bonus = 100.0 - (double)idx * 0.2;
+                        if (idx == 0 || isBoundary(lowT[idx - 1])) bonus += 40.0;
+                        outScore += bonus + (double)term.size() * 8.0;
+                        for (size_t k = idx; k < idx + term.size(); k++) outPos.push_back(k);
+                        continue;
+                    }
+                    size_t ti = 0;
+                    std::vector<size_t> subPos;
+                    double sc = 0.0;
+                    int prev = -2;
+                    for (char ch : term) {
+                        size_t found = lowT.find(ch, ti);
+                        if (found == std::string::npos) return false;
+                        if ((int)found == prev + 1) sc += 12.0;
+                        else if (found == 0 || isBoundary(lowT[found - 1])) sc += 8.0;
+                        else sc += 1.0;
+                        subPos.push_back(found);
+                        prev = (int)found;
+                        ti = found + 1;
+                    }
+                    outScore += sc - (double)text.size() * 0.05;
+                    outPos.insert(outPos.end(), subPos.begin(), subPos.end());
+                }
+                std::sort(outPos.begin(), outPos.end());
+                outPos.erase(std::unique(outPos.begin(), outPos.end()), outPos.end());
+                return true;
+            };
+
+            auto copyClipboard = [](const std::string& txt) -> bool {
+#if defined(__APPLE__)
+                FILE* fp = popen("pbcopy 2>/dev/null", "w");
+#elif defined(_WIN32)
+                FILE* fp = _popen("clip.exe", "w");
+#else
+                FILE* fp = popen("wl-copy 2>/dev/null || xclip -selection clipboard 2>/dev/null", "w");
+#endif
+                if (!fp) return false;
+                size_t wr = fwrite(txt.data(), 1, txt.size(), fp);
+#ifdef _WIN32
+                int rc = _pclose(fp);
+#else
+                int rc = pclose(fp);
+#endif
+                return wr == txt.size() && rc == 0;
+            };
+
+            auto repeatStr = [](const char* s, int n) {
+                std::string r;
+                if (n > 0) { r.reserve((size_t)n * std::strlen(s)); for (int i = 0; i < n; i++) r += s; }
+                return r;
+            };
+
+            auto highlightRow = [&](const std::string& text, const std::vector<size_t>& pos,
+                                    bool selected, int maxCols) -> std::string {
+                static constexpr const char* kBgSel  = "\x1b[48;2;36;40;59m";
+                static constexpr const char* kFgSel  = "\x1b[38;2;255;255;255m";
+                static constexpr const char* kFgNorm = "\x1b[38;2;192;202;245m";
+                static constexpr const char* kHlSel  = "\x1b[1;38;2;115;218;202m";
+                static constexpr const char* kHlNorm = "\x1b[1;38;2;125;207;255m";
+                const char* base = selected ? kFgSel : kFgNorm;
+                const char* hl   = selected ? kHlSel : kHlNorm;
+
+                std::string out;
+                if (selected) out += kBgSel;
+                out += base;
+
+                int visW = 0;
+                size_t posIdx = 0;
+                bool truncated = false;
+                for (size_t i = 0; i < text.size(); ) {
+                    size_t nx = utf8Next(text, i);
+                    std::string ch = text.substr(i, nx - i);
+                    int cw = std::max(1, dispWidth(ch));
+                    if (visW + cw > maxCols) {
+                        truncated = true;
+                        break;
+                    }
+                    while (posIdx < pos.size() && pos[posIdx] < i) posIdx++;
+                    bool isMatch = (posIdx < pos.size() && pos[posIdx] >= i && pos[posIdx] < nx);
+                    if (isMatch) {
+                        out += hl; out += ch; out += "\x1b[22m";
+                        if (selected) out += kBgSel;
+                        out += base;
+                    } else {
+                        out += ch;
+                    }
+                    visW += cw;
+                    i = nx;
+                }
+                if (truncated && maxCols >= 1) {
+                    // Append ellipsis if space allows
+                    if (visW < maxCols) { out += "\xe2\x80\xa6"; visW += 1; }
+                }
+                if (visW < maxCols) out.append((size_t)(maxCols - visW), ' ');
+                out += "\x1b[0m";
+                return out;
+            };
+
+            size_t sel = 0;
+            int drawnLines = 0;
+            std::vector<FuzzyHit> hits;
+
+            auto refilter = [&]() {
+                hits.clear();
+                for (size_t i = 0; i < allItems.size(); i++) {
+                    double sc = 0.0;
+                    std::vector<size_t> pos;
+                    if (fuzzyMatch(query, allItems[i].oneLine, allItems[i].sameCwd, sc, pos)) {
+                        hits.push_back(FuzzyHit{sc, i, std::move(pos)});
+                    }
+                }
+                if (!query.empty()) {
+                    std::stable_sort(hits.begin(), hits.end(), [](const FuzzyHit& a, const FuzzyHit& b) {
+                        if (a.score != b.score) return a.score > b.score;
+                        return a.itemIdx < b.itemIdx;
+                    });
+                }
+                if (hits.empty()) sel = 0;
+                else if (sel >= hits.size()) sel = hits.size() - 1;
+            };
+
+            auto eraseBox = [&]() {
+                if (drawnLines > 0) {
+                    std::cout << "\x1b[" << drawnLines << "A\r\x1b[J";
+                    drawnLines = 0;
+                }
+                std::cout << "\x1b[?25h" << std::flush;
+            };
+
+            // Move cleanly below the current prompt line before painting the floating picker
+            if (lastHadGhost) redraw(/*suppressGhost=*/true);
+            gotoEndOfInput();
+            std::cout << "\r\n\x1b[?25l" << std::flush;
+
+            auto drawBox = [&]() {
+                int tRows = 24, tCols = 80;
+                platform::terminalSize(tRows, tCols);
+                int boxW = std::max(34, std::min(tCols - 2, 108));
+                int innerW = boxW - 4;
+                int vis = std::max(4, std::min(12, tRows - 9));
+                size_t start = (sel >= (size_t)vis) ? (sel - (size_t)vis + 1) : 0;
+
+                static constexpr const char* kDim   = "\x1b[38;2;86;95;137m";
+                static constexpr const char* kCyan  = "\x1b[38;2;125;207;255m";
+                static constexpr const char* kTeal  = "\x1b[1;38;2;115;218;202m";
+                static constexpr const char* kWhite = "\x1b[38;2;255;255;255m";
+                static constexpr const char* kMuted = "\x1b[38;2;115;122;162m";
+                static constexpr const char* kR     = "\x1b[0m";
+
+                std::string frame = "\x1b[?2026h";
+                if (drawnLines > 0) frame += "\x1b[" + std::to_string(drawnLines) + "A\r\x1b[J";
+
+                std::string header = "History │ Enter: insert │ Ctrl+G: run │ Ctrl+Y: copy";
+                if (dispWidth(header) > innerW - 2) header = "History │ Enter: insert │ Ctrl+Y: copy";
+                if (dispWidth(header) > innerW - 2) header = "History";
+                int hdrDash = std::max(1, boxW - 5 - dispWidth(header));
+                frame += std::string(kDim) + "╭─ " + kCyan + header + kDim + " " + repeatStr("─", hdrDash) + "╮" + kR + "\r\n";
+
+                std::string cnt = std::to_string(hits.size()) + "/" + std::to_string(allItems.size());
+                int qAvail = std::max(4, innerW - 3 - (int)cnt.size() - 1);
+                std::string qDisp = query;
+                while (dispWidth(qDisp) > qAvail && !qDisp.empty()) {
+                    qDisp.erase(0, utf8Next(qDisp, 0));
+                }
+                int qPad = std::max(1, innerW - 3 - dispWidth(qDisp) - (int)cnt.size());
+                frame += std::string(kDim) + "│" + kR + " " + kTeal + "❯ " + kR + kWhite + qDisp
+                       + kCyan + "▏" + kR + std::string((size_t)qPad, ' ') + kMuted + cnt + kR
+                       + " " + kDim + "│" + kR + "\r\n";
+
+                frame += std::string(kDim) + "├" + repeatStr("─", boxW - 2) + "┤" + kR + "\r\n";
+
+                for (int r = 0; r < vis; r++) {
+                    size_t idx = start + (size_t)r;
+                    if (idx < hits.size()) {
+                        bool isSel = (idx == sel);
+                        const auto& hit = hits[idx];
+                        std::string ptr = isSel ? (std::string(kCyan) + "▶" + kR) : " ";
+                        std::string row = highlightRow(allItems[hit.itemIdx].oneLine, hit.pos, isSel, innerW - 2);
+                        frame += std::string(kDim) + "│" + kR + " " + ptr + " " + row + " " + kDim + "│" + kR + "\r\n";
+                    } else {
+                        frame += std::string(kDim) + "│" + std::string((size_t)(boxW - 2), ' ') + "│" + kR + "\r\n";
+                    }
+                }
+                frame += std::string(kDim) + "╰" + repeatStr("─", boxW - 2) + "╯" + kR + "\r\n";
+                frame += "\x1b[?2026l";
+                drawnLines = 3 + vis + 1;
+                std::cout << frame << std::flush;
+            };
+
+            refilter();
+            drawBox();
 
             bool accepted = false;
-            bool runIt = false; // Enter accepts AND runs; other accept-keys just populate
+            bool runIt = false;
+            bool copied = false;
+            std::string chosenText;
+
             for (;;) {
                 char sc;
                 ssize_t sn = (ssize_t)arkinput::readByte(sc, /*retryEINTR=*/true);
                 if (sn < 0 && errno == EINTR) continue;
                 if (sn <= 0) break;
 
-                if (sc == 18) { // Ctrl-R again: find the next (older) match
-                    int searchFrom = matchIdx >= 0 ? matchIdx : (int)history.lines().size();
-                    int next = searchHistoryBackward(history.lines(), query, searchFrom);
-                    if (next >= 0) matchIdx = next; // no match further back: keep current one, like bash
-                    redrawSearch();
+                if (sc == 3) break; // Ctrl-C: cancel
+                if (sc == 18 || sc == 14) { // Ctrl-R / Ctrl-N: next match
+                    if (!hits.empty()) sel = (sel + 1) % hits.size();
+                    drawBox();
                     continue;
                 }
-                if (sc == 7) break;                      // Ctrl-G: cancel
-                if (sc == '\x1b') {
-                    // Standalone Escape cancels. An escape SEQUENCE (arrow / Home /
-                    // End / ...) ends the search accepting the current match -- and
-                    // we must CONSUME the rest of the sequence here, or its bytes
-                    // ([C / [D / ...) leak into the edit buffer as literal text.
-                    if (byteAvailableSoon(50)) {
-                        char b2;
-                        if (readByte(b2) > 0 && b2 == '[') {
-                            char fin;
-                            int guard = 0;
-                            do { if (readByte(fin) <= 0 || ++guard > 48) break; }
-                            while (!((unsigned char)fin >= 0x40 && (unsigned char)fin <= 0x7E));
-                        }
-                        accepted = true; break; // populate the match, don't run
+                if (sc == 16) { // Ctrl-P: previous match
+                    if (!hits.empty()) sel = (sel + hits.size() - 1) % hits.size();
+                    drawBox();
+                    continue;
+                }
+                if (sc == 21) { // Ctrl-U: clear query
+                    query.clear(); sel = 0; refilter(); drawBox();
+                    continue;
+                }
+                if (sc == 23) { // Ctrl-W: delete last query word
+                    while (!query.empty() && query.back() == ' ') query.pop_back();
+                    while (!query.empty() && query.back() != ' ') query.pop_back();
+                    sel = 0; refilter(); drawBox();
+                    continue;
+                }
+                if (sc == 25) { // Ctrl-Y: copy match to clipboard
+                    if (!hits.empty()) {
+                        chosenText = allItems[hits[sel].itemIdx].text;
+                        copied = copyClipboard(chosenText);
                     }
                     break;
                 }
-                if (sc == '\r' || sc == '\n') { accepted = true; runIt = true; break; } // Enter: accept AND run
-                if (sc == 127 || sc == 8) { // Backspace: shrink the query, re-search from the top
-                    if (!query.empty()) query.pop_back();
-                    matchIdx = searchHistoryBackward(history.lines(), query, (int)history.lines().size());
-                    redrawSearch();
+                if (sc == 7 || sc == 15) { // Ctrl-G / Ctrl-O: accept & execute immediately
+                    if (!hits.empty()) {
+                        chosenText = allItems[hits[sel].itemIdx].text;
+                        accepted = true;
+                        runIt = true;
+                    }
+                    break;
+                }
+                if (sc == '\r' || sc == '\n' || sc == 9) { // Enter / Tab: insert into live line
+                    if (!hits.empty()) {
+                        chosenText = allItems[hits[sel].itemIdx].text;
+                        accepted = true;
+                    }
+                    break;
+                }
+                if (sc == 127 || sc == 8) { // Backspace
+                    if (!query.empty()) {
+                        size_t pr = utf8Prev(query, query.size());
+                        query.erase(pr);
+                        sel = 0; refilter(); drawBox();
+                    }
                     continue;
                 }
-                if ((unsigned char)sc >= 32 && (unsigned char)sc < 127) { // printable
+                if (sc == '\x1b') {
+                    if (!byteAvailableSoon(50)) break; // Standalone Esc: cancel
+                    char b2 = 0;
+                    if (readByte(b2) <= 0) break;
+                    if (b2 == '[' || b2 == 'O') {
+                        std::string ps;
+                        char fin = 0;
+                        if (b2 == 'O') {
+                            readByte(fin);
+                        } else {
+                            for (int g = 0; g < 32; g++) {
+                                char nb = 0;
+                                if (readByte(nb) <= 0) break;
+                                if ((unsigned char)nb >= 0x40 && (unsigned char)nb <= 0x7E) { fin = nb; break; }
+                                ps += nb;
+                            }
+                        }
+                        if (fin == 'A') { // Up
+                            if (!hits.empty()) sel = (sel + hits.size() - 1) % hits.size();
+                            drawBox();
+                            continue;
+                        }
+                        if (fin == 'B') { // Down
+                            if (!hits.empty()) sel = (sel + 1) % hits.size();
+                            drawBox();
+                            continue;
+                        }
+                        if (fin == '~' && ps == "5") { // PgUp
+                            sel = sel > 10 ? sel - 10 : 0;
+                            drawBox();
+                            continue;
+                        }
+                        if (fin == '~' && ps == "6") { // PgDn
+                            if (!hits.empty()) sel = std::min(hits.size() - 1, sel + 10);
+                            drawBox();
+                            continue;
+                        }
+                        if (fin == 'C' && !hits.empty()) { // Right arrow: insert match
+                            chosenText = allItems[hits[sel].itemIdx].text;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if ((unsigned char)sc >= 32) {
                     query += sc;
-                    matchIdx = searchHistoryBackward(history.lines(), query, (int)history.lines().size());
-                    redrawSearch();
+                    if (((unsigned char)sc & 0x80) != 0) {
+                        int need = ((sc & 0xE0) == 0xC0) ? 1 : ((sc & 0xF0) == 0xE0) ? 2 : 3;
+                        for (int k = 0; k < need; k++) {
+                            char nb = 0;
+                            if (byteAvailableSoon(10) && readByte(nb) > 0) query += nb;
+                        }
+                    }
+                    sel = 0; refilter(); drawBox();
                     continue;
                 }
-                // Any other key (arrows, Tab, etc.): accept the current match
-                // into the edit buffer and fall through to normal editing,
-                // without executing it (matches bash's "any other command
-                // key ends the search" behavior, simplified -- the
-                // triggering keystroke itself is just dropped rather than
-                // re-interpreted, e.g. an arrow won't also move the cursor).
-                accepted = true;
-                break;
             }
 
-            if (accepted && matchIdx >= 0) {
-                buf = history.lines()[matchIdx];
+            // Erase the floating box and return cursor up to the prompt line
+            eraseBox();
+            std::cout << "\x1b[1A\r" << std::flush;
+            lastCurRow = lastRows - 1;
+
+            if (accepted) {
+                buf = chosenText;
                 cursor = buf.size();
-                if (runIt) { redraw(/*suppressGhost=*/true); endLine(); return buf; } // Enter: run the match immediately
-                redraw();                             // arrow/other key: populate + keep editing
+                if (runIt) { redraw(/*suppressGhost=*/true); endLine(); return buf; }
+                redraw();
                 continue;
             }
-            // No match (or cancelled): resume editing whatever was there before.
             buf = savedBuf;
             cursor = savedCursor;
+            if (copied) liveCtx.postDisplay = "  \x1b[38;2;158;206;106m[copied to clipboard]\x1b[0m";
             redraw();
+            liveCtx.postDisplay.clear();
             continue;
         }
         if (c == 9) { // Tab

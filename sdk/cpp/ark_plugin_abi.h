@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define ARK_PLUGIN_ABI_VERSION 1u
-#define ARK_PLUGIN_ABI_MINOR   2u
+#define ARK_PLUGIN_ABI_MINOR   3u
 
 #if defined(_WIN32)
   #define ARK_PLUGIN_EXPORT __declspec(dllexport)
@@ -59,6 +59,28 @@ typedef int (*ArkKeybindFn)(ArkContext* ctx, const char* key, void* userdata);
 
 /* History iteration callback (used by host->for_each_history). */
 typedef void (*ArkHistoryItemFn)(const char* line, const char* cwd, void* userdata);
+
+/* Live telemetry context passed to custom Top/Bottom bar renderers (ABI v1.3+). */
+typedef struct ArkBarContext {
+    int cols;
+    int rows;
+    const char* cwd;
+    const char* git_branch;
+    int running_jobs;
+    int stopped_jobs;
+    double cpu_percent;
+    double mem_used_gb;
+    double mem_total_gb;
+    double gpu_percent;
+    double session_seconds;
+    int is_ssh;
+} ArkBarContext;
+
+/* Bar renderer callback: write ANSI line into out_buf (up to max_len-1), return bytes written (>0 overrides default bar). */
+typedef size_t (*ArkBarRenderFn)(const ArkBarContext* bar, char* out_buf, size_t max_len, void* userdata);
+
+/* Startup banner callback: return 1 if plugin rendered a custom banner (suppresses default banner), 0 to fall back. */
+typedef int (*ArkBannerRenderFn)(int cols, int rows, void* userdata);
 
 typedef struct ArkPluginInfo {
     uint32_t abi_version;      /* Must equal ARK_PLUGIN_ABI_VERSION */
@@ -139,6 +161,12 @@ typedef struct ArkHostApi {
 
     /* Command history access (iterates up to max_entries most recent entries, oldest-to-newest). */
     int         (*for_each_history)(ArkContext* ctx, size_t max_entries, ArkHistoryItemFn cb, void* userdata);
+
+    /* ── ABI v1.3+ full chrome & startup banner takeover ─────────────────── */
+    int         (*set_top_bar_renderer)(ArkBarRenderFn fn, void* userdata);
+    int         (*set_bottom_bar_renderer)(ArkBarRenderFn fn, void* userdata);
+    int         (*set_banner_renderer)(ArkBannerRenderFn fn, void* userdata);
+    void        (*repaint_chrome)(void);
 } ArkHostApi;
 
 typedef int (*ArkPluginInitFn)(const ArkHostApi* host, ArkPluginInfo* info);

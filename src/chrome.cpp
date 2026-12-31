@@ -52,6 +52,17 @@ static constexpr double GPU_WARN = 70.0;
 static constexpr double GPU_DANGER = 90.0;
 static double g_lastGpuPercent = -1.0;   // set by getHwStats(), read by chromeGpuDanger()
 
+static ChromeBarRenderer g_topBarRenderer;
+static ChromeBarRenderer g_bottomBarRenderer;
+static ChromeBannerRenderer g_bannerRenderer;
+static std::function<void()> g_repaintCallback;
+
+void chromeSetTopBarRenderer(ChromeBarRenderer fn) { g_topBarRenderer = std::move(fn); }
+void chromeSetBottomBarRenderer(ChromeBarRenderer fn) { g_bottomBarRenderer = std::move(fn); }
+void chromeSetBannerRenderer(ChromeBannerRenderer fn) { g_bannerRenderer = std::move(fn); }
+void chromeSetRepaintCallback(std::function<void()> fn) { g_repaintCallback = std::move(fn); }
+void chromeTriggerRepaint() { if (g_repaintCallback) g_repaintCallback(); }
+
 bool chromeGpuDanger() { return g_lastGpuPercent >= GPU_DANGER; }
 
 #if defined(__APPLE__)
@@ -896,40 +907,69 @@ static void paintChromeForSize(int rows, int cols, const std::string& cwd,
     // leaves ZERO gap at the right edge across every window width.
     fputs("\x1b[?7l", stdout);
 
+    int runJobs = 0, stopJobs = 0;
+    if (g_jobCounter) g_jobCounter(runJobs, stopJobs);
+    bool ssh = inSshSession();
+
+    std::string customTop;
+    if (chromeTopPinned() && g_topBarRenderer) {
+        customTop = g_topBarRenderer(cols, rows, cwd, gitBranch, runJobs, stopJobs, hw, sessionSeconds, ssh);
+    }
+    std::string customBot;
+    if (g_bottomBarRenderer) {
+        customBot = g_bottomBarRenderer(cols, rows, cwd, gitBranch, runJobs, stopJobs, hw, sessionSeconds, ssh);
+    }
+
     if (plainChrome()) {
         char hb[80];
         snprintf(hb, sizeof(hb), "cpu %.0f%%  mem %.1f/%.1fG", hw.cpuPercent, hw.memUsedGB, hw.memTotalGB);
         std::string plainBot = truncRightCols(" " + userHost + "  " + sessionStr + "  " + hb, cols);
         std::string line = std::string(FG_INFO) + plainBot + RESET;
         if (chromeTopPinned()) {
-            Chip jobs = jobPill();
-            int resR = (jobs.width > 0 && jobs.width + 2 <= cols) ? (jobs.width + 1) : 0;
-            printf("\x1b[1;1H\x1b[2K%s", chromeTopBarForWidth(cwd, gitBranch, cols, resR).c_str());
-            if (resR > 0 || (jobs.width > 0 && jobs.width <= cols)) paintJobPill(cols, jobs);
+            if (!customTop.empty()) {
+                printf("\x1b[1;1H\x1b[2K%s\x1b[0m", customTop.c_str());
+            } else {
+                Chip jobs = jobPill();
+                int resR = (jobs.width > 0 && jobs.width + 2 <= cols) ? (jobs.width + 1) : 0;
+                printf("\x1b[1;1H\x1b[2K%s", chromeTopBarForWidth(cwd, gitBranch, cols, resR).c_str());
+                if (resR > 0 || (jobs.width > 0 && jobs.width <= cols)) paintJobPill(cols, jobs);
+            }
         }
-        printf("\x1b[%d;1H\x1b[2K%s", rows, line.c_str());
+        if (!customBot.empty()) {
+            printf("\x1b[%d;1H\x1b[2K%s\x1b[0m", rows, customBot.c_str());
+        } else {
+            printf("\x1b[%d;1H\x1b[2K%s", rows, line.c_str());
+        }
         fputs("\x1b[?7h", stdout);
         fflush(stdout);
         return;
     }
 
-    ChromeBarLayout bot = chromeBottomBarLayout(userHost, sessionStr, hw, inSshSession(), cols);
-
     if (chromeTopPinned()) {
-        Chip jobs = jobPill();
-        int resR = (jobs.width > 0 && jobs.width + 2 <= cols) ? (jobs.width + 1) : 0;
-        std::string topLeft = chromeTopBarForWidth(cwd, gitBranch, cols, resR);
-        printf("\x1b[1;1H\x1b[2K%s", topLeft.c_str());
-        if (resR > 0) paintJobPill(cols, jobs);
+        if (!customTop.empty()) {
+            printf("\x1b[1;1H\x1b[2K%s\x1b[0m", customTop.c_str());
+        } else {
+            Chip jobs = jobPill();
+            int resR = (jobs.width > 0 && jobs.width + 2 <= cols) ? (jobs.width + 1) : 0;
+            std::string topLeft = chromeTopBarForWidth(cwd, gitBranch, cols, resR);
+            printf("\x1b[1;1H\x1b[2K%s", topLeft.c_str());
+            if (resR > 0) paintJobPill(cols, jobs);
+        }
     }
 
     // Paint the bottom bar with absolute cursor positioning for the right-hand
     // stats pill so left-side glyph rendering can never shift the right edge
     // or create a 1-column gap at any window size.
     printf("\x1b[%d;1H\x1b[2K", rows);
-    if (!bot.leftAnsi.empty()) fputs(bot.leftAnsi.c_str(), stdout);
-    if (!bot.rightAnsi.empty() && bot.rightCol >= 1)
-        printf("\x1b[%d;%dH%s", rows, bot.rightCol, bot.rightAnsi.c_str());
+    if (!customBot.empty()) {
+        fputs(customBot.c_str(), stdout);
+        fputs("\x1b[0m", stdout);
+    } else {
+        ChromeBarLayout bot = chromeBottomBarLayout(userHost, sessionStr, hw, ssh, cols);
+        if (!bot.leftAnsi.empty()) fputs(bot.leftAnsi.c_str(), stdout);
+        if (!bot.rightAnsi.empty() && bot.rightCol >= 1)
+            printf("\x1b[%d;%dH%s", rows, bot.rightCol, bot.rightAnsi.c_str());
+    }
 
     fputs("\x1b[?7h", stdout);
     fflush(stdout);
@@ -1141,6 +1181,15 @@ static std::string bannerAccent() {
 
 void printStartupBanner() {
     if (const char* b = getenv("ARK_BANNER"); b && std::string(b) == "0") return;
+
+    if (g_bannerRenderer) {
+        int r = 24, c = 80;
+        getTerminalSize(r, c);
+        if (g_bannerRenderer(c, r)) {
+            fflush(stdout);
+            return;
+        }
+    }
 
     char host[256] = {0};
     gethostname(host, sizeof(host) - 1);

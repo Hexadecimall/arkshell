@@ -1242,6 +1242,17 @@ int main(int argc, char** argv) {
         installIdleTicker();
     }
 
+    // Universal variables + startup plugins load BEFORE the very first chrome
+    // paint and startup banner so UI/theme plugins (ABI v1.3+) can register
+    // custom Top/Bottom bar & Banner renderers with zero flicker and zero
+    // double-banner output.
+    uvar::loadInto(state.vars);
+    chromeSetRepaintCallback([&]() {
+        if (chromeIsEnabled())
+            reassertChrome(state.cwd, findGitBranch(state.cwd), sessionSeconds(), getHwStats(), CursorPolicy::Preserve);
+    });
+    arkplugins::loadStartup(state);
+
     {
         RawMode startupGuard;
         if (!arkcompat::fullCustomEnabled()) printf("\x1b[?2004l");
@@ -1265,14 +1276,6 @@ int main(int argc, char** argv) {
     // init() is idempotent, and this is the first point where a config-set
     // ARK_SCROLLBACK is actually visible to getenv().
     if (scrollback::enabled()) { scrollback::init(); installScrollbackTee(); }
-
-    // Universal variables: load the cross-window/cross-reboot store into the
-    // shell (and the environment) now that config has run. Primed once here;
-    // re-synced at each prompt below so another window's `uvar` shows up live.
-    uvar::loadInto(state.vars);
-    // Load startup drop-ins (~/.config/ark/conf.d/*, native-plugins/*, rpc-plugins/*)
-    // and plugins.list (honoring ARK_PLUGINS / ARK_RPC_PLUGINS toggles).
-    arkplugins::loadStartup(state);
     // Private mode can be primed from the environment/config (ARK_PRIVATE=1).
     // An assh session (ARK_REMOTE) is always private -- nothing the guest types
     // on the remote should be written to disk there.

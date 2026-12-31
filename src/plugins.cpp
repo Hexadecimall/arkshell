@@ -2,6 +2,7 @@
 #include "plugin_dev.h"
 #include "ark_plugin_abi.h"
 #include "arkfeatures.h"
+#include "chrome.h"
 #include "compat.h"
 #include "complete.h"
 #include "completer.h"
@@ -121,6 +122,9 @@ struct NativeLibPlugin {
     std::vector<NativeCompleterEntry> completers;
     std::unordered_map<std::string, NativeKeybindEntry> keybinds;
     std::vector<std::string> pillIds;
+    bool ownsTopBar = false;
+    bool ownsBottomBar = false;
+    bool ownsBanner = false;
 };
 
 std::vector<LoadedPlugin> g_loaded;
@@ -144,6 +148,9 @@ void cleanupNativePlugin(NativeLibPlugin& np, ShellState* state) {
     }
     for (const auto& kb : np.keybinds) arkedit::unbindKey(kb.first);
     for (const auto& pid : np.pillIds) arkchrome::removePill(pid);
+    if (np.ownsTopBar) { chromeSetTopBarRenderer(nullptr); np.ownsTopBar = false; }
+    if (np.ownsBottomBar) { chromeSetBottomBarRenderer(nullptr); np.ownsBottomBar = false; }
+    if (np.ownsBanner) { chromeSetBannerRenderer(nullptr); np.ownsBanner = false; }
     if (np.handle) {
         platform::dlClose(np.handle);
         np.handle = nullptr;
@@ -1251,6 +1258,88 @@ static int abiForEachHistory(ArkContext* ctx, size_t maxEntries, ArkHistoryItemF
     return (int)(n - start);
 }
 
+struct NativePluginSigchldGuard {
+#ifndef _WIN32
+    struct sigaction prev_{};
+    bool active_ = false;
+    NativePluginSigchldGuard() {
+        struct sigaction dfl{};
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        if (sigaction(SIGCHLD, &dfl, &prev_) == 0) active_ = true;
+    }
+    ~NativePluginSigchldGuard() {
+        if (active_) sigaction(SIGCHLD, &prev_, nullptr);
+    }
+#else
+    NativePluginSigchldGuard() {}
+    ~NativePluginSigchldGuard() {}
+#endif
+};
+
+static int abiSetBarRenderer(bool isTop, ArkBarRenderFn fn, void* userdata) {
+    if (!fn) {
+        if (isTop) chromeSetTopBarRenderer(nullptr);
+        else chromeSetBottomBarRenderer(nullptr);
+        return 0;
+    }
+    auto cb = [fn, userdata](int cols, int rows, const std::string& cwd, const std::string& gitBranch,
+                             int runJobs, int stopJobs, const HwStats& hw, double sessSecs, bool ssh) -> std::string {
+        ArkBarContext bc{};
+        bc.cols = cols;
+        bc.rows = rows;
+        bc.cwd = cwd.c_str();
+        bc.git_branch = gitBranch.c_str();
+        bc.running_jobs = runJobs;
+        bc.stopped_jobs = stopJobs;
+        bc.cpu_percent = hw.cpuPercent;
+        bc.mem_used_gb = hw.memUsedGB;
+        bc.mem_total_gb = hw.memTotalGB;
+        bc.gpu_percent = hw.gpuPercent;
+        bc.session_seconds = sessSecs;
+        bc.is_ssh = ssh ? 1 : 0;
+        char buf[16384];
+        NativePluginSigchldGuard sigGuard;
+        size_t n = fn(&bc, buf, sizeof(buf), userdata);
+        if (n == 0) return "";
+        if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+        return std::string(buf, n);
+    };
+    if (isTop) {
+        chromeSetTopBarRenderer(std::move(cb));
+        if (g_initNativePlugin) g_initNativePlugin->ownsTopBar = true;
+    } else {
+        chromeSetBottomBarRenderer(std::move(cb));
+        if (g_initNativePlugin) g_initNativePlugin->ownsBottomBar = true;
+    }
+    return 0;
+}
+
+static int abiSetTopBarRenderer(ArkBarRenderFn fn, void* userdata) {
+    return abiSetBarRenderer(true, fn, userdata);
+}
+
+static int abiSetBottomBarRenderer(ArkBarRenderFn fn, void* userdata) {
+    return abiSetBarRenderer(false, fn, userdata);
+}
+
+static int abiSetBannerRenderer(ArkBannerRenderFn fn, void* userdata) {
+    if (!fn) {
+        chromeSetBannerRenderer(nullptr);
+        return 0;
+    }
+    chromeSetBannerRenderer([fn, userdata](int cols, int rows) -> bool {
+        NativePluginSigchldGuard sigGuard;
+        return fn(cols, rows, userdata) != 0;
+    });
+    if (g_initNativePlugin) g_initNativePlugin->ownsBanner = true;
+    return 0;
+}
+
+static void abiRepaintChrome(void) {
+    chromeTriggerRepaint();
+}
+
 static const ArkHostApi& getHostAbi() {
     static const ArkHostApi kApi = {
         ARK_PLUGIN_ABI_VERSION,
@@ -1300,6 +1389,10 @@ static const ArkHostApi& getHostAbi() {
         abiSetAlias,
         abiUnsetAlias,
         abiForEachHistory,
+        abiSetTopBarRenderer,
+        abiSetBottomBarRenderer,
+        abiSetBannerRenderer,
+        abiRepaintChrome,
     };
     return kApi;
 }
@@ -1324,25 +1417,6 @@ static std::string makeShadowLibCopy(const std::string& libPath) {
 #endif
     return dst;
 }
-
-struct NativePluginSigchldGuard {
-#ifndef _WIN32
-    struct sigaction prev_{};
-    bool active_ = false;
-    NativePluginSigchldGuard() {
-        struct sigaction dfl{};
-        dfl.sa_handler = SIG_DFL;
-        sigemptyset(&dfl.sa_mask);
-        if (sigaction(SIGCHLD, &dfl, &prev_) == 0) active_ = true;
-    }
-    ~NativePluginSigchldGuard() {
-        if (active_) sigaction(SIGCHLD, &prev_, nullptr);
-    }
-#else
-    NativePluginSigchldGuard() {}
-    ~NativePluginSigchldGuard() {}
-#endif
-};
 
 int loadNativeLibPlugin(const std::string& libPath, const std::string& displayName, ShellState& state) {
     ensureRpcAtExit();

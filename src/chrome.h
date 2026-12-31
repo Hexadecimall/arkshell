@@ -6,6 +6,21 @@
 // job counts by reference; called on each chrome repaint. Set by main().
 void chromeSetJobCounter(std::function<void(int&, int&)> fn);
 
+// Plugin Chrome / Banner override hooks (ABI v1.3+).
+// Each bar renderer receives (cols, rows, cwd, gitBranch, runningJobs, stoppedJobs,
+// hw, sessionSeconds, isSsh) and returns an ANSI string (empty = default bar).
+using ChromeBarRenderer = std::function<std::string(
+    int cols, int rows, const std::string& cwd, const std::string& gitBranch,
+    int runningJobs, int stoppedJobs, const struct HwStats& hw,
+    double sessionSeconds, bool isSsh)>;
+using ChromeBannerRenderer = std::function<bool(int cols, int rows)>;
+
+void chromeSetTopBarRenderer(ChromeBarRenderer fn);
+void chromeSetBottomBarRenderer(ChromeBarRenderer fn);
+void chromeSetBannerRenderer(ChromeBannerRenderer fn);
+void chromeSetRepaintCallback(std::function<void()> fn);
+void chromeTriggerRepaint();
+
 struct HwStats {
     double load1 = 0.0;
     double memUsedGB = 0.0;
