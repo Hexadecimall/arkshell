@@ -2,9 +2,9 @@
 
 ## Title (pick one — keep it plain, HN dislikes hype)
 
-- `Show HN: Ark – a from-scratch interactive shell in C++ (not a zsh wrapper)`
-- `Show HN: Ark – a shell that runs itself over SSH with nothing installed on the remote`
-- `Show HN: Ark – bash/zsh/fish/nushell ideas in one from-scratch C++20 binary`
+- `Show HN: Ark – a from-scratch C++20 shell with native Bash, Zsh, Fish, and PowerShell syntax`
+- `Show HN: Ark – a cross-platform C++20 shell that ships itself over SSH with zero remote install`
+- `Show HN: Ark – one from-scratch C++20 shell blending Bash, Zsh, Fish, PowerShell, and Nushell`
 
 ## URL
 
@@ -12,35 +12,38 @@ https://github.com/Hexadecimall/arkshell
 
 ## Body (first comment — post this right after submitting)
 
-I've been building ark, an interactive shell written from scratch in C++20. It's
-not a config layer or a plugin bundle on top of zsh — it has its own lexer,
-parser, expander, globber, job control, and line editor. That let me build a few
-things a plugin can't:
+I've been building ark (v0.8.0), a cross-platform interactive shell written from
+scratch in C++20 for macOS, Linux, and native Windows 11. It's not a config
+layer or plugin bundle on top of zsh — it has its own lexer, parser, expander,
+metadata globber, job control, completion engine, and line editor. Writing the
+whole stack let me build a few things a wrapper can't:
 
-- **`assh user@host`** copies the matching prebuilt ark to the remote over SSH,
-  runs it as your interactive shell, and deletes it on exit — so your
-  autosuggestions, highlighting, and prompt work on a box that's never heard of
-  ark, and nothing is left behind. This is the feature I actually use daily.
-- **Autosuggestions + live syntax highlighting + a pinned status bar are built
-  in**, not plugins. Tab-completion pulls flags straight from a command's man page.
-- **One static-ish binary.** `brew install` or `curl | sh`. No runtime, no
-  framework, no plugin manager.
+- **`assh user@host`** copies the matching prebuilt ark binary to a remote over
+  SSH, runs it in ephemeral private mode (`ARK_REMOTE=1`, writes nothing to
+  disk), and deletes it on exit or disconnect — so your autosuggestions,
+  highlighting, and line editing work on any box with zero remote install.
+- **Four native shell languages (`auto` by default).** Bash, Zsh (including
+  1-indexed arrays, parameter flags, ZLE, `setopt`, Oh My Zsh), Fish (`set`,
+  `(cmd)`, `end`, `string`, `abbr`), and PowerShell (40+ native in-process
+  cmdlets, `$env:`, pipelines, Windows `C:\...` path preservation, plus `pwsh`
+  fallback for .NET APIs) all run directly inside ark.
+- **Built-in interactive features — plus Full-Custom Mode.** Context-aware
+  autosuggestions, live syntax highlighting with instant unknown-command
+  validation, cross-platform man-page / `--help` / cmdlet flag completion,
+  Nushell-style tables, `uvar` universal variables, and a responsive pinned HUD
+  with automatic TUI handoff. Or flip `ARK_FULL_CUSTOM=1` and hand 100% of the
+  chrome and prompt over to your own `~/.zshrc` or custom config.
+- **Rust & C/C++ plugin SDKs.** Load nanosecond in-process C/C++ shared
+  libraries (`.dylib`/`.so`/`.dll`) over a stable C ABI or crash-isolated
+  JSON-RPC 2.0 plugins written in Rust (`ark-plugin-sdk`, zero deps) or C++ —
+  extending commands, streaming output, tables, completions, live keybindings,
+  syntax highlight rules, hooks, and status-bar pills.
 
-It's a genuinely young project (v0.2.0) — I just did a big correctness sweep
-(arithmetic `**`/ternary/hex, `2>&1` and fd-duplication, compound commands in
-pipelines like `for..done | wc`, in-process builtin redirects, etc.), all under
-unit + integration tests that run in CI on macOS and Linux. POSIX-ish scripting
-works; it is not yet a drop-in replacement for every zsh script you own, and I'd
-rather say that up front.
+Everything builds into a single native binary with zero external runtime
+dependencies and runs through unit + integration + SDK tests in CI on macOS,
+Linux, and Windows. Covering four shell languages means there will always be
+obscure edge cases — repro snippets are super welcome!
 
-Why write a whole shell instead of more zsh plugins? Partly because I wanted to
-understand shells all the way down, and partly because "the shell is the one
-program you can't easily swap the internals of" bugged me. `assh` fell out of
-having a real binary instead of a config.
-
-Design notes, the full feature list, and the ark-vs-bash/zsh/fish comparison are
-in the README. Happy to go deep on any of the internals — the expander and the
-job-control/pipeline wiring were the most interesting parts to get right.
-
-Feedback very welcome, especially on scripting-compat gaps and anything that
-feels un-shell-like.
+Happy to go deep on any of the internals: the multi-syntax parser/expander, the
+Windows ConPTY port, the C ABI / JSON-RPC plugin host, or the resize-safe HUD
+and TUI handoff.

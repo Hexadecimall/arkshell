@@ -1,8 +1,13 @@
 [package]
 name = "ark-plugin-sdk"
-version = "0.1.0"
+version = "0.8.0"
 edition = "2021"
 license = "MIT"
 description = "Zero-dependency Rust SDK for building native JSON-RPC 2.0 plugins for Ark Shell"
+repository = "https://github.com/Hexadecimall/arkshell"
+homepage = "https://github.com/Hexadecimall/arkshell"
+readme = "README.md"
+keywords = ["shell", "ark", "plugin", "json-rpc", "cli"]
+categories = ["command-line-interface", "development-tools"]
 
 [dependencies]

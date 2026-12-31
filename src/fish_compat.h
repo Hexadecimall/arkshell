@@ -12,7 +12,7 @@ bool looksLikeFishSyntax(const std::string& src);
 
 // Detect and execute Fish-style `set` invocations (`set -gx VAR val`, `set -q VAR`,
 // `set -a arr item`, `set -e VAR`, `set arr[2] val`, `set -U VAR val`, bare `set VAR val`
-// inside Fish mode, etc.) when ARK_COMPAT_FISH=1.
+// inside Fish mode, etc.) when ARK_SYNTAX_FISH is enabled.
 // Returns >= 0 (exit code) if handled as Fish `set`, or -1 if caller should run POSIX `set`.
 int tryFishSet(const std::vector<std::string>& argv, ShellState& state);
 

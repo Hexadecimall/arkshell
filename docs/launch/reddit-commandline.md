@@ -6,41 +6,46 @@ day — reword per sub.
 
 ## Title
 
-`ark: a from-scratch interactive shell in C++ that can run itself over SSH with nothing installed on the remote`
+`ark v0.8.0: a from-scratch C++20 shell (macOS/Linux/Windows) with native Bash/Zsh/Fish/PowerShell syntax, Rust/C++ plugins, and zero-install SSH`
 
 ## Body
 
-I got tired of "modern shells" all being config layers on top of zsh, so I wrote
-one from scratch in C++20 — its own lexer, parser, expander, globber, job
-control, and line editor.
+I got tired of "modern shells" all being config layers over zsh, so I wrote one
+from scratch in C++20 — its own lexer, parser, expander, globber, job control,
+completion engine, and line editor, running natively on macOS, Linux, and
+Windows 11.
 
-The feature I didn't expect to love: `assh user@host` ships the matching ark
-binary to the remote over SSH, runs it as your interactive shell, and removes it
-on exit. Your autosuggestions/highlighting/prompt work on any box, and nothing's
-left behind.
-
-Other built-ins (not plugins): fish-style autosuggestions, live syntax
-highlighting, man-page-driven flag completion, a pinned status bar, `uvar`
-variables that persist across windows and reboots, and an `ARK_NU_MODE` that
-renders `ls` as a nushell-style table.
-
-It's early (v0.2.0) and POSIX-ish scripting works, but I want to be clear it's
-not yet a 100% drop-in for every zsh script. Everything's tested in CI on macOS
-+ Linux.
+Highlights in v0.8.0:
+- **`assh user@host`** ships the matching prebuilt `ark` binary over SSH, runs
+  it ephemerally (`ARK_REMOTE=1`, writes nothing to disk), and removes it on exit.
+  Your autosuggestions, highlighting, and prompt work on any remote box with
+  zero install.
+- **Native Bash, Zsh, Fish, and PowerShell syntax** built in (`auto` by default,
+  or lock any language on). Runs Zsh parameter flags, Fish `set`/`end`, and
+  40+ in-process PowerShell cmdlets & pipelines right in the same shell — plus
+  Windows `C:\...` paths stay intact.
+- **Built-in interactive UX — or Full-Custom Mode**: fish-style autosuggestions,
+  live syntax highlighting & red unknown-command validation, cross-platform
+  man/`--help`/cmdlet flag completion, `uvar` universal variables, Nushell-style
+  tables (`ARK_NU_MODE=1`), and a pinned HUD with clean TUI handoff. Or set
+  `ARK_FULL_CUSTOM=1` and hand everything to your existing `~/.zshrc` / Oh My Zsh.
+- **Rust & C/C++ plugin SDKs**: load in-process `.dylib`/`.so`/`.dll` libraries
+  or crash-isolated JSON-RPC 2.0 plugins for commands, streaming, tables,
+  completions, keybinds, highlighting, and status-bar pills.
 
 [GIF]
 
 Repo (MIT): https://github.com/Hexadecimall/arkshell
-Install: `brew install hexadecimall/arkshell/arkshell` or `curl -fsSL .../install.sh | sh`
+Install: `brew install hexadecimall/arkshell/arkshell`, `curl -fsSL .../install.sh | sh`, or grab `ark.exe` from Releases.
 
-Would love feedback from people who live in the terminal — especially where it
-feels un-shell-like or where scripting breaks.
+Would love feedback from people who live in the terminal — especially tricky
+Bash/Zsh/Fish/PowerShell edge cases!
 
 ---
 
 ## r/unix angle (reword the title)
 
-`I wrote a POSIX-ish shell from scratch in C++ (own parser/expander/job control) — feedback welcome`
+`I wrote a cross-platform interactive shell from scratch in C++20 (own parser, expander, job control, C ABI + JSON-RPC plugins) — feedback welcome`
 
 Keep the body similar but lean more on the internals (parser/expander/job
-control) and less on the eye-candy, since r/unix skews lower-level.
+control/ABI) and less on the eye-candy, since r/unix skews lower-level.

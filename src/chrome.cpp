@@ -395,9 +395,9 @@ void releaseScrollRegionForChild() {
     int rows, cols;
     if (getTerminalSize(rows, cols) && rows > 1) {
         if (chromeTopPinned())
-            printf("\x1b[?2026h\0337\033[r\033[1;1H\033[2K\033[%d;1H\033[2K\0338\x1b[?2026l", rows);
+            printf("\x1b[?2026h\0337\033[1;%dr\033[r\033[1;1H\033[2K\033[%d;1H\033[2K\0338\x1b[?2026l", rows, rows);
         else
-            printf("\x1b[?2026h\0337\033[r\033[%d;1H\033[2K\0338\x1b[?2026l", rows);
+            printf("\x1b[?2026h\0337\033[1;%dr\033[r\033[%d;1H\033[2K\0338\x1b[?2026l", rows, rows);
     } else {
         printf("\0337\033[r\0338");
     }
@@ -1384,7 +1384,11 @@ void reassertChrome(const std::string& cwd, const std::string& gitBranch,
     const char* c = getenv("ARK_CHROME");
     if (fullCustom || (c && std::string(c) == "0")) {
         if (g_chromeRegionActive) {
-            printf("\0337\x1b[r\0338");
+            int tr = 0, tc = 0;
+            if (getTerminalSize(tr, tc) && tr > 1)
+                printf("\0337\x1b[1;%dr\x1b[r\0338", tr);
+            else
+                printf("\0337\x1b[r\0338");
             fflush(stdout);
             g_chromeRegionActive = false;
         }

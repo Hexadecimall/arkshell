@@ -818,6 +818,8 @@ int main(int argc, char** argv) {
                 "  -c <string>        run <string> as commands and exit\n"
                 "  -l, --login        login shell (accepted; config sourcing covers setup)\n"
                 "  -i, --interactive  interactive (no-op; ark is interactive on a TTY)\n"
+                "  --norc, --posix    skip startup config / enable POSIX compatibility flags\n"
+                "  -e, -u, -x, -f, -n standard shell options (or -o / +o <option>)\n"
                 "  -v, --version      print version and exit\n"
                 "  -h, --help         show this help and exit\n"
                 "  --setup, --init    create ~/.config/ark and exit\n"
@@ -830,7 +832,8 @@ int main(int argc, char** argv) {
                 "                       --plugins=0|1                 --rpc-plugins=0|1\n"
                 "                       --completions-dir=~/my-comp   --completion-dirs=d1:d2\n"
                 "                       --scrollback=0    --banner=0    --scroll-step=1\n\n"
-                "Plugins: `ark-plugin list|load|install|status`  (Ark, Bash, Zsh, Fish, PowerShell, JSON-RPC)\n"
+                "Plugins: `ark-plugin list|load|unload|info|install|status`\n"
+                "         (Ark/Bash/Zsh/Fish/PowerShell scripts, native C/C++ .dylib/.so/.dll, Rust/C++ JSON-RPC)\n"
                 "Completions: `ark-completions dirs|list|which|set-dir|add-dir|external|sync`\n"
                 "Config:  $CONFIG (default ~/.config/ark/ark.config; run `ark-config` to edit)\n"
                 "More:    every knob is an ARK_* env var; the config file lists them all.\n";
@@ -1264,8 +1267,8 @@ int main(int argc, char** argv) {
     // shell (and the environment) now that config has run. Primed once here;
     // re-synced at each prompt below so another window's `uvar` shows up live.
     uvar::loadInto(state.vars);
-    // Load startup drop-ins (~/.config/ark/conf.d/*) & enabled plugins
-    // (honoring ARK_COMPAT_* toggles set in ark.config).
+    // Load startup drop-ins (~/.config/ark/conf.d/*, native-plugins/*, rpc-plugins/*)
+    // and plugins.list (honoring ARK_PLUGINS / ARK_RPC_PLUGINS toggles).
     arkplugins::loadStartup(state);
     // Private mode can be primed from the environment/config (ARK_PRIVATE=1).
     // An assh session (ARK_REMOTE) is always private -- nothing the guest types

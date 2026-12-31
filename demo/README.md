@@ -1,6 +1,6 @@
 # Demo assets
 
-The README hero image is `demo/ark.gif`. Regenerate it whenever the UI changes.
+The optional README hero animation is `demo/ark.gif`. Regenerate it whenever the UI changes and uncomment the `<img>` tag at the top of `README.md`.
 
 ## Record the GIF (recommended: VHS)
 
@@ -27,9 +27,8 @@ agg demo/ark.cast demo/ark.gif      # convert cast -> gif
 
 ## What to show (keep it ~30–40s)
 
-1. Arithmetic that "just works" (`2**10`, hex, ternary)
-2. `2>&1 | head` — real fd-redirection
-3. A loop piped into a command
-4. Ghost-text autosuggestion accepted with `→`
-5. `ARK_NU_MODE=1` bordered table
-6. (bonus) `assh you@host` — your shell over SSH with nothing installed remotely
+1. Real shell arithmetic & pipelines (`2**10`, hex, ternary, `2>&1 | head`)
+2. Native multi-shell auto-syntax (Zsh `${(U)z[1]}`, Fish `set`/`(cmd)`, PowerShell `Where-Object` | `ForEach-Object`)
+3. Ghost-text autosuggestion accepted with `→` + live syntax highlighting
+4. `ARK_NU_MODE=1` bordered table
+5. (bonus) `assh you@host` — your shell over SSH with zero remote install

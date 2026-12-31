@@ -131,8 +131,8 @@ const char* arkDefaultConfig() {
 # export ARK_SYNTAX_ZSH=auto        # auto = detect Zsh syntax; 1 = always Zsh (1-indexed arrays, Zsh expansions/globs)
 # export ARK_SYNTAX_FISH=auto       # auto = detect Fish syntax; 1 = always Fish (`set`, `(cmd)`, `end`, `and`/`or`)
 # export ARK_SYNTAX_PWSH=auto       # auto = detect PowerShell syntax; 1 = always PowerShell (cmdlets, `$env:`, pipelines)
-# export ARK_PLUGINS=1              # auto-load ~/.config/ark/conf.d/* and plugins.list (`ark-plugin`)
-# export ARK_RPC_PLUGINS=1          # external JSON-RPC binary plugins in ~/.config/ark/rpc-plugins/
+# export ARK_PLUGINS=1              # auto-load conf.d/*, native-plugins/* (.dylib/.so/.dll), & plugins.list
+# export ARK_RPC_PLUGINS=1          # external JSON-RPC 2.0 plugins in ~/.config/ark/rpc-plugins/
 
 # --- ADVANCED / PERFORMANCE --------------------------------------------------
 # export ARK_DSR_MS=60             # cursor-position query timeout, ms (lower = snappier)
@@ -186,7 +186,7 @@ const char* arkDefaultConfig() {
 #  REDIRECTION  > >> < 2>  |  &   << EOF   <<'EOF' (literal)   <<- EOF (strip tabs)
 #  BUILTINS  cd pwd echo(-n -e) export unset set type read alias unalias let
 #            pushd popd dirs source(.) return local break continue jobs fg bg exit
-#            private uvar history  ark-settings ark-reload ark-reindex
+#            private uvar history  ark-config (ark-settings) ark-reload ark-reindex
 #            ark-plugin ark-completions pwsh-eval bind bindkey zle
 #  POWERSHELL $env:VAR  $env:VAR="val"  & cmd  Get-ChildItem/Get-Content/Test-Path/...
 #            unknown Verb-Noun cmdlets & .ps1 files automatically bridge to pwsh

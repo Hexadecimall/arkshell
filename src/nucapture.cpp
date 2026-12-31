@@ -109,11 +109,9 @@ bool isInteractiveCommand(const std::string& name) {
         "ping","python","python3","bpython","ptpython","node","deno","bun","irb","pry","ipython",
         "lua","elixir","psql","pgcli","mysql","mycli","sqlite3","litecli","duckdb","usql",
         "redis-cli","mongo","mongosh","bc","gdb","lldb","R","radian","julia","ghci","iex","clj",
-        // Interactive AI / terminal TUI tools
-        "opencode","aider",
-        // Password / credential prompts: read stdin with echo off and expect the
-        // real tty.
-        "sudo","doas","su",
+        // Interactive CLI / TUI tools & credential prompts
+        "opencode","aider","viddy","hwatch","lnav","termshark","gdu","dua","diskonaut",
+        "ncspot","s-tui","sudo","doas","su","gsudo","runas",
     };
     return kInteractive.count(b) > 0;
 }

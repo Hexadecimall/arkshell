@@ -63,7 +63,8 @@ echo "==> Provisioning config ..."
 
 # ── Done ──
 echo ""
-echo "ark installed:  $BINDIR/ark    (assh: $BINDIR/assh)"
+echo "installed:  $("$BINDIR/ark" --version)  ->  $BINDIR/ark  (assh: $BINDIR/assh)"
+echo "config:     ~/.config/ark/ark.config  (run \`ark-config\` to edit, \`ark-reload\` to reload)"
 case ":$PATH:" in
     *":$BINDIR:"*) : ;;
     *) echo "NOTE: $BINDIR is not on your PATH — add it:  export PATH=\"$BINDIR:\$PATH\"" ;;

@@ -6,7 +6,6 @@
 /ark-linux-*
 /ark-asan
 /arky
-/assh
 /pistin
 /pistin.exe
 /pistin-linux-*
@@ -27,7 +26,7 @@ sdk/**/*.dll
 
 # ── Scratch / local-only ─────────────────────────────────────────────────────
 /backups/
-/demo/
+demo/ark.cast
 .fiddleaudit
 *.log
 *.tmp
@@ -50,9 +49,8 @@ sdk/**/*.dll
 .vscode/
 
 # ── Personal / never-ship ────────────────────────────────────────────────────
-# Anything that could carry the author's identity or local machine details.
-# The release script (scripts/arkbrewbuild) also scans for personal tokens, but
-# keep these out of git entirely as a first line of defense.
+# Anything that could carry local identity, credentials, or machine details.
+# Keep these out of git entirely as a first line of defense.
 *.local
 *.secret
 *.pfx

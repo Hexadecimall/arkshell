@@ -449,12 +449,9 @@ bool looksLikeMainScreenTui(const char* data, size_t len) {
            s.find("\x1b[?1003h") != std::string::npos;
 }
 
-void resizeChildPty(int master, pid_t pid, bool fullScreen, const struct winsize& termWs) {
+void resizeChildPty(int master, pid_t pid, bool /*fullScreen*/, const struct winsize& termWs) {
     struct winsize cws = termWs;
-    if (!fullScreen) {
-        cws.ws_col = (unsigned short)g_cols;
-        cws.ws_row = (unsigned short)g_height; // pinned-bar band
-    } else if (cws.ws_row == 0 || cws.ws_col == 0) {
+    if (cws.ws_row == 0 || cws.ws_col == 0) {
         int r = 0, c = 0;
         if (platform::terminalSize(r, c) && r > 0 && c > 0) {
             cws.ws_row = (unsigned short)r;
@@ -528,23 +525,24 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
             alt = true;
             escCarry.clear();
             // Drop DECSTBM BEFORE forwarding the child's full-screen bytes so:
-            //  (a) the alt-screen buffer inherits the full 1..rows viewport,
-            //  (b) ESC[r does NOT home the cursor AFTER the TUI's first frame, and
-            //  (c) the child PTY is immediately resized from g_height (rows-2) to
-            //      the FULL terminal height (rows) + SIGWINCH so the TUI fills 100%
-            //      of the screen instead of leaving 2 blank rows at the bottom!
-            std::string handoff = "\x1b[r\x1b[?1000l\x1b[?1006l";
-            if (enteringFull) {
-                int tr = 0, tc = 0;
-                if (platform::terminalSize(tr, tc) && tr > 1) {
-                    handoff += "\x1b[1;1H\x1b[2K\x1b[" + std::to_string(tr) + ";1H\x1b[2K\x1b[1;1H";
-                }
-            }
-            (void)!write(STDOUT_FILENO, handoff.data(), handoff.size());
+            //  (a) the alt-screen / full-screen buffer owns the full 1..rows viewport,
+            //  (b) ESC[1;rows r + ESC[r explicitly resets margins on every terminal
+            //      before the TUI's first frame, and
+            //  (c) both pinned bar rows (1 and rows) are wiped cleanly.
             struct winsize cur{};
             if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &cur) == 0 && cur.ws_row > 0) lastWs = cur;
+            int tr = (int)lastWs.ws_row, tc = (int)lastWs.ws_col;
+            if (tr <= 0) platform::terminalSize(tr, tc);
+            std::string handoff = "\x1b[?1000l\x1b[?1006l";
+            if (tr > 1) {
+                handoff += "\x1b[1;" + std::to_string(tr) + "r\x1b[r"
+                           "\x1b[1;1H\x1b[2K\x1b[" + std::to_string(tr) + ";1H\x1b[2K\x1b[1;1H";
+            } else {
+                handoff += "\x1b[r";
+            }
+            (void)!write(STDOUT_FILENO, handoff.data(), handoff.size());
             resizeChildPty(master, pid, /*fullScreen=*/true, lastWs);
-            arkScrollDebug("relay: ENTER full-screen (alt=%d) -> region dropped, pty resized to %dx%d",
+            arkScrollDebug("relay: ENTER full-screen (alt=%d) -> region dropped, pty=%dx%d",
                            (int)enteringAlt, (int)lastWs.ws_col, (int)lastWs.ws_row);
         }
         if (alt) {
@@ -556,7 +554,6 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
         }
         if (ev == scrollback::VtEvent::LeaveAltScreen && alt) {
             alt = false;
-            resizeChildPty(master, pid, /*fullScreen=*/false, lastWs);
             std::string re = "\0337\x1b[" + std::to_string(g_top) + ";" +
                              std::to_string(g_bottom) + "r\0338";
             (void)!write(STDOUT_FILENO, re.data(), re.size());
@@ -683,7 +680,15 @@ static std::string sanitizeWinConptyChunk(const char* data, size_t len, bool inA
 int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
     if (!enabled() || !g_ring || argv.empty()) return -1;
     if (!measure()) return -1;
-    platform::Pty* pty = platform::ptyOpen(argv, g_height, g_cols);
+    // Open the child ConPTY at the FULL terminal dimensions (not g_height = rows-2):
+    // line-oriented output is already constrained to g_top..g_bottom by the outer
+    // DECSTBM + clampScrollRegion(), while ANY TUI (even unlisted or wrapped in a
+    // .bat/.cmd/script) immediately sees 100% of the terminal height on frame 1!
+    int fullRows = g_height, fullCols = g_cols;
+    if (!platform::terminalSize(fullRows, fullCols) || fullRows <= 0) {
+        fullRows = g_height; fullCols = g_cols;
+    }
+    platform::Pty* pty = platform::ptyOpen(argv, fullRows, fullCols);
     if (!pty) return -1;
 
     void* savedRaw = platform::enterRawMode();
@@ -695,37 +700,51 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
     int status = 0;
     char buf[8192];
     std::string escCarry;
-    int lastR = 0, lastC = 0;
-    platform::terminalSize(lastR, lastC);
+    int lastR = fullRows, lastC = fullCols;
     int baseCtrlC = platform::ctrlCCount();
     int ctrlCPresses = 0;
     bool killedByCtrlC = false;
+    size_t chunkIndex = 0;
 
     auto processChunk = [&](const char* data, size_t len) {
         scrollback::VtEvent ev = vt.feed(data, len);
         bool enteringAlt = (ev == scrollback::VtEvent::EnterAltScreen && !alt);
-        // On Windows ConPTY, CreatePseudoConsole emits boilerplate ESC[2J + ESC[H
-        // on startup for ordinary commands (like winget/git/cargo), so only treat a
-        // non-alt chunk as a full-screen TUI if it ALSO enables mouse tracking.
+        // On Windows ConPTY, CreatePseudoConsole emits one boilerplate ESC[2J + ESC[H
+        // handshake on startup (chunkIndex == 0) for ordinary commands. Trigger
+        // full-screen handoff if a chunk enables mouse tracking with 2J, OR on any
+        // subsequent chunk that does a full-screen clear + cursor position/hide.
         bool enteringFull = false;
-        if (!alt && !enteringAlt && data && len >= 8) {
+        if (!alt && !enteringAlt && data && len >= 6) {
             std::string raw(data, len);
-            enteringFull = (raw.find("\x1b[2J") != std::string::npos) &&
-                           (raw.find("\x1b[?1000h") != std::string::npos ||
+            bool hasClear = raw.find("\x1b[2J") != std::string::npos ||
+                            raw.find("\x1b[H\x1b[J") != std::string::npos ||
+                            raw.find("\x1b[1;1H\x1b[J") != std::string::npos;
+            bool hasMouse = raw.find("\x1b[?1000h") != std::string::npos ||
                             raw.find("\x1b[?1002h") != std::string::npos ||
-                            raw.find("\x1b[?1003h") != std::string::npos);
+                            raw.find("\x1b[?1003h") != std::string::npos;
+            bool hasTuiHome = raw.find("\x1b[H") != std::string::npos ||
+                              raw.find("\x1b[1;1H") != std::string::npos ||
+                              raw.find("\x1b[?25l") != std::string::npos;
+            enteringFull = hasClear && (hasMouse || (chunkIndex > 0 && hasTuiHome));
         }
+        chunkIndex++;
         if (enteringAlt || enteringFull) {
             alt = true;
             escCarry.clear();
-            std::string handoff = "\x1b[r\x1b[?1000l\x1b[?1006l";
             int fullR = lastR, fullC = lastC;
             platform::terminalSize(fullR, fullC);
-            if (enteringFull && fullR > 1) {
-                handoff += "\x1b[1;1H\x1b[2K\x1b[" + std::to_string(fullR) + ";1H\x1b[2K\x1b[1;1H";
+            std::string handoff = "\x1b[?1000l\x1b[?1006l";
+            if (fullR > 1) {
+                handoff += "\x1b[1;" + std::to_string(fullR) + "r\x1b[r"
+                           "\x1b[1;1H\x1b[2K\x1b[" + std::to_string(fullR) + ";1H\x1b[2K\x1b[1;1H";
+            } else {
+                handoff += "\x1b[r";
             }
             (void)!write(STDOUT_FILENO, handoff.data(), handoff.size());
-            if (fullR > 0 && fullC > 0) platform::ptyResize(pty, fullR, fullC);
+            if (fullR > 0 && fullC > 0 && (fullR != lastR || fullC != lastC)) {
+                lastR = fullR; lastC = fullC;
+                platform::ptyResize(pty, fullR, fullC);
+            }
         }
         std::string clean = sanitizeWinConptyChunk(data, len, alt);
         if (alt) {
@@ -737,7 +756,6 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
         }
         if (ev == scrollback::VtEvent::LeaveAltScreen && alt) {
             alt = false;
-            platform::ptyResize(pty, g_height, g_cols);
             std::string re = "\0337\x1b[" + std::to_string(g_top) + ";" +
                              std::to_string(g_bottom) + "r\0338";
             (void)!write(STDOUT_FILENO, re.data(), re.size());
@@ -750,7 +768,7 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
             lastR = curR; lastC = curC;
             measure();
             if (g_ring) g_ring->setViewport(g_cols, g_height);
-            platform::ptyResize(pty, alt ? curR : g_height, alt ? curC : g_cols);
+            platform::ptyResize(pty, curR, curC);
             if (!alt) {
                 std::string re = "\0337\x1b[" + std::to_string(g_top) + ";" +
                                  std::to_string(g_bottom) + "r\0338";
@@ -839,7 +857,13 @@ static int spawnCaptured(const std::function<void()>& child, const std::string& 
     if (!measure()) return -1;
 
     int master, slave;
-    struct winsize ws{}; ws.ws_row = (unsigned short)g_height; ws.ws_col = (unsigned short)g_cols;
+    // Open the child PTY at the FULL terminal height (not g_height = rows-2):
+    // line-oriented output stays constrained to g_top..g_bottom via DECSTBM +
+    // clampScrollRegion(), while any unlisted/wrapped TUI gets 100% full height
+    // on frame 1 without waiting for a post-hoc SIGWINCH resize!
+    int fullR = g_height, fullC = g_cols;
+    if (!platform::terminalSize(fullR, fullC) || fullR <= 0) { fullR = g_height; fullC = g_cols; }
+    struct winsize ws{}; ws.ws_row = (unsigned short)fullR; ws.ws_col = (unsigned short)fullC;
     if (openpty(&master, &slave, nullptr, nullptr, &ws) < 0) return -1;
 
     // Block SIGCHLD for the command's lifetime so ark's GLOBAL SIGCHLD handler

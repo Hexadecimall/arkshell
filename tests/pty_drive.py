@@ -7,7 +7,7 @@ prompt/chrome/fresh-line logic takes the same branches it would in a terminal.
 import os, pty, time, select, fcntl, termios, struct
 from vt import VT
 
-ARK = os.path.expanduser("~/ark-terminal/ark")
+ARK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ark")
 
 class Ark:
     def __init__(self, rows=24, cols=100, cwd="/tmp", ark=ARK, env=None):
