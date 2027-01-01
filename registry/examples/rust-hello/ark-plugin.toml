@@ -1,0 +1,7 @@
+[plugin]
+name = "rust-hello"
+version = "1.0.0"
+description = "In-process native Rust cdylib starter plugin with commands and Tab completions"
+lang = "rust-native"
+kind = "native-lib"
+crate_name = "rust_hello"

@@ -1,0 +1,117 @@
+# quick-marks — persistent directory bookmarks for Ark Shell
+# Commands:
+#   mark [name]     bookmark current directory (defaults to folder basename)
+#   jump <name>     cd into a saved bookmark
+#   marks           list all saved bookmarks
+#   unmark <name>   remove a saved bookmark
+
+__qm_file() {
+    local dir="${HOME}/.config/ark/plugin-data/quick-marks"
+    mkdir -p "$dir"
+    echo "${dir}/bookmarks.tsv"
+}
+
+mark() {
+    local f name target tmp line k v
+    f="$(__qm_file)"
+    target="$PWD"
+    name="${1:-${PWD##*/}}"
+    if [ -z "$name" ]; then
+        name="root"
+    fi
+    tmp="${f}.tmp.$$"
+    : > "$tmp"
+    if [ -f "$f" ]; then
+        while IFS='	' read -r k v; do
+            if [ -n "$k" ] && [ "$k" != "$name" ]; then
+                printf '%s\t%s\n' "$k" "$v" >> "$tmp"
+            fi
+        done < "$f"
+    fi
+    printf '%s\t%s\n' "$name" "$target" >> "$tmp"
+    mv "$tmp" "$f"
+    echo "marked '${name}' -> ${target}"
+}
+
+marks() {
+    local f k v found=0
+    f="$(__qm_file)"
+    if [ ! -f "$f" ]; then
+        echo "(no bookmarks saved — run \`mark [name]\`)"
+        return 0
+    fi
+    while IFS='	' read -r k v; do
+        if [ -n "$k" ]; then
+            printf '%-18s %s\n' "$k" "$v"
+            found=1
+        fi
+    done < "$f"
+    if [ "$found" = "0" ]; then
+        echo "(no bookmarks saved — run \`mark [name]\`)"
+    fi
+}
+
+jump() {
+    local name="$1" f k v
+    if [ -z "$name" ]; then
+        marks
+        return 0
+    fi
+    f="$(__qm_file)"
+    if [ -f "$f" ]; then
+        while IFS='	' read -r k v; do
+            if [ "$k" = "$name" ]; then
+                cd "$v"
+                return $?
+            fi
+        done < "$f"
+    fi
+    echo "jump: unknown bookmark '${name}'" >&2
+    return 1
+}
+
+unmark() {
+    local name="$1" f tmp k v removed=0
+    if [ -z "$name" ]; then
+        echo "usage: unmark <name>" >&2
+        return 2
+    fi
+    f="$(__qm_file)"
+    if [ ! -f "$f" ]; then
+        echo "unmark: unknown bookmark '${name}'" >&2
+        return 1
+    fi
+    tmp="${f}.tmp.$$"
+    : > "$tmp"
+    while IFS='	' read -r k v; do
+        if [ "$k" = "$name" ]; then
+            removed=1
+        elif [ -n "$k" ]; then
+            printf '%s\t%s\n' "$k" "$v" >> "$tmp"
+        fi
+    done < "$f"
+    mv "$tmp" "$f"
+    if [ "$removed" = "0" ]; then
+        echo "unmark: unknown bookmark '${name}'" >&2
+        return 1
+    fi
+    echo "removed bookmark '${name}'"
+}
+
+__qm_complete() {
+    local f k v cur
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    COMPREPLY=()
+    f="$(__qm_file)"
+    if [ -f "$f" ]; then
+        while IFS='	' read -r k v; do
+            if [ -n "$k" ]; then
+                case "$k" in
+                    "$cur"*) COMPREPLY+=("$k") ;;
+                esac
+            fi
+        done < "$f"
+    fi
+}
+
+complete -F __qm_complete jump unmark

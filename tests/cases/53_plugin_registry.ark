@@ -1,0 +1,133 @@
+tmpd=$(mktemp -d /tmp/ark_registry_test.XXXXXX)
+repo_root="$PWD"
+export ARK_SDK_DIR="$tmpd/sdk"
+
+# Prepare a single-file script plugin and compute its exact SHA-256 via `ark-plugin publish`
+cat > "$tmpd/verified-hi.ark" << 'EOF'
+verified-hi() { echo "VERIFIED_HI=$1"; }
+EOF
+good_sha=$(ark-plugin publish "$tmpd/verified-hi.ark" | grep '"sha256"' | sed 's/.*"sha256": "\([^"]*\)".*/\1/')
+test -n "$good_sha" && echo "PUBLISH_SHA_OK"
+
+# Build a local file:// registry referencing the repo's real starter plugins + single-file entries
+cat > "$tmpd/plugins.json" << EOF
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "name": "quick-marks",
+      "version": "1.0.0",
+      "author": "arkshell",
+      "description": "Persistent directory bookmarks",
+      "kind": "ark",
+      "lang": "ark",
+      "repo": "file://${repo_root}",
+      "subdir": "registry/examples/quick-marks",
+      "tags": ["navigation", "bookmarks"]
+    },
+    {
+      "name": "cpp-sysinfo",
+      "version": "1.0.0",
+      "author": "arkshell",
+      "description": "Fast native C++20 system summary",
+      "kind": "native-lib",
+      "lang": "cpp",
+      "repo": "file://${repo_root}",
+      "subdir": "registry/examples/cpp-sysinfo",
+      "tags": ["native", "cpp"]
+    },
+    {
+      "name": "verified-hi",
+      "version": "1.0.0",
+      "author": "arkshell",
+      "description": "SHA-256 verified single-file plugin",
+      "kind": "ark",
+      "lang": "ark",
+      "url": "file://${tmpd}/verified-hi.ark",
+      "sha256": "${good_sha}",
+      "tags": ["verified"]
+    },
+    {
+      "name": "tampered-hi",
+      "version": "1.0.0",
+      "author": "arkshell",
+      "description": "Intentionally bad SHA-256 test entry",
+      "kind": "ark",
+      "lang": "ark",
+      "url": "file://${tmpd}/verified-hi.ark",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "tags": ["security"]
+    }
+  ]
+}
+EOF
+
+export ARK_PLUGIN_REGISTRY="file://${tmpd}/plugins.json"
+
+# 1. Registry sync, list, search, show, and info fallback
+ark-plugin registry sync | grep -q "synced registry 'official' (4 plugins)" && echo "SYNC_OK"
+ark-plugin registry list | grep -q "official" && echo "REG_LIST_OK"
+ark-plugin search quick | grep -q "quick-marks" && echo "SEARCH_OK"
+ark-plugin search --lang cpp | grep -q "cpp-sysinfo" && echo "SEARCH_LANG_OK"
+ark-plugin search --json quick | grep -q '"name": "quick-marks"' && echo "SEARCH_JSON_OK"
+ark-plugin show quick-marks | grep -q "Persistent directory bookmarks" && echo "SHOW_OK"
+ark-plugin info cpp-sysinfo | grep -q "Fast native C++20 system summary" && echo "INFO_FALLBACK_OK"
+
+# 2. Tab completion for registry subcommands & cached registry plugin names
+complete --do-complete='ark-plugin ' | grep -q '^search	' && echo "COMP_SEARCH_OK"
+complete --do-complete='ark-plugin install ' | grep -q '^quick-marks	' && echo "COMP_REG_NAME_OK"
+complete --do-complete='ark-plugin registry ' | grep -q '^sync	' && echo "COMP_REG_SUB_OK"
+
+# 3. Install & run quick-marks from registry
+ark-plugin install quick-marks >/dev/null
+mkdir -p "$tmpd/bookdir"
+(cd "$tmpd/bookdir" && mark testspot >/dev/null)
+marks | grep -q "testspot" && echo "QM_MARKS_OK"
+unmark testspot >/dev/null
+
+# 4. Install & run C++20 native plugin (auto-compiles with embedded SDK!)
+ark-plugin install cpp-sysinfo >/dev/null
+sysbrief --plain | grep -q "platform=" && echo "CPP_SYSBRIEF_OK"
+complete --do-complete='sysbrief ' | grep -q '^--json	' && echo "CPP_SYSBRIEF_COMP_OK"
+
+# 5. Single-file verified SHA-256 install + tampered SHA-256 rejection
+ark-plugin install verified-hi >/dev/null
+verified-hi ok
+ark-plugin install tampered-hi >/dev/null 2>&1
+if [ "$?" != "0" ]; then echo "SHA_REJECT_OK"; fi
+
+# 6. Outdated detection & live upgrade (1.0.0 -> 1.1.0)
+sed 's/"1.0.0"/"1.1.0"/' "$tmpd/plugins.json" > "$tmpd/plugins_v2.json"
+mv "$tmpd/plugins_v2.json" "$tmpd/plugins.json"
+ark-plugin outdated | grep -q "1.1.0" && echo "OUTDATED_OK"
+ark-plugin update quick-marks >/dev/null
+ark-plugin show quick-marks | grep -q "installed (v1.1.0)" && echo "UPDATE_OK"
+
+# 7. Custom registry add / search --from / remove
+cat > "$tmpd/custom.json" << EOF
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "name": "team-tool",
+      "version": "2.0.0",
+      "author": "team",
+      "description": "Internal team helper",
+      "kind": "ark",
+      "lang": "ark",
+      "url": "file://${tmpd}/verified-hi.ark"
+    }
+  ]
+}
+EOF
+ark-plugin registry add team "file://${tmpd}/custom.json" >/dev/null
+ark-plugin search --from team | grep -q "team-tool" && echo "CUSTOM_REG_OK"
+ark-plugin registry remove team >/dev/null
+
+# 8. Uninstall completion + clean removal
+complete --do-complete='ark-plugin uninstall ' | grep -q '^quick-marks	' && echo "COMP_UNINSTALL_OK"
+ark-plugin uninstall quick-marks >/dev/null && echo "UNINSTALL_QM_OK"
+ark-plugin uninstall cpp-sysinfo >/dev/null && echo "UNINSTALL_CPP_OK"
+ark-plugin uninstall verified-hi >/dev/null && echo "UNINSTALL_VER_OK"
+
+rm -rf "$tmpd"

@@ -1,0 +1,7 @@
+[plugin]
+name = "cpp-sysinfo"
+version = "1.0.0"
+description = "Fast in-process C++20 native plugin providing sysbrief structured system summary"
+lang = "cpp"
+kind = "native-lib"
+entry = "plugin.cpp"

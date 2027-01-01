@@ -1,0 +1,13 @@
+# hello-ark — minimal Ark Shell starter plugin
+# Installed via: ark-plugin install hello-ark
+
+ark-hello() {
+    local target="${1:-world}"
+    if [ "$target" = "--version" ] || [ "$target" = "-v" ]; then
+        echo "hello-ark 1.0.0 (ark ${ARK_VERSION:-unknown})"
+        return 0
+    fi
+    echo "Hello from hello-ark, ${target}!"
+}
+
+complete -W "world ark --version" ark-hello

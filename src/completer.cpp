@@ -9,6 +9,7 @@
 #include "hooks.h"
 #include "jobs.h"
 #include "platform.h"
+#include "plugin_registry.h"
 #include "plugins.h"
 #include "win_compat.h"
 #include <algorithm>
@@ -1154,29 +1155,83 @@ std::vector<CompletionItem> completeCommandArgs(
         items.insert(items.end(), pres.begin(), pres.end());
     }
 
-    // 1c. Built-in completions for `ark-plugin` dev & management commands
+    // 1c. Built-in completions for `ark-plugin` dev, registry & management commands
     if (cmd == "ark-plugin") {
         auto addIf = [&](const char* text, const char* desc) {
             std::string t(text);
             if (curWord.empty() || t.rfind(curWord, 0) == 0) items.push_back({t, desc});
         };
+        auto addStrIf = [&](const std::string& t, const std::string& desc) {
+            if (curWord.empty() || t.rfind(curWord, 0) == 0) items.push_back({t, desc});
+        };
         if (wordIdx == 1) {
             suppressFiles = true;
-            addIf("new",     "Scaffold a new Rust, C++, or C plugin project");
-            addIf("build",   "Build a Rust, C++, or C plugin project (optionally --load/--install)");
-            addIf("rebuild", "Rebuild and hot-reload a plugin live");
-            addIf("sdk",     "Print or sync Ark's embedded C/C++ & Rust SDK");
-            addIf("load",    "Load a plugin (.dylib/.so/.dll, RPC bin, .cpp/.c, project dir, or script)");
-            addIf("unload",  "Unload a running native or JSON-RPC plugin");
-            addIf("reload",  "Hot-reload one plugin or reload startup plugins");
-            addIf("install", "Clone/copy, build (if Rust/C++), and install a plugin");
-            addIf("info",    "Inspect a loaded plugin's commands, hooks, and completions");
-            addIf("list",    "List all loaded plugins");
-            addIf("status",  "Show active syntax modes and plugin summary");
-            addIf("bridge",  "Run a foreign shell bridge snippet");
+            addIf("search",    "Search the Ark plugin registry for community plugins");
+            addIf("show",      "Show detailed registry card for a plugin");
+            addIf("install",   "Install a plugin from the registry, GitHub, URL, or local path");
+            addIf("uninstall", "Uninstall a plugin and clean up its files & manifest entries");
+            addIf("update",    "Update installed registry plugins to the latest version");
+            addIf("outdated",  "List installed registry plugins with newer versions available");
+            addIf("registry",  "Manage plugin registries (list, sync, add, remove, path)");
+            addIf("publish",   "Validate a local plugin and generate a registry/plugins.json entry");
+            addIf("new",       "Scaffold a new Rust, C++, or C plugin project");
+            addIf("build",     "Build a Rust, C++, or C plugin project (optionally --load/--install)");
+            addIf("rebuild",   "Rebuild and hot-reload a plugin live");
+            addIf("sdk",       "Print or sync Ark's embedded C/C++ & Rust SDK");
+            addIf("load",      "Load a plugin (.dylib/.so/.dll, RPC bin, .cpp/.c, project dir, or script)");
+            addIf("unload",    "Unload a running native or JSON-RPC plugin");
+            addIf("reload",    "Hot-reload one plugin or reload startup plugins");
+            addIf("info",      "Inspect a loaded or registry plugin");
+            addIf("list",      "List all loaded plugins");
+            addIf("status",    "Show active syntax modes and plugin summary");
+            addIf("bridge",    "Run a foreign shell bridge snippet");
         } else if (words.size() >= 2) {
             const std::string& sub = words[1];
-            if (sub == "new" || sub == "init") {
+            if (sub == "search" || sub == "find") {
+                addIf("--tag",      "Filter by tag");
+                addIf("--lang",     "Filter by language (ark, bash, zsh, fish, rust, rust-native, cpp, c)");
+                addIf("--from",     "Search only a specific named registry");
+                addIf("--json",     "Output search results as JSON");
+                addIf("--refresh",  "Force-refresh registry index before searching");
+            } else if (sub == "show" || sub == "info") {
+                suppressFiles = true;
+                for (const auto& kv : arkregistry::cachedRegistryCompletions()) addStrIf(kv.first, kv.second);
+                if (sub == "show") addIf("--refresh", "Force-refresh registry index");
+            } else if (sub == "install") {
+                if (!curWord.empty() && curWord[0] == '-') {
+                    addIf("--force",    "Reinstall / overwrite an existing installation");
+                    addIf("--as",       "Install under a custom plugin name");
+                    addIf("--mode",     "Override plugin loader mode (auto|ark|bash|zsh|fish|native-lib|rpc)");
+                    addIf("--from",     "Install from a specific named registry");
+                } else {
+                    for (const auto& kv : arkregistry::cachedRegistryCompletions()) addStrIf(kv.first, kv.second);
+                }
+            } else if (sub == "uninstall" || sub == "remove" || sub == "rm") {
+                suppressFiles = true;
+                for (const auto& kv : arkregistry::installedPluginCompletions()) addStrIf(kv.first, kv.second);
+            } else if (sub == "update" || sub == "upgrade") {
+                suppressFiles = true;
+                for (const auto& kv : arkregistry::installedPluginCompletions()) addStrIf(kv.first, kv.second);
+                addIf("--all",   "Update all installed registry plugins");
+                addIf("--check", "Check for updates without installing");
+                addIf("--force", "Force reinstall even if already at latest version");
+            } else if (sub == "outdated") {
+                suppressFiles = true;
+                addIf("--cached", "Use cached registry index instead of refreshing");
+            } else if (sub == "registry" || sub == "registries") {
+                suppressFiles = true;
+                if (wordIdx == 2) {
+                    addIf("list",   "List configured registries and cache status");
+                    addIf("sync",   "Force-refresh all configured registries");
+                    addIf("add",    "Add a custom registry: ark-plugin registry add <name> <url>");
+                    addIf("remove", "Remove a custom registry by name");
+                    addIf("path",   "Print the local registry cache directory");
+                } else if (wordIdx == 3 && (words[2] == "remove" || words[2] == "rm")) {
+                    for (const auto& reg : arkregistry::listRegistries()) {
+                        if (!reg.builtin) addStrIf(reg.name, reg.url);
+                    }
+                }
+            } else if (sub == "new" || sub == "init") {
                 addIf("--rust",        "Rust JSON-RPC 2.0 crate (default; full crates.io support)");
                 addIf("--rust-native", "Rust native in-process cdylib (.dylib/.so/.dll)");
                 addIf("--cpp",         "C++20 native in-process shared library");

@@ -1,5 +1,6 @@
 #include "plugins.h"
 #include "plugin_dev.h"
+#include "plugin_registry.h"
 #include "ark_plugin_abi.h"
 #include "arkfeatures.h"
 #include "chrome.h"
@@ -28,6 +29,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -2243,11 +2245,13 @@ int loadPlugin(const std::string& path, const std::string& reqMode, ShellState& 
         if (isFile(fullPath + "/init.ark")) entryFiles.push_back(fullPath + "/init.ark");
         else if (isFile(fullPath + "/plugin.ark")) entryFiles.push_back(fullPath + "/plugin.ark");
         else {
+            auto arkF = listFilesWithExt(fullPath, ".ark");
             auto zshP = listFilesWithExt(fullPath, ".plugin.zsh");
             auto zshF = listFilesWithExt(fullPath, ".zsh");
             auto bashP = listFilesWithExt(fullPath, ".plugin.bash");
             auto shF = listFilesWithExt(fullPath, ".sh");
-            if (!zshP.empty()) entryFiles = zshP;
+            if (!arkF.empty()) entryFiles = arkF;
+            else if (!zshP.empty()) entryFiles = zshP;
             else if (!bashP.empty()) entryFiles = bashP;
             else if (!zshF.empty()) entryFiles = zshF;
             else if (!shF.empty()) entryFiles = shF;
@@ -2505,11 +2509,13 @@ int b_ark_plugin(const std::vector<std::string>& argv, ShellState& state) {
                 return 0;
             }
         }
-        std::cerr << "ark-plugin: not loaded: " << pname << "\n";
+        if (arkregistry::showPluginCard(pname, /*forceRefresh=*/false)) return 0;
+        std::cerr << "ark-plugin: not loaded and not found in registry: " << pname << "\n";
         return 1;
     }
     if (sub == "unload" && argv.size() >= 3) {
         const std::string& pname = argv[2];
+        bool quiet = (argv.size() >= 4 && (argv[3] == "--quiet" || argv[3] == "-q"));
         bool removed = false;
         if (auto it = g_rpcPlugins.find(pname); it != g_rpcPlugins.end()) {
             cleanupRpcPlugin(it->second, &state);
@@ -2525,7 +2531,8 @@ int b_ark_plugin(const std::vector<std::string>& argv, ShellState& state) {
                                       [&](const LoadedPlugin& lp) { return lp.name == pname; }),
                        g_loaded.end());
         if (!removed) {
-            std::cerr << "ark-plugin: not loaded (or script plugin cannot be unloaded): " << pname << "\n";
+            if (!quiet)
+                std::cerr << "ark-plugin: not loaded (or script plugin cannot be unloaded): " << pname << "\n";
             return 1;
         }
         return 0;
@@ -2584,14 +2591,63 @@ int b_ark_plugin(const std::vector<std::string>& argv, ShellState& state) {
         std::vector<std::string> rest(argv.begin() + 2, argv.end());
         return arkplugindev::cmdRebuild(rest, state);
     }
+    if (sub == "search" || sub == "find") {
+        std::vector<std::string> rest(argv.begin() + 2, argv.end());
+        return arkregistry::cmdSearch(rest);
+    }
+    if (sub == "show") {
+        std::vector<std::string> rest(argv.begin() + 2, argv.end());
+        return arkregistry::cmdShow(rest);
+    }
+    if (sub == "uninstall" || sub == "remove" || sub == "rm") {
+        std::vector<std::string> rest(argv.begin() + 2, argv.end());
+        return arkregistry::cmdUninstall(rest, state);
+    }
+    if (sub == "update" || sub == "upgrade") {
+        std::vector<std::string> rest(argv.begin() + 2, argv.end());
+        return arkregistry::cmdUpdate(rest, state);
+    }
+    if (sub == "outdated") {
+        std::vector<std::string> rest(argv.begin() + 2, argv.end());
+        return arkregistry::cmdOutdated(rest);
+    }
+    if (sub == "registry" || sub == "registries") {
+        std::vector<std::string> rest(argv.begin() + 2, argv.end());
+        return arkregistry::cmdRegistry(rest);
+    }
+    if (sub == "publish" || sub == "validate") {
+        std::vector<std::string> rest(argv.begin() + 2, argv.end());
+        return arkregistry::cmdPublish(rest, state);
+    }
     if (sub == "install" && argv.size() >= 3) {
-        std::string src = argv[2], mode = "auto", name;
-        for (size_t i = 3; i < argv.size(); i++) {
+        std::string src, mode = "auto", name, fromRegistry;
+        bool force = false;
+        for (size_t i = 2; i < argv.size(); i++) {
             if (argv[i].rfind("--mode=", 0) == 0) mode = argv[i].substr(7);
             else if (argv[i] == "--mode" && i + 1 < argv.size()) mode = argv[++i];
             else if (argv[i].rfind("--as=", 0) == 0) name = argv[i].substr(5);
             else if (argv[i] == "--as" && i + 1 < argv.size()) name = argv[++i];
+            else if (argv[i].rfind("--from=", 0) == 0) fromRegistry = argv[i].substr(7);
+            else if ((argv[i] == "--from" || argv[i] == "--registry") && i + 1 < argv.size()) fromRegistry = argv[++i];
+            else if (argv[i] == "--force" || argv[i] == "-f") force = true;
+            else if (src.empty() && argv[i].rfind("-", 0) != 0) src = argv[i];
         }
+        if (src.empty()) {
+            std::cerr << "usage: ark-plugin install <name|owner/repo|url|path> [--as <name>] [--mode <mode>] [--from <registry>] [--force]\n";
+            return 2;
+        }
+
+        std::string local = expandHome(src);
+        bool existsLocally = isFile(local) || isDir(local);
+        bool looksLikeUrlOrRepo = (src.find("://") != std::string::npos || src.rfind("git@", 0) == 0 ||
+                                   src.find('/') != std::string::npos || src.find('\\') != std::string::npos);
+
+        // Bare plugin name (not a local path or URL/owner/repo) or explicit `--from <registry>`:
+        // resolve & install from configured Ark plugin registries!
+        if (!fromRegistry.empty() || (!existsLocally && !looksLikeUrlOrRepo)) {
+            return arkregistry::installFromRegistry(src, name, mode, fromRegistry, force, state);
+        }
+
         if (name.empty()) {
             name = baseNameOf(src);
             if (endsWith(name, ".git")) name = name.substr(0, name.size() - 4);
@@ -2604,15 +2660,30 @@ int b_ark_plugin(const std::vector<std::string>& argv, ShellState& state) {
         mkdirs(plugDir);
         std::string dest = plugDir + "/" + name;
 
-        if (isFile(dest) || isDir(dest)) {
-            std::cerr << "ark-plugin: '" << name << "' is already installed at " << dest << "\n";
+        if (!force && (isFile(dest) || isDir(dest))) {
+            std::cerr << "ark-plugin: '" << name << "' is already installed at " << dest << " (use --force to reinstall)\n";
             return 1;
         }
+        if (force) {
+            (void)b_ark_plugin({"ark-plugin", "unload", name, "--quiet"}, state);
+            std::error_code rmEc;
+            std::filesystem::remove_all(dest, rmEc);
+        }
 
-        std::string local = expandHome(src);
-        if (isFile(local) || isDir(local)) {
-            int rc = runProgramForBuiltin({"cp", "-R", "--", local, dest}, state, false);
-            if (rc != 0) return rc;
+        if (existsLocally) {
+            std::error_code cpEc;
+            if (isFile(local)) {
+                std::filesystem::copy_file(local, dest, std::filesystem::copy_options::overwrite_existing, cpEc);
+            } else {
+                std::filesystem::copy(local, dest,
+                                      std::filesystem::copy_options::recursive |
+                                          std::filesystem::copy_options::overwrite_existing,
+                                      cpEc);
+            }
+            if (cpEc) {
+                std::cerr << "ark-plugin: failed to copy '" << local << "' -> '" << dest << "': " << cpEc.message() << "\n";
+                return 1;
+            }
         } else {
             // Repo spec (`owner/repo`) or standard Git URL: clone via `git clone`.
             std::string cloneUrl = src;
@@ -2682,7 +2753,7 @@ int b_ark_plugin(const std::vector<std::string>& argv, ShellState& state) {
         loadStartup(state);
         return 0;
     }
-    std::cerr << "usage: ark-plugin <list|status|info|new|build|rebuild|sdk|load|unload|install|bridge|reload> ...\n";
+    std::cerr << "usage: ark-plugin <search|show|install|uninstall|update|outdated|registry|publish|list|status|info|new|build|rebuild|sdk|load|unload|bridge|reload> ...\n";
     return 2;
 }
 

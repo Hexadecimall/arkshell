@@ -55,7 +55,7 @@ ARK_CHROME_TOP=off ./ark -c 'echo $((2**10))'
 - Native Bash, Zsh, Fish, or PowerShell syntax edge cases (repro snippets are gold).
 - Additional PowerShell native cmdlets or Fish/Zsh builtin flags.
 - Completion, highlighting, and Windows ConPTY / terminal-emulator edge cases.
-- Example plugins using `sdk/rust/ark-plugin-sdk` or `sdk/cpp/`.
+- Example plugins using `sdk/rust/ark-plugin-sdk` or `sdk/cpp/` — or submitting a community plugin to `registry/plugins.json` (run `ark-plugin publish <path>` to generate a ready-to-PR entry; see [registry/README.md](registry/README.md)).
 
 ## Reporting bugs
 

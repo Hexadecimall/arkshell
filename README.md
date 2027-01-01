@@ -230,21 +230,40 @@ Every plugin (Rust RPC, Rust `cdylib`, C/C++ native, C/C++ RPC) can register **c
 
 | Plugin Kind | Format | Auto-Load Folder | Best For |
 |---|---|---|---|
-| **Native In-Process (Rust `cdylib` / C / C++)** | `.dylib` / `.so` / `.dll` (C ABI v1.2) | `~/.config/ark/native-plugins/` | Nanosecond latency, direct `eval_capture`, history, TUI handoff, shadow-copied live hot-reload |
+| **Native In-Process (Rust `cdylib` / C / C++)** | `.dylib` / `.so` / `.dll` (C ABI v1.5) | `~/.config/ark/native-plugins/` | Nanosecond latency, direct `eval_capture`, history, TUI handoff, custom bars/banner/menu renderers, shadow-copied live hot-reload |
 | **JSON-RPC 2.0 (Rust / C++ / Go / Zig / Python)** | Standalone executable | `~/.config/ark/rpc-plugins/` | Giant multi-crate Rust apps (`tokio`, `serde`, `git2`, `ratatui`, `rusqlite`), crash-isolated, works on static musl |
 | **Shell Plugins** | `.ark`, `.zsh`, `.bash`, `.fish`, `.ps1` (or Fisher/OMZ dirs) | `~/.config/ark/conf.d/` & `plugins.list` | Existing Zsh / Oh My Zsh / Bash / Fish / PowerShell plugins |
 
-Manage plugins live from the prompt:
+### Community Plugin Registry
+
+Search, inspect, install, update, and publish community plugins directly from Ark — backed by a lightweight, decentralized JSON index ([`registry/plugins.json`](registry/plugins.json)) with built-in **pure-C++20 SHA-256 verification**, HTTPS enforcement, TTL caching, live Tab completion of plugin names, and automatic Rust/C++/C compilation against Ark's embedded SDK:
+
+```sh
+ark-plugin search                          # browse the official plugin registry
+ark-plugin search rust --lang rust-native  # filter by query, --tag, --lang, --from, or --json
+ark-plugin show quick-marks                # inspect metadata, source, platforms, and install status
+ark-plugin install quick-marks             # install from registry (or owner/repo, HTTPS URL, or path)
+ark-plugin install cpp-sysinfo             # auto-compiles native C++20/Rust plugins & loads live!
+ark-plugin outdated                        # check installed registry plugins for newer versions
+ark-plugin update                          # upgrade all outdated plugins (or one by name)
+ark-plugin uninstall quick-marks           # unload & remove files + manifest entries
+ark-plugin registry list | sync            # view or refresh configured registries
+ark-plugin registry add team https://...   # add custom/private HTTPS or file:// registries
+ark-plugin publish ./my-plugin             # validate & print a ready-to-PR registry/plugins.json entry
+```
+
+Manage local & loaded plugins live from the prompt:
 
 ```sh
 ark-plugin status                          # show active syntax modes & plugin counts
 ark-plugin list                            # list loaded script, native, and RPC plugins
 ark-plugin load ./my_plugin                # load .dylib/.so/.dll, RPC bin, .cpp/.c, project dir, or script
-ark-plugin info my_plugin                  # inspect version, ABI, commands, hooks, completions
+ark-plugin info my_plugin                  # inspect version, ABI, commands, hooks, completions (or registry card)
 ark-plugin rebuild my_plugin               # rebuild from source & hot-reload live
 ark-plugin unload my_plugin                # cleanly unload & unregister commands/hooks/keybinds/pills
-ark-plugin install https://github.com/...  # clone, auto-build (if Rust/C++), install & load live
 ```
+
+See [registry/README.md](registry/README.md) for the registry schema, prebuilt binary artifacts, private registries, and submitting your plugin via PR.
 
 ### Rust Plugin Example (`ark-plugin-sdk` — JSON-RPC 2.0 or Native `cdylib`)
 
@@ -365,6 +384,7 @@ On first launch, ark writes `~/.config/ark/ark.config` — a fully commented cat
 | `ARK_MANPAGE_COMPLETE` / `ARK_INDEX` | `1` / `1` | Live man/`--help`/cmdlet flag scraping & background home-tree completion index |
 | `ARK_COMPLETIONS_DIR` / `ARK_COMPLETION_DIRS` | `~/.config/ark/completions` | Custom completion directories (all formats: `.ark`, `.fish`, Bash, Zsh) |
 | `ARK_PLUGINS` / `ARK_RPC_PLUGINS` | `1` / `1` | Auto-load `conf.d/*`, `native-plugins/*`, `rpc-plugins/*`, and `plugins.list` |
+| `ARK_PLUGIN_REGISTRY` / `_TTL` | official / `3600` | Override default plugin registry URL(s) and local cache TTL in seconds (`ARK_PLUGIN_ALLOW_INSECURE_HTTP=1` for plain HTTP) |
 | `ARK_NU_MODE` | `0` | Render `ls` and JSON output as bordered Nushell-style tables |
 | `ARK_BANNER` / `ARK_BANNER_LOGO` / `ARK_BANNER_ACCENT` | `1` / `bolt` / theme | Customize or disable the neofetch-style startup panel |
 | `ARK_PACKAGE_MANAGER` | autodetect | Override (`brew`, `apt`, `pacman`, `winget`, …) or `""` to disable install offers |
@@ -404,9 +424,9 @@ cargo test --manifest-path sdk/rust/ark-plugin-sdk/Cargo.toml
 | `src/edit.*`, `src/input.*`, `src/highlight.*`, `src/prompt_expand.*` | Raw-mode line editor, keybindings (`bind`/`bindkey`/`zle`), live highlighter, `PS1`/`PROMPT` |
 | `src/complete.*`, `src/completer.*`, `src/arkfeatures.*`, `src/pkgmgr.*` | Multi-engine Tab completion, man/`--help` scraper, home indexer, `uvar`, spellcheck, pkg offers |
 | `src/chrome.*`, `src/vtmodel.*`, `src/scrollback*`, `src/jobspanel.*`, `src/nucapture.*` | Pinned HUD bars, resize-safe scrollback/VT model, Jobs Panel, Nushell table renderer |
-| `src/plugins.*`, `src/hooks.*`, `src/config_sync.*` | Script/native-ABI/JSON-RPC v2 plugin host, shell hooks, append-only config sync |
+| `src/plugins.*`, `src/plugin_dev.*`, `src/plugin_registry.*`, `src/hooks.*`, `src/config_sync.*` | Script/native-ABI/JSON-RPC v2 plugin host, embedded SDK toolchain, SHA-256 verified plugin registry, shell hooks, config sync |
 | `src/platform*.cpp`, `src/win_compat.h` | Cross-platform OS layer (macOS / Linux POSIX + Windows ConPTY / Win32 / DLL loader) |
-| `sdk/rust/ark-plugin-sdk/`, `sdk/cpp/` | Zero-dependency Rust crate, C ABI header, C++20 native & JSON-RPC SDKs, examples |
+| `sdk/rust/ark-plugin-sdk/`, `sdk/cpp/`, `registry/` | Zero-dependency Rust crate, C ABI v1.5 header, C++20 SDKs, official plugin registry & starter plugins |
 | `tests/` | Integration cases (`tests/cases/*.ark`), C++ unit tests, PTY VT driver, source guards |
 
 ---

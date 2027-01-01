@@ -1,0 +1,12 @@
+[package]
+name = "rust-hello"
+version = "1.0.0"
+edition = "2021"
+description = "In-process native Rust starter plugin for Ark Shell"
+
+[lib]
+name = "rust_hello"
+crate-type = ["cdylib"]
+
+[dependencies]
+ark-plugin-sdk = { path = "@ARK_SDK_RUST_PATH@" }
