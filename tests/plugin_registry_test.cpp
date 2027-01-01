@@ -153,11 +153,45 @@ static void test_official_registry_json_is_valid() {
     assert(has("rust-hello"));
 }
 
+static void test_prebuilt_binaries_parsing() {
+    const std::string json = R"({
+      "schema_version": 1,
+      "plugins": [
+        {
+          "name": "fast-native",
+          "version": "1.2.0",
+          "kind": "native-lib",
+          "lang": "rust-native",
+          "description": "Prebuilt native plugin",
+          "binaries": {
+            "macos-arm64": {
+              "url": "https://example.com/fast-native-macos-arm64.dylib",
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            },
+            "windows-x86_64": {
+              "url": "https://example.com/fast-native-windows-x86_64.dll",
+              "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            }
+          }
+        }
+      ]
+    })";
+    std::vector<arkregistry::RegistryPlugin> list;
+    std::string err;
+    assert(arkregistry::parseRegistryJson(json, "test", list, err));
+    assert(list.size() == 1);
+    assert(list[0].artifacts.size() == 2);
+    assert(list[0].artifacts[0].first == "macos-arm64");
+    assert(list[0].artifacts[0].second.sha256 == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert(list[0].artifacts[1].first == "windows-x86_64");
+}
+
 int main() {
     test_sha256_nist_vectors();
     test_semver_comparison();
     test_url_policy();
     test_parse_and_rank();
+    test_prebuilt_binaries_parsing();
     test_official_registry_json_is_valid();
     assert(!arkregistry::hostPlatformKey().empty());
     std::cout << "plugin_registry_test: all checks passed\n";

@@ -605,7 +605,9 @@ bool parseRegistryJson(const std::string& jsonText,
                 if (!s.empty()) p.tags.push_back(s);
             }
         }
-        if (const Value* arts = item.find("artifacts"); arts && arts->isRecord()) {
+        const Value* arts = item.find("artifacts");
+        if (!arts || !arts->isRecord()) arts = item.find("binaries");
+        if (arts && arts->isRecord()) {
             for (size_t i = 0; i < arts->recSize(); i++) {
                 const auto& plat = arts->recKeys[i];
                 const auto& val = arts->recVals[i];
@@ -1036,7 +1038,8 @@ int installFromRegistry(const std::string& pluginName,
                         const std::string& mode,
                         const std::string& onlyRegistry,
                         bool force,
-                        ShellState& state) {
+                        ShellState& state,
+                        bool fromSource) {
     auto catalog = loadCatalog(/*forceRefresh=*/false, onlyRegistry, false);
     const RegistryPlugin* found = nullptr;
     for (const auto& p : catalog) if (p.name == pluginName) { found = &p; break; }
@@ -1084,8 +1087,8 @@ int installFromRegistry(const std::string& pluginName,
     std::cout << "installing " << p.name << (p.version.empty() ? "" : (" v" + p.version))
               << " from registry [" << p.registryName << "]...\n";
 
-    // Path 1: Verified prebuilt binary artifact for current OS/arch
-    if (const ArtifactSpec* art = findPlatformArtifact(p)) {
+    // Path 1: Verified prebuilt binary artifact for current OS/arch (unless --from-source)
+    if (!fromSource) if (const ArtifactSpec* art = findPlatformArtifact(p)) {
         std::string stage = makeTempStageDir(installName);
         std::string fname = urlFileName(art->url);
         if (fname.empty()) fname = installName + nativeLibExt();
@@ -1117,10 +1120,18 @@ int installFromRegistry(const std::string& pluginName,
 #ifndef _WIN32
         ::chmod(finalPath.c_str(), 0755);
 #endif
+#ifdef __APPLE__
+        if (isNativeLib) {
+            if (hasExecutable("xattr")) (void)runSilentCommand({"xattr", "-d", "com.apple.quarantine", finalPath});
+            if (hasExecutable("codesign") && runSilentCommand({"codesign", "-v", finalPath}) != 0) {
+                (void)runSilentCommand({"codesign", "-f", "-s", "-", finalPath});
+            }
+        }
+#endif
         std::string kind = isNativeLib ? "native-lib" : "rpc";
         upsertInstalledRecord({installName, p.version, p.registryName, art->url, kind, p.lang,
                                finalPath, "", actualSha, isoTimestampNow()});
-        std::cout << "installed " << installName << " v" << p.version << " [" << kind << "] -> " << finalPath << "\n";
+        std::cout << "installed " << installName << " v" << p.version << " [" << kind << ", prebuilt] -> " << finalPath << "\n";
         return arkplugins::loadPlugin(finalPath, kind, state, installName);
     }
 
@@ -1538,7 +1549,30 @@ int cmdRegistry(const std::vector<std::string>& args) {
 // ── Subcommand: `ark-plugin publish [path]` ─────────────────────────────────
 
 int cmdPublish(const std::vector<std::string>& args, ShellState& state) {
-    std::string target = args.empty() ? state.cwd : expandHome(args[0]);
+    std::string targetArg;
+    std::vector<std::pair<std::string, std::string>> binarySpecs; // platform-arch -> path
+    for (size_t i = 0; i < args.size(); i++) {
+        if ((args[i] == "--binary" || args[i] == "--artifact") && i + 1 < args.size()) {
+            std::string spec = args[++i];
+            auto eq = spec.find('=');
+            if (eq != std::string::npos && eq > 0 && eq + 1 < spec.size()) {
+                binarySpecs.push_back({spec.substr(0, eq), spec.substr(eq + 1)});
+            } else {
+                binarySpecs.push_back({hostPlatformKey(), spec});
+            }
+        } else if (startsWith(args[i], "--binary=")) {
+            std::string spec = args[i].substr(9);
+            auto eq = spec.find('=');
+            if (eq != std::string::npos && eq > 0 && eq + 1 < spec.size()) {
+                binarySpecs.push_back({spec.substr(0, eq), spec.substr(eq + 1)});
+            } else {
+                binarySpecs.push_back({hostPlatformKey(), spec});
+            }
+        } else if (targetArg.empty() && !startsWith(args[i], "-")) {
+            targetArg = args[i];
+        }
+    }
+    std::string target = targetArg.empty() ? state.cwd : expandHome(targetArg);
     if (!platform::isPathAbsolute(target)) target = toForwardSlashes(state.cwd) + "/" + target;
     if (!isDir(target) && !isFile(target)) {
         std::cerr << "ark-plugin publish: path not found: " << target << "\n";
@@ -1604,6 +1638,23 @@ int cmdPublish(const std::vector<std::string>& args, ShellState& state) {
     }
     entry.set("min_ark", Value::str(ARK_VERSION));
     if (kind == "native-lib") entry.set("abi", Value::str("1.5"));
+    if (!binarySpecs.empty()) {
+        Value arts = Value::record();
+        for (const auto& [plat, rawPath] : binarySpecs) {
+            std::string p = expandHome(rawPath);
+            if (!platform::isPathAbsolute(p)) p = toForwardSlashes(state.cwd) + "/" + p;
+            if (!isFile(p)) {
+                std::cerr << "ark-plugin publish: binary not found for " << plat << ": " << p << "\n";
+                return 1;
+            }
+            std::string bname = fs::path(p).filename().string();
+            Value spec = Value::record();
+            spec.set("url", Value::str("https://github.com/YOUR_USER/" + name + "/releases/download/v" + version + "/" + bname));
+            spec.set("sha256", Value::str(sha256File(p)));
+            arts.set(plat, std::move(spec));
+        }
+        entry.set("artifacts", std::move(arts));
+    }
     entry.set("platforms", Value::makeList({Value::str("macos"), Value::str("linux"), Value::str("windows")}));
     entry.set("tags", Value::makeList({Value::str(lang)}));
     entry.set("license", Value::str(license));

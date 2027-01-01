@@ -71,15 +71,21 @@ Most "modern shells" are a slow prompt theme or plugin bundle layered on top of 
 brew install hexadecimall/arkshell/arkshell
 ```
 
-### macOS / Linux — One-line installer (builds from source)
+### macOS / Linux — One-line installer (prebuilt release binary + SHA-256 verification, or `--from-source`)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Hexadecimall/arkshell/main/install.sh | sh
 ```
 
-### Windows 11 — Native `ark.exe`
+### Windows 11 — One-line PowerShell installer (or Scoop)
 
-Download `ark-*-windows-x86_64.zip` from the [Releases](https://github.com/Hexadecimall/arkshell/releases) page (or build with `make windows`), drop `ark.exe` onto your `PATH` (for example `%USERPROFILE%\.local\bin\ark.exe`), and add a Windows Terminal profile:
+```powershell
+irm https://raw.githubusercontent.com/Hexadecimall/arkshell/main/install.ps1 | iex
+```
+
+Downloads `ark-*-windows-x86_64.zip` from GitHub Releases, verifies its SHA-256 checksum, installs `ark.exe` into `%USERPROFILE%\.local\bin` + the SDK into `%USERPROFILE%\.config\ark\sdk`, adds it to your User `PATH`, and runs `ark --setup`. (A Scoop manifest is also included at [`packaging/scoop/ark.json`](packaging/scoop/ark.json) and a Homebrew formula at [`packaging/homebrew/ark.rb`](packaging/homebrew/ark.rb).)
+
+Windows Terminal profile example:
 
 ```json
 {
@@ -177,7 +183,8 @@ ark --syntax-bash=1 --syntax-zsh=0 --syntax-fish=0 --syntax-pwsh=0
   - Bracketed paste (`?2004h`) and unbracketed multi-line paste execute multi-line commands cleanly without truncating after line 1
   - Trailing `\` continuations and open quotes/blocks prompt cleanly and cancel instantly on `Ctrl-C`
   - Rebind any key using Bash Readline (`bind`, `bind -x`, `bind -f ~/.inputrc`), Zsh (`bindkey`, `bindkey -s`, `zle -N`), Fish (`bind`), or Rust/C++ plugins
-  - Full Emacs line editing (`Ctrl-A/E`, `Ctrl-K/U/W/Y`, `Alt-B/F/D`, `Ctrl-R` incremental history search, `Ctrl-L` clear)
+  - Full Emacs line editing (`Ctrl-A/E`, `Ctrl-K/U/W/Y`, `Alt-B/F/D`, `Ctrl-R` fuzzy reverse-i-search, `Ctrl-L` clear, `Ctrl-X Ctrl-E` edit live command in `$VISUAL`/`$EDITOR`/`nvim`)
+  - **Built-in Neovim modal line-editing** (`export ARK_EDIT_MODE=nvim`, `set -o nvim` / `set -o vi`, or `bindkey -v`) — Insert/Normal/Visual/V-Line/Replace modes with DECSCUSR cursor shapes, `[NORMAL]`/`[VISUAL]`/`[REPLACE]` indicator, full motions (`w/W/b/B/e/E/f/F/t/T/;/,/%/0/^/$`), text objects (`iw/aw/i"/a"/i'/a'/i(/a(/i[/a[/i{/a{`), operators (`d/c/y/r/p/P/~`), undo/redo (`u`/`Ctrl-R`), dot-repeat (`.`), `/` fuzzy history search, and `vv` to open the live command buffer in `nvim`
 - **Real job control & interactive Jobs Panel** — `Ctrl-Z`, `jobs`, `fg`, `bg`, `disown`, `wait`, plus an interactive live Jobs Panel (`Ctrl+Shift+J` or `ARK_JOBS_KEY`) to inspect, resume, or terminate background jobs.
 - **Universal variables & live shared history** — `uvar NAME VALUE` syncs live across every open ark window *and* survives reboots; command history merges live across terminals (`private on|off` or `ARK_PRIVATE=1` pauses all disk writes).
 - **Nushell mode & metadata globbing** — `ARK_NU_MODE=1` renders `ls` and JSON output as rounded, colorized tables; metadata globs filter files inline without `find` (`*(.)`, `*(/)`, `*(@)`, `*(x)`, `*(.L+1000)`, `*(.mh-2)`).
@@ -243,13 +250,14 @@ ark-plugin search                          # browse the official plugin registry
 ark-plugin search rust --lang rust-native  # filter by query, --tag, --lang, --from, or --json
 ark-plugin show quick-marks                # inspect metadata, source, platforms, and install status
 ark-plugin install quick-marks             # install from registry (or owner/repo, HTTPS URL, or path)
-ark-plugin install cpp-sysinfo             # auto-compiles native C++20/Rust plugins & loads live!
+ark-plugin install cpp-sysinfo             # uses verified prebuilt binaries when available, else builds live!
+ark-plugin install cpp-sysinfo --from-source
 ark-plugin outdated                        # check installed registry plugins for newer versions
 ark-plugin update                          # upgrade all outdated plugins (or one by name)
 ark-plugin uninstall quick-marks           # unload & remove files + manifest entries
 ark-plugin registry list | sync            # view or refresh configured registries
 ark-plugin registry add team https://...   # add custom/private HTTPS or file:// registries
-ark-plugin publish ./my-plugin             # validate & print a ready-to-PR registry/plugins.json entry
+ark-plugin publish ./my-plugin --binary macos-arm64=./my-plugin.dylib  # generate ready-to-PR entry + SHA-256
 ```
 
 Manage local & loaded plugins live from the prompt:

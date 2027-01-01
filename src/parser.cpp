@@ -518,7 +518,12 @@ std::unique_ptr<Node> Parser::parseStatement() {
             (k1 == TokKind::Word && pos_ + 1 < toks_.size() && toks_[pos_ + 1].text == "{"))) {
             cn->coprocName = advance().text;
         }
+        size_t bodyStartOff = peek().srcStart;
         cn->children.push_back(parsePipeline());
+        size_t bodyEndOff = (pos_ > 0 && pos_ <= toks_.size()) ? toks_[pos_ - 1].srcEnd : 0;
+        if (!rawSrc_.empty() && bodyEndOff > bodyStartOff && bodyEndOff <= rawSrc_.size()) {
+            cn->funcRawBody = rawSrc_.substr(bodyStartOff, bodyEndOff - bodyStartOff);
+        }
         return cn;
     }
     // Leading `!` negates the statement's exit status (bash's pipeline `!`).

@@ -2770,14 +2770,10 @@ int b_psub(const std::vector<std::string>& argv, ShellState&) {
         else if (argv[i].rfind("--suffix=", 0) == 0) suffix = argv[i].substr(9);
     }
     std::string data = readStdinAll();
-    char tmpl[] = "/tmp/ark_psub_XXXXXX";
-    int fd = ::mkstemp(tmpl);
+    std::string tmpl = platform::tempDir() + "/ark_psub_XXXXXX";
+    int fd = ::mkstemp(tmpl.data());
     if (fd < 0) return 1;
     std::string path = tmpl;
-    if (!suffix.empty()) {
-        std::string withSuf = path + suffix;
-        if (::rename(path.c_str(), withSuf.c_str()) == 0) path = withSuf;
-    }
     size_t off = 0;
     while (off < data.size()) {
         ssize_t w = ::write(fd, data.data() + off, data.size() - off);
@@ -2786,6 +2782,10 @@ int b_psub(const std::vector<std::string>& argv, ShellState&) {
         else break;
     }
     ::close(fd);
+    if (!suffix.empty()) {
+        std::string withSuf = path + suffix;
+        if (::rename(path.c_str(), withSuf.c_str()) == 0) path = withSuf;
+    }
     std::cout << path << "\n";
     return 0;
 }

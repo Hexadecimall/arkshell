@@ -41,11 +41,12 @@ You can also override the default registry URL (or supply a comma-separated list
 ## Submitting a Plugin to the Official Registry
 
 1. Build and test your plugin locally (`ark-plugin new --rust-native my-plugin`, `--cpp`, `--c`, `--rust`, or a `.ark`/`.zsh`/`.bash`/`.fish` script).
-2. Generate a ready-to-paste registry entry from your plugin directory or single file:
+2. Generate a ready-to-paste registry entry from your plugin directory or single file (optionally attaching prebuilt binaries to auto-compute per-platform SHA-256 entries):
    ```sh
    ark-plugin publish ./my-plugin
+   ark-plugin publish ./my-plugin --binary macos-arm64=./my-plugin.dylib --binary windows-x86_64=./my-plugin.dll
    ```
-   For single-file scripts, `ark-plugin publish` automatically computes the `sha256` hash.
+   For single-file scripts and `--binary` artifacts, `ark-plugin publish` automatically computes the `sha256` hash. Users can override prebuilt binaries at install time with `ark-plugin install <name> --from-source`.
 3. Add the JSON object to [`registry/plugins.json`](plugins.json) and open a Pull Request!
 
 ### Entry Schema (`schema_version: 1`)

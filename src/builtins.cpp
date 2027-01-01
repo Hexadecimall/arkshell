@@ -151,6 +151,7 @@ const char* arkDefaultConfig() {
 # Metadata globbing:  *(.)=files *(/)=dirs *(@)=symlinks *(x)=exec
 #   *(.L+1000)=>1000 bytes (Lk/Lm/Lg)   *(.mh-2)=modified <2h (m units h/d/w; -/+)
 # Line editing:  right-arrow accepts ONE word of the suggestion; Tab/Ctrl-F take all.
+# export ARK_EDIT_MODE=emacs        # emacs (default) | nvim (Neovim modal editing: Esc=Normal, v=Visual, vv/Ctrl-X Ctrl-E=open $EDITOR/nvim)
 
 # --- KEYBINDINGS (Bash `bind`, Zsh `bindkey` + `zle -N`, Fish `bind`) --------
 # Customize keybindings right in ark.config (supports built-in widgets, macros,
@@ -503,8 +504,8 @@ static int b_set(const std::vector<std::string>& argv, ShellState& state) {
         else if (opt == "functrace") state.optFunctrace = enable;
         else if (opt == "monitor") state.optMonitor = enable;
         else if (opt == "hashall") state.optHashall = enable;
-        else if (opt == "emacs") { state.optEmacs = enable; if (enable) state.optVi = false; }
-        else if (opt == "vi") { state.optVi = enable; if (enable) state.optEmacs = false; }
+        else if (opt == "emacs") { state.optEmacs = enable; if (enable) { state.optVi = false; state.shellOpts["keymap_vi"] = false; state.shellOpts["keymap_emacs"] = true; } }
+        else if (opt == "vi" || opt == "nvim") { state.optVi = enable; if (enable) { state.optEmacs = false; state.shellOpts["keymap_vi"] = true; state.shellOpts["keymap_emacs"] = false; } else { state.shellOpts["keymap_vi"] = false; } }
         else if (opt == "posix") state.optPosix = enable;
         else if (opt == "history") state.optHistory = enable;
         else if (opt == "ignoreeof" || opt == "interactive-comments" || opt == "keyword" ||
@@ -524,7 +525,7 @@ static int b_set(const std::vector<std::string>& argv, ShellState& state) {
             {"hashall", state.optHashall}, {"history", state.optHistory},
             {"monitor", state.optMonitor || state.inInteractive},
             {"noclobber", state.optNoclobber}, {"noglob", state.optNoglob},
-            {"nounset", state.nounset}, {"pipefail", state.pipefail},
+            {"nounset", state.nounset}, {"nvim", state.optVi}, {"pipefail", state.pipefail},
             {"posix", state.optPosix}, {"vi", state.optVi}, {"xtrace", state.xtrace},
         };
         for (const auto& [k, v] : opts) {
@@ -1876,7 +1877,7 @@ static bool testFileOp(char op, const std::string& path, const ShellState& state
         }
         case 'o': {
             if (path == "emacs") return state.optEmacs;
-            if (path == "vi") return state.optVi;
+            if (path == "vi" || path == "nvim") return state.optVi;
             if (path == "history") return state.optHistory;
             if (path == "noglob") return state.optNoglob;
             if (path == "noclobber") return state.optNoclobber;

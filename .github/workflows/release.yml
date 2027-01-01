@@ -55,10 +55,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build ark.exe
+      - name: Build & test ark.exe
         shell: bash
         run: |
-          g++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Isrc -Isdk/cpp -s $(ls src/*.cpp | grep -v platform_posix.cpp) -o ark.exe -lws2_32 -ladvapi32
+          mkdir -p build-win
+          for f in $(ls src/*.cpp | grep -v platform_posix.cpp); do
+            g++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Isrc -Isdk/cpp -c "$f" -o "build-win/$(basename "$f" .cpp).o"
+          done
+          g++ -std=c++20 -O2 -DNDEBUG -s build-win/*.o -o ark.exe -lws2_32 -ladvapi32
+          UNIT_OBJS=$(ls build-win/*.o | grep -v '/main\.o$')
+          for t in nvim_mode_test plugin_registry_test lexer_test parser_test; do
+            g++ -std=c++20 -O2 -DNDEBUG -Isrc -Isdk/cpp "tests/${t}.cpp" $UNIT_OBJS -o "build-win/${t}.exe" -lws2_32 -ladvapi32
+            "./build-win/${t}.exe"
+          done
           ./ark.exe --version
           ./ark.exe -c 'echo release_win_ok'
           ./ark.exe -c 'echo C:\Users\demo'
@@ -70,7 +79,7 @@ jobs:
           VER="${GITHUB_REF_NAME#v}"
           DIR="ark-${VER}-windows-x86_64"
           mkdir -p "$DIR"
-          cp ark.exe README.md LICENSE "$DIR"/
+          cp ark.exe install.ps1 README.md LICENSE "$DIR"/
           cp -R sdk "$DIR"/
           7z a -tzip "${DIR}.zip" "$DIR"
           sha256sum "${DIR}.zip" > "${DIR}.zip.sha256"

@@ -910,14 +910,14 @@ int b_shopt(const std::vector<std::string>& argv, ShellState& state) {
             if (o == "nounset") { val = state.nounset; return true; }
             if (o == "pipefail") { val = state.pipefail; return true; }
             if (o == "posix") { val = state.optPosix; return true; }
-            if (o == "vi") { val = state.optVi; return true; }
+            if (o == "vi" || o == "nvim") { val = state.optVi; return true; }
             if (o == "xtrace") { val = state.xtrace; return true; }
             return false;
         };
         auto setSetO = [&](const std::string& o, bool v) -> bool {
             if (o == "allexport") state.optAllexport = v;
             else if (o == "braceexpand") state.optBraceexpand = v;
-            else if (o == "emacs") { state.optEmacs = v; if (v) state.optVi = false; }
+            else if (o == "emacs") { state.optEmacs = v; if (v) { state.optVi = false; state.shellOpts["keymap_vi"] = false; } }
             else if (o == "errexit") state.errexit = v;
             else if (o == "errtrace") state.optErrtrace = v;
             else if (o == "functrace") state.optFunctrace = v;
@@ -929,14 +929,14 @@ int b_shopt(const std::vector<std::string>& argv, ShellState& state) {
             else if (o == "nounset") state.nounset = v;
             else if (o == "pipefail") state.pipefail = v;
             else if (o == "posix") state.optPosix = v;
-            else if (o == "vi") { state.optVi = v; if (v) state.optEmacs = false; }
+            else if (o == "vi" || o == "nvim") { state.optVi = v; state.shellOpts["keymap_vi"] = v; if (v) state.optEmacs = false; }
             else if (o == "xtrace") state.xtrace = v;
             else return false;
             return true;
         };
         static const std::vector<std::string> kSetOs = {
             "allexport","braceexpand","emacs","errexit","errtrace","functrace",
-            "hashall","history","monitor","noclobber","noglob","nounset","pipefail","posix","vi","xtrace"
+            "hashall","history","monitor","noclobber","noglob","nounset","nvim","pipefail","posix","vi","xtrace"
         };
         if (i >= argv.size()) {
             for (const auto& o : kSetOs) {

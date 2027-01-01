@@ -2621,7 +2621,7 @@ int b_ark_plugin(const std::vector<std::string>& argv, ShellState& state) {
     }
     if (sub == "install" && argv.size() >= 3) {
         std::string src, mode = "auto", name, fromRegistry;
-        bool force = false;
+        bool force = false, fromSource = false;
         for (size_t i = 2; i < argv.size(); i++) {
             if (argv[i].rfind("--mode=", 0) == 0) mode = argv[i].substr(7);
             else if (argv[i] == "--mode" && i + 1 < argv.size()) mode = argv[++i];
@@ -2629,11 +2629,12 @@ int b_ark_plugin(const std::vector<std::string>& argv, ShellState& state) {
             else if (argv[i] == "--as" && i + 1 < argv.size()) name = argv[++i];
             else if (argv[i].rfind("--from=", 0) == 0) fromRegistry = argv[i].substr(7);
             else if ((argv[i] == "--from" || argv[i] == "--registry") && i + 1 < argv.size()) fromRegistry = argv[++i];
+            else if (argv[i] == "--from-source" || argv[i] == "--source") fromSource = true;
             else if (argv[i] == "--force" || argv[i] == "-f") force = true;
             else if (src.empty() && argv[i].rfind("-", 0) != 0) src = argv[i];
         }
         if (src.empty()) {
-            std::cerr << "usage: ark-plugin install <name|owner/repo|url|path> [--as <name>] [--mode <mode>] [--from <registry>] [--force]\n";
+            std::cerr << "usage: ark-plugin install <name|owner/repo|url|path> [--as <name>] [--mode <mode>] [--from <registry>] [--from-source] [--force]\n";
             return 2;
         }
 
@@ -2645,7 +2646,7 @@ int b_ark_plugin(const std::vector<std::string>& argv, ShellState& state) {
         // Bare plugin name (not a local path or URL/owner/repo) or explicit `--from <registry>`:
         // resolve & install from configured Ark plugin registries!
         if (!fromRegistry.empty() || (!existsLocally && !looksLikeUrlOrRepo)) {
-            return arkregistry::installFromRegistry(src, name, mode, fromRegistry, force, state);
+            return arkregistry::installFromRegistry(src, name, mode, fromRegistry, force, state, fromSource);
         }
 
         if (name.empty()) {

@@ -3467,7 +3467,7 @@ struct DBParser {
                     norm.rfind("no", 0) == 0 && norm.size() > 2) { neg = true; norm = norm.substr(2); }
                 auto checkFlag = [&](bool val) { return neg ? !val : val; };
                 if (norm == "emacs") return checkFlag(st.optEmacs);
-                if (norm == "vi") return checkFlag(st.optVi);
+                if (norm == "vi" || norm == "nvim") return checkFlag(st.optVi);
                 if (norm == "history") return checkFlag(st.optHistory);
                 if (norm == "posix") return checkFlag(st.optPosix);
                 if (norm == "noglob") return checkFlag(st.optNoglob);
@@ -3808,12 +3808,25 @@ static int execNodeDispatch(Node* node, ShellState& state) {
             if (node->children.empty()) return 1;
 #ifdef _WIN32
             Node* cnode = node->children[0].get();
-            if (cnode->kind != NodeKind::Command || cnode->words.empty()) {
-                std::cerr << "ark: coproc: compound coprocess is not supported on Windows\n";
-                return 1;
+            std::vector<std::string> cargv;
+            bool useSubArk = (cnode->kind != NodeKind::Command || cnode->words.empty());
+            if (!useSubArk) {
+                cargv = expandWords(cnode->words, state);
+                if (cargv.empty()) return 1;
+                // Builtins / shell functions / aliases inside simple coproc run via sub-ark
+                if (builtinRegistry().count(cargv[0]) || state.functions.count(cargv[0])) {
+                    useSubArk = true;
+                }
             }
-            auto cargv = expandWords(cnode->words, state);
-            if (cargv.empty()) return 1;
+            if (useSubArk) {
+                if (node->funcRawBody.empty()) {
+                    std::cerr << "ark: coproc: empty coprocess body\n";
+                    return 1;
+                }
+                std::string selfExe = platform::currentExecutablePath();
+                if (selfExe.empty()) selfExe = "ark.exe";
+                cargv = {selfExe, "-c", node->funcRawBody};
+            }
             platform::PipeProcess pp;
             if (!platform::spawnPipe(cargv, pp, /*muteStderr=*/false)) {
                 std::cerr << "ark: coproc: failed to start '" << cargv[0] << "'\n";

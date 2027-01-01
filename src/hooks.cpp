@@ -1065,8 +1065,8 @@ int b_bindkey(const std::vector<std::string>& argv, ShellState& state) {
     while (i < argv.size() && !argv[i].empty() && argv[i][0] == '-' && argv[i] != "--") {
         if (argv[i] == "-s") macro = true;
         else if (argv[i] == "-r") remove = true;
-        else if (argv[i] == "-e") { state.shellOpts["keymap_emacs"] = true; state.shellOpts["keymap_vi"] = false; }
-        else if (argv[i] == "-v") { state.shellOpts["keymap_vi"] = true; state.shellOpts["keymap_emacs"] = false; }
+        else if (argv[i] == "-e") { state.optEmacs = true; state.optVi = false; state.shellOpts["keymap_emacs"] = true; state.shellOpts["keymap_vi"] = false; }
+        else if (argv[i] == "-v") { state.optVi = true; state.optEmacs = false; state.shellOpts["keymap_vi"] = true; state.shellOpts["keymap_emacs"] = false; }
         else if (argv[i] == "-M" && i + 1 < argv.size()) { i++; }
         i++;
     }

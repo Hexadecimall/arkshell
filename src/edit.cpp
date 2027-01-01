@@ -10,6 +10,7 @@
 #include "exec.h"
 #include "highlight.h"
 #include "input.h"
+#include "nvim_mode.h"
 #include "plugins.h"
 #include "pwsh_compat.h"
 #include "win_compat.h"
@@ -201,6 +202,35 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
     int histIndex = (int)history.lines().size();
     std::string pendingLine;
     std::string killBuffer;
+
+    static std::string s_nvimYankReg;
+    arknvim::Engine nvim;
+    nvim.yankReg = s_nvimYankReg;
+    bool nvimInsertUndoArmed = false;
+    auto nvimActive = [&]() -> bool { return arknvim::isNvimEditModeEnabled(state); };
+    struct CursorShapeGuard {
+        bool touched = false;
+        arknvim::Engine* eng = nullptr;
+        std::string* yankOut = nullptr;
+        void apply(const char* seq) {
+            if (!seq || !*seq) return;
+            std::cout << seq << std::flush;
+            touched = true;
+        }
+        ~CursorShapeGuard() {
+            if (eng && yankOut) *yankOut = eng->yankReg;
+            if (touched) std::cout << "\x1b[0 q" << std::flush;
+        }
+    } cursorShape{false, &nvim, &s_nvimYankReg};
+    auto syncNvimModeUi = [&]() {
+        if (!nvimActive()) return;
+        if (state) state->vars["ARK_NVIM_MODE"] = nvim.modeName();
+        if (isatty(STDERR_FILENO) && isatty(STDOUT_FILENO) && pasteGuard.active) cursorShape.apply(nvim.cursorShapeSeq());
+    };
+    if (nvimActive()) {
+        if (state) state->vars["ARK_NVIM_MODE"] = "INSERT";
+        if (pasteGuard.active) cursorShape.apply(nvim.cursorShapeSeq());
+    }
 
     std::string prefixSearchAnchor;
     int prefixSearchCursor = -1;
@@ -570,7 +600,8 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             if (i == buf.size() || buf[i] == '\n') { segs.push_back(buf.substr(st, i - st)); st = i + 1; } }
         int nseg = (int)segs.size();
 
-        std::string sug = (!suppressGhost && cursor == buf.size()) ? currentSuggestion() : "";
+        bool showSug = !suppressGhost && cursor == buf.size() && (!nvimActive() || nvim.mode == arknvim::Mode::Insert);
+        std::string sug = showSug ? currentSuggestion() : "";
         if (!suppressGhost && !tabHint.empty()) sug = tabHint;   // transient "Tab again to list" hint
         std::vector<std::string> gseg;
         if (!sug.empty()) { size_t st = 0; for (size_t i = 0; i <= sug.size(); ++i)
@@ -619,24 +650,43 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         // 2. Reprint prompt + each buf segment (continuation lines at col 0 via
         //    \r\n) + the ghost (dim; first line inline, rest on their own lines).
         out += promptTail;
+        size_t visLo = 0, visHi = 0;
+        bool hasVis = nvimActive() && nvim.visualRange(buf, cursor, visLo, visHi);
+        size_t segOffset = 0;
         for (int i = 0; i < nseg; i++) {
             if (i > 0) out += "\r\n";
-            out += !highlight ? segs[i]
-                 : validate ? highlightLineValidated(segs[i], isValidCommand)
-                            : highlightLine(segs[i]);
+            size_t segStart = segOffset;
+            size_t segEnd = segStart + segs[i].size();
+            segOffset = segEnd + 1;
+            if (hasVis && visHi >= segStart && visLo < segEnd) {
+                size_t hlStart = (visLo > segStart) ? (visLo - segStart) : 0;
+                size_t hlEndExcl = (visHi < segEnd) ? utf8Next(segs[i], visHi - segStart) : segs[i].size();
+                if (hlStart > 0) out += segs[i].substr(0, hlStart);
+                out += "\x1b[48;2;54;74;130;38;2;255;255;255m";
+                out += segs[i].substr(hlStart, hlEndExcl - hlStart);
+                out += "\x1b[0m";
+                if (hlEndExcl < segs[i].size()) out += segs[i].substr(hlEndExcl);
+            } else {
+                out += !highlight ? segs[i]
+                     : validate ? highlightLineValidated(segs[i], isValidCommand)
+                                : highlightLine(segs[i]);
+            }
         }
-        if (ng > 0) {
+        if (ng > 0 && (!nvimActive() || nvim.mode == arknvim::Mode::Insert)) {
             out += "\x1b[38;2;86;95;137m";
             out += gseg[0];
             for (int j = 1; j < ng; j++) out += "\r\n" + gseg[j];
             out += "\x1b[0m";
         }
-        // Keep RPROMPT visible while typing (including alongside single-line ghost text)
-        // whenever it doesn't collide with the active input + ghost text.
-        if (rplen > 0 && nseg == 1 && rows == 1) {
-            int rcol = cols - rplen - 1;
+        // Keep RPROMPT (and Neovim mode badge when in Normal/Visual/Replace) visible on single-line rows.
+        std::string badge = nvimActive() ? nvim.statusBadge() : "";
+        std::string effRight = badge.empty() ? rightPrompt
+                             : (rightPrompt.empty() ? badge : (badge + " " + rightPrompt));
+        int effRplen = dispWidth(effRight);
+        if (effRplen > 0 && nseg == 1 && rows == 1) {
+            int rcol = cols - effRplen - 1;
             if (rcol > plen + dispWidth(segs[0]) + glen0 + 1) {
-                out += "\r\x1b[" + std::to_string(rcol) + "C" + rightPrompt + "\x1b[0m";
+                out += "\r\x1b[" + std::to_string(rcol) + "C" + effRight + "\x1b[0m";
             }
         }
         if (wrapPending) out += "\n\r";                  // resolve the pending wrap NOW
@@ -1035,10 +1085,101 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             }
         };
 
+        auto openExternalEditor = [&]() {
+            snapLiveIfScrolled();
+            bool hadRaw = (raw.saved != nullptr);
+            if (hadRaw) {
+                pasteGuard.pause();
+                platform::leaveRawMode(raw.saved);
+                raw.saved = nullptr;
+            }
+            if (cursorShape.touched) std::cout << "\x1b[0 q" << std::flush;
+            auto edited = arknvim::editBufferInExternalEditor(buf);
+            if (hadRaw) {
+                raw.saved = platform::enterRawMode();
+                pasteGuard.resume();
+            }
+            if (edited) {
+                if (nvimActive()) nvim.pushUndo(buf, cursor);
+                buf = *edited;
+                cursor = buf.size();
+            }
+            syncNvimModeUi();
+            redraw();
+        };
+
+        // Ctrl-X Ctrl-E: edit current command line in $VISUAL / $EDITOR / nvim (Emacs & Neovim modes)
+        if (c == 24 && (!nvimActive() || nvim.mode == arknvim::Mode::Insert || nvim.mode == arknvim::Mode::Normal)) {
+            if (byteAvailableSoon(400)) {
+                char c2 = 0;
+                if (readByte(c2) > 0 && (c2 == 5 || c2 == 'e' || c2 == 'E')) {
+                    openExternalEditor();
+                    continue;
+                }
+            }
+        }
+
+        // Neovim modal editing dispatch when in Normal / Visual / V-Line / Replace mode
+        bool triggerFuzzySearchFromNvim = false;
+        if (nvimActive() && nvim.mode != arknvim::Mode::Insert && c != '\x1b') {
+            snapLiveIfScrolled();
+            bool dirty = false;
+            arknvim::Action act = nvim.handleKey(c, buf, cursor, dirty);
+            syncNvimModeUi();
+            if (act == arknvim::Action::AcceptLine) {
+                maybeExpandAbbr(); endLine(); return buf;
+            }
+            if (act == arknvim::Action::OpenEditor) {
+                openExternalEditor();
+                continue;
+            }
+            if (act == arknvim::Action::OpenSearch) {
+                triggerFuzzySearchFromNvim = true;
+            } else if (act == arknvim::Action::HistPrev) {
+                if (histIndex > 0) {
+                    if (histIndex == (int)history.lines().size()) pendingLine = buf;
+                    histIndex--;
+                    buf = history.lines()[(size_t)histIndex];
+                    cursor = buf.empty() ? 0 : utf8Prev(buf, buf.size());
+                    redraw();
+                }
+                continue;
+            } else if (act == arknvim::Action::HistNext) {
+                if (histIndex < (int)history.lines().size()) {
+                    histIndex++;
+                    buf = (histIndex == (int)history.lines().size()) ? pendingLine : history.lines()[(size_t)histIndex];
+                    cursor = buf.empty() ? 0 : utf8Prev(buf, buf.size());
+                    redraw();
+                }
+                continue;
+            } else if (act == arknvim::Action::HistFirst) {
+                if (!history.lines().empty()) {
+                    if (histIndex == (int)history.lines().size()) pendingLine = buf;
+                    histIndex = 0;
+                    buf = history.lines()[0];
+                    cursor = 0;
+                    redraw();
+                }
+                continue;
+            } else if (act == arknvim::Action::HistLast) {
+                histIndex = (int)history.lines().size();
+                buf = pendingLine;
+                cursor = buf.empty() ? 0 : utf8Prev(buf, buf.size());
+                redraw();
+                continue;
+            } else if (act == arknvim::Action::CancelLine) {
+                c = 3; // fall through to standard Ctrl-C handler
+            } else {
+                if (nvim.mode == arknvim::Mode::Insert) nvimInsertUndoArmed = false;
+                if (dirty) redraw();
+                continue;
+            }
+        }
+
         // Check user/plugin single-byte keybindings (`bind`/`bindkey`) before defaults.
         // `bind -x` shell bindings take priority even for Enter/Tab/Ctrl-C/Ctrl-D
         // (matching GNU Readline, used by full-featured Bash line editors).
-        if (state && c != '\x1b') {
+        if (!triggerFuzzySearchFromNvim && state && c != '\x1b') {
             if (auto kb = arkedit::lookupKeyBinding(std::string(1, c))) {
                 bool restricted = (c == '\r' || c == '\n' || c == 3 || c == 9 || (c == 4 && buf.empty()));
                 if (!restricted || kb->isShellCmd) {
@@ -1144,7 +1285,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             }
             continue;
         }
-        if (c == 18) { // Ctrl-R: interactive fuzzy reverse-i-search (floating rounded box)
+        if (c == 18 || triggerFuzzySearchFromNvim) { // Ctrl-R or Normal-mode `/`/`?`: interactive fuzzy reverse-i-search (floating rounded box)
             snapLiveIfScrolled();
             std::string savedBuf = buf;
             size_t savedCursor = cursor;
@@ -2171,6 +2312,20 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         if (c == '\x1b') { // escape sequence (arrow keys, Alt+word-jumps) OR
                             // a standalone Escape key press
             if (!byteAvailableSoon(50)) {
+                if (nvimActive()) {
+                    if (nvim.mode == arknvim::Mode::Insert) {
+                        nvim.enterNormal(buf, cursor);
+                        nvimInsertUndoArmed = false;
+                        syncNvimModeUi();
+                        redraw(/*suppressGhost=*/true);
+                    } else {
+                        bool dirty = false;
+                        nvim.handleKey('\x1b', buf, cursor, dirty);
+                        syncNvimModeUi();
+                        if (dirty) redraw(/*suppressGhost=*/true);
+                    }
+                    continue;
+                }
                 if (state) {
                     if (auto kb = arkedit::lookupKeyBinding(std::string(1, '\x1b'))) {
                         bool ret = false; std::optional<std::string> rv;
@@ -2473,6 +2628,28 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 }
             }
 
+            if (nvimActive() && nvim.mode != arknvim::Mode::Insert && params.empty() &&
+                (final == 'A' || final == 'B' || final == 'C' || final == 'D')) {
+                snapLiveIfScrolled();
+                bool dirty = false;
+                arknvim::Action act = nvim.handleArrow(final, buf, cursor, dirty);
+                if (act == arknvim::Action::HistPrev && histIndex > 0) {
+                    if (histIndex == (int)history.lines().size()) pendingLine = buf;
+                    histIndex--;
+                    buf = history.lines()[(size_t)histIndex];
+                    cursor = buf.empty() ? 0 : utf8Prev(buf, buf.size());
+                    redraw();
+                } else if (act == arknvim::Action::HistNext && histIndex < (int)history.lines().size()) {
+                    histIndex++;
+                    buf = (histIndex == (int)history.lines().size()) ? pendingLine : history.lines()[(size_t)histIndex];
+                    cursor = buf.empty() ? 0 : utf8Prev(buf, buf.size());
+                    redraw();
+                } else if (dirty) {
+                    redraw();
+                }
+                continue;
+            }
+
             if (final == 'C' && params.empty()) { // Right: forward char, or accept ONE WORD of the suggestion
                 snapLiveIfScrolled();
                 if (cursor < buf.size()) { cursor = utf8Next(buf, cursor); redraw(); }
@@ -2581,6 +2758,10 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
         if ((unsigned char)c >= 0x20 && (unsigned char)c != 0x7f) {
             // Typing while scrolled back in the session mux snaps to live first.
             snapLiveIfScrolled();
+            if (nvimActive() && !nvimInsertUndoArmed) {
+                nvim.pushUndo(buf, cursor);
+                nvimInsertUndoArmed = true;
+            }
             buf.insert(cursor, 1, c);
             cursor++;
             redraw();

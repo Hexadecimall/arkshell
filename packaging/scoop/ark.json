@@ -1,0 +1,31 @@
+{
+  "version": "0.8.0",
+  "description": "Native C++20 multi-language shell (Bash, Zsh, Fish, PowerShell, Nu) with Rust/C++ plugin SDKs",
+  "homepage": "https://github.com/Hexadecimall/arkshell",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/Hexadecimall/arkshell/releases/download/v0.8.0/ark-0.8.0-windows-x86_64.zip",
+      "extract_dir": "ark-0.8.0-windows-x86_64"
+    }
+  },
+  "bin": "ark.exe",
+  "checkver": {
+    "github": "https://github.com/Hexadecimall/arkshell"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/Hexadecimall/arkshell/releases/download/v$version/ark-$version-windows-x86_64.zip",
+        "extract_dir": "ark-$version-windows-x86_64",
+        "hash": {
+          "url": "$url.sha256"
+        }
+      }
+    }
+  },
+  "notes": [
+    "Run `ark --setup` to generate %USERPROFILE%\\.config\\ark\\ark.config.",
+    "Run `ark-config` to edit settings and `ark-plugin search` to browse community plugins."
+  ]
+}

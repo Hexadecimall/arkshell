@@ -109,7 +109,8 @@ int installFromRegistry(const std::string& pluginName,
                         const std::string& mode,
                         const std::string& onlyRegistry,
                         bool force,
-                        ShellState& state);
+                        ShellState& state,
+                        bool fromSource = false);
 int cmdUninstall(const std::vector<std::string>& args, ShellState& state);
 int cmdUpdate(const std::vector<std::string>& args, ShellState& state);
 int cmdOutdated(const std::vector<std::string>& args);
