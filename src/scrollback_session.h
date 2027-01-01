@@ -52,6 +52,11 @@ void clearRing();
 // outside g_ring, so live-screen click-drag selection never overwrites those rows.
 void markLiveUncaptured();
 
+// Returns true once if the most recent relayed foreground command entered the
+// alternate screen (e.g. a full-screen TUI like neo/less/htop), so main.cpp can
+// guard against TUIs whose exit sequence homes the primary cursor onto prior rows.
+bool consumeLeftAltScreen();
+
 // Recolor an already-recorded line in place (e.g. redraw a failed command's
 // prompt line with a red arrow + exit code). `seq` is a value returned by
 // record(). The ring is always updated (so scroll-back shows the change). When

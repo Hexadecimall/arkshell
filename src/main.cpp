@@ -1108,9 +1108,10 @@ int main(int argc, char** argv) {
         (void)chromeConsumeResizeRepaint();
         (void)chromeConsumeResizeInPlace();
     };
-    auto doReassertChromeAfterCommand = [&](bool restoreIfCleared = false) {
+    auto doReassertChromeAfterCommand = [&](bool restoreIfCleared = false, int minReturnRow = 0) {
         // Always refresh the git branch cache so vcs_info / prompts stay current.
         invalidateGitBranchCache();
+        bool leftAlt = scrollback::consumeLeftAltScreen();
         // Restore cursor visibility (?25h), VT processing, clean input flags,
         // and clear stuck progress/win32-input modes after any foreground child.
         platform::restoreTerminal();
@@ -1131,6 +1132,20 @@ int main(int argc, char** argv) {
             // screen on exit; immediately restore our own live scrollback view
             // (banner + previous commands) instead of stranding an empty screen.
             scrollback::paintCurrent();
+        } else if (leftAlt && minReturnRow > 0 && isatty(STDOUT_FILENO) && !arkinput::hasBuffered()) {
+            // Guard against alt-screen TUIs (e.g. ncurses `neo`/`cmatrix`) whose
+            // exit sequence emits \x1b[?47l or \x1b[r and homes the primary cursor
+            // onto row 1/2 without clearing the primary screen: move cleanly back
+            // below the command line that launched the TUI so the next prompt never
+            // overwrites the banner or earlier prompts.
+            int tr = 24, tc = 80, curR = -1, curC = -1;
+            if (platform::terminalSize(tr, tc) && queryCursorPos(curR, curC) &&
+                curR > 0 && curR < minReturnRow) {
+                int targetR = std::min(tr - 1, minReturnRow);
+                if (targetR < chromeHomeRowPublic()) targetR = chromeHomeRowPublic();
+                printf("\x1b[%d;1H", targetR);
+                fflush(stdout);
+            }
         }
     };
 
@@ -1658,7 +1673,8 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            doReassertChromeAfterCommand(/*restoreIfCleared=*/cmdWasNestedArk);
+            int minReturnRow = (promptRow > 0) ? (promptRow + promptLeadLines + 1) : 0;
+            doReassertChromeAfterCommand(/*restoreIfCleared=*/cmdWasNestedArk, minReturnRow);
             applyTransientFailedPrompt(execRow, execCol, execRowOk);
             // Private Mode: while on, write NOTHING to history/disk. Otherwise
             // record the command tagged with the cwd it ran in (context-aware

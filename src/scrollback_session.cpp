@@ -49,6 +49,7 @@ namespace {
 std::unique_ptr<scrollback::Scrollback> g_ring;
 bool g_scrolled = false;   // true while viewing history (offset > 0)
 bool g_liveUncaptured = false; // true after a direct uncaptured child wrote to the live screen
+bool g_leftAltScreen = false;  // true after a relayed child entered the alternate screen
 int g_top = 2, g_bottom = 23, g_height = 22, g_cols = 80;
 int g_promptLines = 1;     // rows reserved for the active prompt (e.g. 2 for 2-line prompts)
 ScrollBarRenderFn g_scrollBarRenderer;
@@ -561,6 +562,12 @@ void markLiveUncaptured() {
     g_sel.paintedTop = 0;
     g_sel.paintedBot = 0;
     g_sel.selectedText.clear();
+}
+
+bool consumeLeftAltScreen() {
+    bool v = g_leftAltScreen;
+    g_leftAltScreen = false;
+    return v;
 }
 
 namespace {
@@ -1171,22 +1178,32 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
         bool enteringFull = (!alt && !enteringAlt && looksLikeMainScreenTui(data, len));
         if (enteringAlt || enteringFull) {
             alt = true;
+            if (enteringAlt) g_leftAltScreen = true;
             escCarry.clear();
             // Drop DECSTBM BEFORE forwarding the child's full-screen bytes so:
             //  (a) the alt-screen / full-screen buffer owns the full 1..rows viewport,
             //  (b) ESC[1;rows r + ESC[r explicitly resets margins on every terminal
             //      before the TUI's first frame, and
             //  (c) both pinned bar rows (1 and rows) are wiped cleanly.
+            // CRITICAL for enteringAlt: wrap in DECSC/DECRC (\0337 ... \0338) so
+            // wiping the bar rows NEVER clobbers the primary cursor to (1,1) right
+            // before the child's \x1b[?1049h saves it! Otherwise \x1b[?1049l on exit
+            // yanks the cursor back to row 1/2 and overwrites the banner & old prompt.
             struct winsize cur{};
             if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &cur) == 0 && cur.ws_row > 0) lastWs = cur;
             int tr = (int)lastWs.ws_row, tc = (int)lastWs.ws_col;
             if (tr <= 0) platform::terminalSize(tr, tc);
             std::string handoff = kMouseDisableSeq;
             if (tr > 1) {
-                handoff += "\x1b[1;" + std::to_string(tr) + "r\x1b[r"
-                           "\x1b[1;1H\x1b[2K\x1b[" + std::to_string(tr) + ";1H\x1b[2K\x1b[1;1H";
+                if (enteringAlt) {
+                    handoff += "\0337\x1b[1;" + std::to_string(tr) + "r\x1b[r"
+                               "\x1b[1;1H\x1b[2K\x1b[" + std::to_string(tr) + ";1H\x1b[2K\0338";
+                } else {
+                    handoff += "\x1b[1;" + std::to_string(tr) + "r\x1b[r"
+                               "\x1b[1;1H\x1b[2K\x1b[" + std::to_string(tr) + ";1H\x1b[2K\x1b[1;1H";
+                }
             } else {
-                handoff += "\x1b[r";
+                handoff += enteringAlt ? "\0337\x1b[r\0338" : "\x1b[r";
             }
             (void)!write(STDOUT_FILENO, handoff.data(), handoff.size());
             resizeChildPty(master, pid, /*fullScreen=*/true, lastWs);
@@ -1564,15 +1581,21 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
         }
         if (enteringAlt || enteringFull) {
             alt = true;
+            if (enteringAlt) g_leftAltScreen = true;
             escCarry.clear();
             int fullR = lastR, fullC = lastC;
             platform::terminalSize(fullR, fullC);
             std::string handoff = kMouseDisableSeq;
             if (fullR > 1) {
-                handoff += "\x1b[1;" + std::to_string(fullR) + "r\x1b[r"
-                           "\x1b[1;1H\x1b[2K\x1b[" + std::to_string(fullR) + ";1H\x1b[2K\x1b[1;1H";
+                if (enteringAlt) {
+                    handoff += "\0337\x1b[1;" + std::to_string(fullR) + "r\x1b[r"
+                               "\x1b[1;1H\x1b[2K\x1b[" + std::to_string(fullR) + ";1H\x1b[2K\0338";
+                } else {
+                    handoff += "\x1b[1;" + std::to_string(fullR) + "r\x1b[r"
+                               "\x1b[1;1H\x1b[2K\x1b[" + std::to_string(fullR) + ";1H\x1b[2K\x1b[1;1H";
+                }
             } else {
-                handoff += "\x1b[r";
+                handoff += enteringAlt ? "\0337\x1b[r\0338" : "\x1b[r";
             }
             (void)!write(STDOUT_FILENO, handoff.data(), handoff.size());
             if (fullR > 0 && fullC > 0 && (fullR != lastR || fullC != lastC)) {
