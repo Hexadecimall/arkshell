@@ -421,7 +421,11 @@ CompilerChoice pickCompiler(bool isC) {
             auto r = tryCand({cc}, false);
             if (!r.argv.empty()) return r;
         }
+#ifdef _WIN32
+        for (const char* cand : {"gcc", "clang", "cc"}) {
+#else
         for (const char* cand : {"clang", "gcc", "cc"}) {
+#endif
             auto r = tryCand({cand}, false);
             if (!r.argv.empty()) return r;
         }
@@ -436,7 +440,11 @@ CompilerChoice pickCompiler(bool isC) {
             auto r = tryCand({cxx}, false);
             if (!r.argv.empty()) return r;
         }
+#ifdef _WIN32
+        for (const char* cand : {"g++", "clang++", "c++"}) {
+#else
         for (const char* cand : {"clang++", "g++", "c++"}) {
+#endif
             auto r = tryCand({cand}, false);
             if (!r.argv.empty()) return r;
         }
@@ -482,6 +490,11 @@ std::vector<std::string> buildCompilerCommand(const CompilerChoice& cc,
         return cmd;
     }
     cmd.push_back(isC ? "-std=c11" : "-std=c++20");
+#ifdef _WIN32
+    if (!isC && !cc.argv.empty() && cc.argv[0].find("clang") != std::string::npos) {
+        cmd.push_back("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH");
+    }
+#endif
     if (debugMode) { cmd.push_back("-O0"); cmd.push_back("-g"); }
     else { cmd.push_back("-O2"); }
     if (!isRpc) {
