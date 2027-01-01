@@ -622,36 +622,25 @@ void recolorLine(long seq, const std::string& text, int execRow, int execCol, bo
     if (!g_ring->replaceSeq((size_t)seq, scrollback::LogicalLine{text})) return;
     if (!g_ring->atLive()) { paintRegion(); return; }   // scrolled away: repaint the history window
 
+    // If an uncaptured command wrote directly to the tty outside g_ring, we
+    // cannot know how many lines it scrolled the band — leave the live screen
+    // alone rather than risk painting a failed prompt on top of command output.
+    // The ring entry above is still updated for scroll-back.
+    if (g_liveUncaptured) return;
+
     int firstRow = 0, count = 0;
     if (!g_ring->physicalRangeOfSeq((size_t)seq, firstRow, count)) return;
     int phys = g_ring->physicalRows();
 
-    // Find the failed line's TRUE current screen row. Two cases:
-    int screenRow;
-    if (!g_liveUncaptured || firstRow < phys - 1) {
-        // (a) Everything up to this point is captured in the ring (including a
-        // silent failure like `false` where `firstRow == phys - 1` and 0 lines
-        // followed!), OR output followed this line into the ring. execRow (the
-        // cursor's real post-command row, from DSR) maps to the ring's live
-        // BOTTOM, so:
-        //     screenRow = execRow - physicalRows() + firstRowOfSeq
-        // The right-hand terms are absolute ring indices, so lines scrolled off
-        // the top cancel -- correct at ANY scroll position, including the bottom.
-        if (!execRowOk) return;
-        screenRow = execRow - phys + firstRow;
-        if (execCol > 1) screenRow += 1;
-    } else {
-        // (b) This line is the ring's LAST line -- the command's output went
-        // straight to the tty and was NOT captured (an interactive/pager command
-        // like `man`). We can't measure how far its output scrolled the band, so
-        // trust the saved promptRow, and ONLY when nothing scrolled (the cursor
-        // stayed above the bottom margin). If it scrolled off at the very bottom,
-        // leave the screen alone -- the ring still carries the badge for
-        // scroll-back. This is the one residual case; fixing it fully would need
-        // capturing pager output.
-        if (!execRowOk || promptRow < g_top || execRow >= g_bottom) return;
-        screenRow = promptRow;
-    }
+    // Everything up to this point is captured in the ring (including silent
+    // failures like `false` where `firstRow == phys - 1`), so execRow (from
+    // DSR) maps directly to the ring's live BOTTOM:
+    //     screenRow = execRow - physicalRows() + firstRowOfSeq
+    // Lines scrolled off the top yield screenRow < g_top and are skipped cleanly.
+    if (!execRowOk) return;
+    int screenRow = execRow - phys + firstRow;
+    if (execCol > 1) screenRow += 1;
+    (void)promptRow;
     if (screenRow < g_top || screenRow > g_bottom) return;
 
     auto wrapped = scrollback::wrapLine(text, g_cols);   // the line's own physical rows

@@ -3607,11 +3607,33 @@ static int execNodeDispatch(Node* node, ShellState& state) {
             // behave exactly like their single-command forms. Checked on each
             // stage's raw leading word with the lexer's quoting sentinels removed.
             bool gInteract = false;
-            for (auto& stage : node->children) {
+            for (size_t si = 0; si < node->children.size(); si++) {
+                auto& stage = node->children[si];
                 if (stage->kind != NodeKind::Command || stage->words.empty()) continue;
                 std::string w;
                 for (char c : stage->words[0]) if (c != '\x01' && c != '\x02') w += c;
-                if (nucapture::isInteractiveCommand(w)) { gInteract = true; break; }
+                if (!nucapture::isInteractiveCommand(w)) continue;
+                // Non-interactive script/pipe invocations (`curl ... | sh`,
+                // `... | bash -s ...`, `... | python3 -c ...`) should still be
+                // captured into scrollback!
+                std::string b = w;
+                if (auto sl = b.find_last_of("/\\"); sl != std::string::npos) b = b.substr(sl + 1);
+                for (char& ch : b) ch = (char)std::tolower((unsigned char)ch);
+                if (b.size() > 4 && b.compare(b.size() - 4, 4, ".exe") == 0) b.resize(b.size() - 4);
+                bool isScriptShell = (b == "bash" || b == "sh" || b == "zsh" || b == "fish" ||
+                                      b == "python" || b == "python3" || b == "node" || b == "deno" || b == "bun" ||
+                                      b == "pwsh" || b == "powershell" || b == "cmd" || b == "ping");
+                if (isScriptShell) {
+                    bool explicitI = false;
+                    for (size_t wi = 1; wi < stage->words.size(); wi++) {
+                        std::string a;
+                        for (char c : stage->words[wi]) if (c != '\x01' && c != '\x02') a += c;
+                        if (a == "-i" || a == "--interactive") { explicitI = true; break; }
+                    }
+                    if (!explicitI && (si > 0 || stage->words.size() > 1)) continue;
+                }
+                gInteract = true;
+                break;
             }
             arkScrollDebug("CAPTURE GATE  pipeline  enabled=%d foreground=%d owntty=%d interactive=%d",
                            (int)gEnabled, (int)gFg, (int)gOwnTty, (int)gInteract);
@@ -3626,6 +3648,7 @@ static int execNodeDispatch(Node* node, ShellState& state) {
                 if (st >= 0) return st;
                 arkScrollDebug("CAPTURE GATE  pipeline -> runForegroundBody FAILED (-1), falling through");
             }
+            if (gEnabled && gFg && gOwnTty) scrollback::markLiveUncaptured();
             return runPipeline(node, state);
         }
         case NodeKind::Subshell:
