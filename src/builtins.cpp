@@ -1,4 +1,5 @@
 #include "builtins.h"
+#include "chrome.h"
 #include "compat.h"
 #include "compat_builtins.h"
 #include "completer.h"
@@ -114,7 +115,8 @@ const char* arkDefaultConfig() {
 # (ARK_INDEX) lets Tab find any file/program by name; `ark-reindex` rebuilds it.
 # export ARK_INDEX_ROOTS="$HOME:/opt"                # index roots (default: $HOME)
 # export ARK_SEARCH_DIRS="$HOME/bin:$HOME/scripts"   # extra dirs completed by FULL path
-# export ARK_TAB_LIST_THRESHOLD=15  # >N matches: ask "Tab again to list" before dumping them
+# export ARK_TAB_MENU=1             # interactive inline Tab-completion menu (0 = classic static list)
+# export ARK_TAB_LIST_THRESHOLD=15  # >N matches (when ARK_TAB_MENU=0): ask "Tab again to list"
 # export ARK_COMPLETE_NATIVE=1      # ~/.config/ark/completions/*.ark + `complete`
 # export ARK_COMPLETE_FISH=1        # native .fish completion parser (Homebrew/Ghostty/system/user)
 # export ARK_COMPLETE_BASH=1        # lazy bash completion bridge (COMPREPLY)
@@ -345,13 +347,21 @@ static int b_ls(const std::vector<std::string>& argv, ShellState& state) {
 }
 
 static int b_clear(const std::vector<std::string>&, ShellState&) {
-    // Clear the screen AND ark's owned-scrollback ring. `\x1b[3J` additionally
-    // tells the terminal to drop its OWN scrollback. Without clearing the ring,
-    // ark's scroll-back would still reveal the "cleared" content (the reported
-    // bug). The next prompt's reassertChrome() repaints the pinned bars. Runs as
-    // a builtin (not the external /usr/bin/clear) so it can reach the ring.
-    std::cout << "\x1b[H\x1b[2J\x1b[3J" << std::flush;
+    // Clear the screen AND ark's owned-scrollback ring. Drop DECSTBM first so
+    // \x1b[2J clears the entire viewport cleanly, wipe scrollback (\x1b[3J),
+    // and home to (1,1). Signal ForceReseed so doReassertChromeAfterCommand()
+    // unconditionally repaints the pinned bars and parks the cursor at the TOP
+    // of the scroll region (row 2 with top bar, row 1 without) without relying
+    // on DECSC/DECRC or DSR (which can place the prompt at the bottom on
+    // Windows ConPTY / Sodium after `cls` / `clear`).
     scrollback::clearRing();
+    if (isatty(STDOUT_FILENO)) {
+        std::cout << "\x1b[r\x1b[2J\x1b[3J\x1b[1;1H" << std::flush;
+        fflush(stdout);
+        chromeRequestForceReseed();
+    } else {
+        std::cout << "\x1b[H\x1b[2J\x1b[3J" << std::flush;
+    }
     return 0;
 }
 
@@ -2049,7 +2059,7 @@ const std::unordered_map<std::string, BuiltinFn>& builtinRegistry() {
         {"source", b_source}, {".", b_source},
         {"return", b_return}, {"local", b_local},
         {"break", b_break}, {"continue", b_continue},
-        {"ls", b_ls}, {"clear", b_clear}, {"test", b_test}, {"[", b_test},
+        {"ls", b_ls}, {"clear", b_clear}, {"cls", b_clear}, {"test", b_test}, {"[", b_test},
         {"private", b_private}, {"uvar", b_uvar}, {"history", b_history},
         {"from", b_from}, {"to", b_to},
         {"let", builtinLet}, {"pwsh-eval", arkpwsh::b_pwsh_eval}, {"ps-run", arkpwsh::b_pwsh_eval},

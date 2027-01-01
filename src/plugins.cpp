@@ -127,7 +127,18 @@ struct NativeLibPlugin {
     bool ownsBottomBar = false;
     bool ownsBanner = false;
     bool ownsScrollBar = false;
+    bool ownsFailedPrompt = false;
+    bool ownsCompletionMenu = false;
 };
+
+using FailedPromptFn = std::function<std::string(
+    int, int, long, const std::string&, const std::string&, const std::string&, const std::string&)>;
+using CompletionMenuFn = std::function<std::string(
+    int, int, int, const std::vector<CompletionMenuEntry>&, int, int,
+    const std::string&, const std::string&, bool, bool, int, int&)>;
+
+FailedPromptFn g_failedPromptRenderer;
+CompletionMenuFn g_completionMenuRenderer;
 
 std::vector<LoadedPlugin> g_loaded;
 std::unordered_map<std::string, std::string> g_bridgeSources; // proxyId -> source file / init snippet
@@ -154,6 +165,8 @@ void cleanupNativePlugin(NativeLibPlugin& np, ShellState* state) {
     if (np.ownsBottomBar) { chromeSetBottomBarRenderer(nullptr); np.ownsBottomBar = false; }
     if (np.ownsBanner) { chromeSetBannerRenderer(nullptr); np.ownsBanner = false; }
     if (np.ownsScrollBar) { scrollback::setScrollBarRenderer(nullptr); np.ownsScrollBar = false; }
+    if (np.ownsFailedPrompt) { g_failedPromptRenderer = nullptr; np.ownsFailedPrompt = false; }
+    if (np.ownsCompletionMenu) { g_completionMenuRenderer = nullptr; np.ownsCompletionMenu = false; }
     if (np.handle) {
         platform::dlClose(np.handle);
         np.handle = nullptr;
@@ -1365,6 +1378,86 @@ static int abiSetScrollBarRenderer(ArkScrollBarRenderFn fn, void* userdata) {
     return 0;
 }
 
+static int abiSetFailedPromptRenderer(ArkFailedPromptRenderFn fn, void* userdata) {
+    if (!fn) {
+        g_failedPromptRenderer = nullptr;
+        return 0;
+    }
+    g_failedPromptRenderer =
+        [fn, userdata](int exitCode, int cols, long durationMs, const std::string& command,
+                       const std::string& offerName, const std::string& cwd,
+                       const std::string& clock) -> std::string {
+            ArkFailedPromptContext fp{};
+            fp.exit_code = exitCode;
+            fp.cols = cols;
+            fp.duration_ms = durationMs;
+            fp.command = command.c_str();
+            fp.offer_name = offerName.c_str();
+            fp.cwd = cwd.c_str();
+            fp.clock = clock.c_str();
+            char buf[16384];
+            NativePluginSigchldGuard sigGuard;
+            size_t n = fn(&fp, buf, sizeof(buf), userdata);
+            if (n == 0) return "";
+            if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+            return std::string(buf, n);
+        };
+    if (g_initNativePlugin) g_initNativePlugin->ownsFailedPrompt = true;
+    return 0;
+}
+
+static int abiSetCompletionMenuRenderer(ArkCompletionMenuRenderFn fn, void* userdata) {
+    if (!fn) {
+        g_completionMenuRenderer = nullptr;
+        return 0;
+    }
+    g_completionMenuRenderer =
+        [fn, userdata](int cols, int rows, int maxLines,
+                       const std::vector<CompletionMenuEntry>& items,
+                       int selected, int scrollOffset,
+                       const std::string& filter, const std::string& word,
+                       bool isCommand, bool hasDescs, int gridCols,
+                       int& outLineCount) -> std::string {
+            std::vector<ArkCompletionMenuItem> rawItems;
+            rawItems.reserve(items.size());
+            for (const auto& it : items) {
+                rawItems.push_back(ArkCompletionMenuItem{
+                    it.text.c_str(),
+                    it.desc.c_str(),
+                    it.isDir ? 1 : 0,
+                    it.isExec ? 1 : 0,
+                });
+            }
+            ArkCompletionMenuContext mc{};
+            mc.cols = cols;
+            mc.rows = rows;
+            mc.max_lines = maxLines;
+            mc.item_count = (int)rawItems.size();
+            mc.items = rawItems.empty() ? nullptr : rawItems.data();
+            mc.selected = selected;
+            mc.scroll_offset = scrollOffset;
+            mc.filter = filter.c_str();
+            mc.word = word.c_str();
+            mc.is_command = isCommand ? 1 : 0;
+            mc.has_descs = hasDescs ? 1 : 0;
+            mc.grid_cols = gridCols > 0 ? gridCols : 1;
+            std::vector<char> buf(65536, 0);
+            int lines = 0;
+            NativePluginSigchldGuard sigGuard;
+            size_t n = fn(&mc, buf.data(), buf.size(), &lines, userdata);
+            if (n == 0) { outLineCount = 0; return ""; }
+            if (n >= buf.size()) n = buf.size() - 1;
+            if (lines <= 0) {
+                for (size_t i = 0; i < n; i++) if (buf[i] == '\n') lines++;
+                if (n > 0 && buf[n - 1] != '\n') lines++;
+            }
+            outLineCount = lines;
+            return std::string(buf.data(), n);
+        };
+    if (g_initNativePlugin) g_initNativePlugin->ownsCompletionMenu = true;
+    return 0;
+}
+
 static void abiRepaintChrome(void) {
     chromeTriggerRepaint();
 }
@@ -1423,6 +1516,8 @@ static const ArkHostApi& getHostAbi() {
         abiSetBannerRenderer,
         abiRepaintChrome,
         abiSetScrollBarRenderer,
+        abiSetFailedPromptRenderer,
+        abiSetCompletionMenuRenderer,
     };
     return kApi;
 }
@@ -2589,6 +2684,41 @@ int b_ark_plugin(const std::vector<std::string>& argv, ShellState& state) {
     }
     std::cerr << "usage: ark-plugin <list|status|info|new|build|rebuild|sdk|load|unload|install|bridge|reload> ...\n";
     return 2;
+}
+
+bool hasFailedPromptRenderer() {
+    return (bool)g_failedPromptRenderer;
+}
+
+std::string renderFailedPrompt(int exitCode, int cols, long durationMs,
+                               const std::string& command, const std::string& offerName,
+                               const std::string& cwd, const std::string& clock) {
+    if (!g_failedPromptRenderer) return "";
+    try {
+        return g_failedPromptRenderer(exitCode, cols, durationMs, command, offerName, cwd, clock);
+    } catch (...) {
+        return "";
+    }
+}
+
+bool hasCompletionMenuRenderer() {
+    return (bool)g_completionMenuRenderer;
+}
+
+std::string renderCompletionMenu(int cols, int rows, int maxLines,
+                                 const std::vector<CompletionMenuEntry>& items,
+                                 int selected, int scrollOffset,
+                                 const std::string& filter, const std::string& word,
+                                 bool isCommand, bool hasDescs, int gridCols,
+                                 int& outLineCount) {
+    if (!g_completionMenuRenderer) { outLineCount = 0; return ""; }
+    try {
+        return g_completionMenuRenderer(cols, rows, maxLines, items, selected, scrollOffset,
+                                        filter, word, isCommand, hasDescs, gridCols, outLineCount);
+    } catch (...) {
+        outLineCount = 0;
+        return "";
+    }
 }
 
 } // namespace arkplugins

@@ -124,6 +124,90 @@ pub struct ScrollBarContext {
     pub has_selection: bool,
 }
 
+#[repr(C)]
+pub struct ArkFailedPromptContext {
+    pub exit_code: c_int,
+    pub cols: c_int,
+    pub duration_ms: c_long,
+    pub command: *const c_char,
+    pub offer_name: *const c_char,
+    pub cwd: *const c_char,
+    pub clock: *const c_char,
+}
+
+pub type ArkFailedPromptRenderFn = extern "C" fn(
+    fp: *const ArkFailedPromptContext,
+    out_buf: *mut c_char,
+    max_len: usize,
+    userdata: *mut c_void,
+) -> usize;
+
+#[derive(Debug, Clone)]
+pub struct FailedPromptContext {
+    pub exit_code: i32,
+    pub cols: usize,
+    pub duration_ms: i64,
+    pub command: String,
+    pub offer_name: String,
+    pub cwd: String,
+    pub clock: String,
+}
+
+#[repr(C)]
+pub struct ArkCompletionMenuItem {
+    pub text: *const c_char,
+    pub desc: *const c_char,
+    pub is_dir: c_int,
+    pub is_exec: c_int,
+}
+
+#[repr(C)]
+pub struct ArkCompletionMenuContext {
+    pub cols: c_int,
+    pub rows: c_int,
+    pub max_lines: c_int,
+    pub item_count: c_int,
+    pub items: *const ArkCompletionMenuItem,
+    pub selected: c_int,
+    pub scroll_offset: c_int,
+    pub filter: *const c_char,
+    pub word: *const c_char,
+    pub is_command: c_int,
+    pub has_descs: c_int,
+    pub grid_cols: c_int,
+}
+
+pub type ArkCompletionMenuRenderFn = extern "C" fn(
+    menu: *const ArkCompletionMenuContext,
+    out_buf: *mut c_char,
+    max_len: usize,
+    out_line_count: *mut c_int,
+    userdata: *mut c_void,
+) -> usize;
+
+#[derive(Debug, Clone)]
+pub struct CompletionMenuItem {
+    pub text: String,
+    pub desc: String,
+    pub is_dir: bool,
+    pub is_exec: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletionMenuContext {
+    pub cols: usize,
+    pub rows: usize,
+    pub max_lines: usize,
+    pub items: Vec<CompletionMenuItem>,
+    pub selected: usize,
+    pub scroll_offset: usize,
+    pub filter: String,
+    pub word: String,
+    pub is_command: bool,
+    pub has_descs: bool,
+    pub grid_cols: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct BarContext {
     pub cols: usize,
@@ -233,10 +317,17 @@ pub struct ArkHostApi {
     // ABI v1.4+ custom scroll-mode status bar
     pub set_scroll_bar_renderer:
         Option<extern "C" fn(Option<ArkScrollBarRenderFn>, *mut c_void) -> c_int>,
+
+    // ABI v1.5+ transient failed-prompt & custom interactive completion menu
+    pub set_failed_prompt_renderer:
+        Option<extern "C" fn(Option<ArkFailedPromptRenderFn>, *mut c_void) -> c_int>,
+    pub set_completion_menu_renderer:
+        Option<extern "C" fn(Option<ArkCompletionMenuRenderFn>, *mut c_void) -> c_int>,
 }
 
-const V12_MIN_SIZE: usize = std::mem::size_of::<ArkHostApi>() - 5 * std::mem::size_of::<usize>();
-const V13_MIN_SIZE: usize = std::mem::size_of::<ArkHostApi>() - 1 * std::mem::size_of::<usize>();
+const V12_MIN_SIZE: usize = std::mem::size_of::<ArkHostApi>() - 7 * std::mem::size_of::<usize>();
+const V13_MIN_SIZE: usize = std::mem::size_of::<ArkHostApi>() - 3 * std::mem::size_of::<usize>();
+const V14_MIN_SIZE: usize = std::mem::size_of::<ArkHostApi>() - 2 * std::mem::size_of::<usize>();
 
 fn host_has(host: *const ArkHostApi, field_end: usize) -> bool {
     if host.is_null() {
@@ -254,6 +345,10 @@ fn host_has_v13(host: *const ArkHostApi) -> bool {
 }
 
 fn host_has_v14(host: *const ArkHostApi) -> bool {
+    host_has(host, V14_MIN_SIZE)
+}
+
+fn host_has_v15(host: *const ArkHostApi) -> bool {
     host_has(host, std::mem::size_of::<ArkHostApi>())
 }
 
@@ -699,6 +794,14 @@ struct ScrollBarBox {
     f: Box<dyn FnMut(&ScrollBarContext) -> String>,
 }
 
+struct FailedPromptBox {
+    f: Box<dyn FnMut(&FailedPromptContext) -> String>,
+}
+
+struct CompletionMenuBox {
+    f: Box<dyn FnMut(&CompletionMenuContext) -> String>,
+}
+
 /// Builder for a native in-process Rust `cdylib` plugin.
 pub struct Plugin {
     host: *const ArkHostApi,
@@ -712,6 +815,8 @@ pub struct Plugin {
     bar_boxes: Vec<Box<BarBox>>,
     banner_boxes: Vec<Box<BannerBox>>,
     scroll_bar_boxes: Vec<Box<ScrollBarBox>>,
+    failed_prompt_boxes: Vec<Box<FailedPromptBox>>,
+    completion_menu_boxes: Vec<Box<CompletionMenuBox>>,
 }
 
 impl Plugin {
@@ -735,6 +840,8 @@ impl Plugin {
             bar_boxes: Vec::new(),
             banner_boxes: Vec::new(),
             scroll_bar_boxes: Vec::new(),
+            failed_prompt_boxes: Vec::new(),
+            completion_menu_boxes: Vec::new(),
         }
     }
 
@@ -1071,6 +1178,141 @@ impl Plugin {
         self.scroll_bar_boxes.push(bx);
         if host_has_v14(self.host) {
             if let Some(rf) = unsafe { (*self.host).set_scroll_bar_renderer } {
+                rf(Some(tramp), ud);
+            }
+        }
+        self
+    }
+
+    /// True if the running Ark host supports ABI v1.5+ transient failed-prompt replacement.
+    pub fn supports_failed_prompt_renderer(&self) -> bool {
+        host_has_v15(self.host) && unsafe { (*self.host).set_failed_prompt_renderer.is_some() }
+    }
+
+    /// True if the running Ark host supports ABI v1.5+ custom interactive Tab-completion menus.
+    pub fn supports_completion_menu_renderer(&self) -> bool {
+        host_has_v15(self.host) && unsafe { (*self.host).set_completion_menu_renderer.is_some() }
+    }
+
+    /// Register a transient failed-command prompt renderer (ABI v1.5+).
+    /// When a command exits non-zero, Ark calls this callback and repaints THAT
+    /// command's own prompt line(s) in place (and in scrollback) so the next prompt
+    /// stays clean. Return an empty string to skip repainting.
+    pub fn failed_prompt_renderer<F>(&mut self, f: F) -> &mut Self
+    where
+        F: FnMut(&FailedPromptContext) -> String + 'static,
+    {
+        extern "C" fn tramp(
+            raw: *const ArkFailedPromptContext,
+            out_buf: *mut c_char,
+            max_len: usize,
+            ud: *mut c_void,
+        ) -> usize {
+            if raw.is_null() || out_buf.is_null() || max_len == 0 || ud.is_null() {
+                return 0;
+            }
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                let b = &mut *(ud as *mut FailedPromptBox);
+                let fp = FailedPromptContext {
+                    exit_code: (*raw).exit_code,
+                    cols: (*raw).cols.max(1) as usize,
+                    duration_ms: (*raw).duration_ms as i64,
+                    command: cstr_to_string((*raw).command),
+                    offer_name: cstr_to_string((*raw).offer_name),
+                    cwd: cstr_to_string((*raw).cwd),
+                    clock: cstr_to_string((*raw).clock),
+                };
+                let s = (b.f)(&fp);
+                if s.is_empty() {
+                    return 0;
+                }
+                let bytes = s.as_bytes();
+                let n = bytes.len().min(max_len - 1);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, n);
+                *out_buf.add(n) = 0;
+                n
+            }));
+            res.unwrap_or(0)
+        }
+        let mut bx = Box::new(FailedPromptBox { f: Box::new(f) });
+        let ud = &mut *bx as *mut FailedPromptBox as *mut c_void;
+        self.failed_prompt_boxes.push(bx);
+        if host_has_v15(self.host) {
+            if let Some(rf) = unsafe { (*self.host).set_failed_prompt_renderer } {
+                rf(Some(tramp), ud);
+            }
+        }
+        self
+    }
+
+    /// Override Ark's interactive Tab-completion menu box with custom ANSI output (ABI v1.5+).
+    /// Return an empty string to fall back to Ark's built-in rounded interactive menu.
+    pub fn completion_menu_renderer<F>(&mut self, f: F) -> &mut Self
+    where
+        F: FnMut(&CompletionMenuContext) -> String + 'static,
+    {
+        extern "C" fn tramp(
+            raw: *const ArkCompletionMenuContext,
+            out_buf: *mut c_char,
+            max_len: usize,
+            out_line_count: *mut c_int,
+            ud: *mut c_void,
+        ) -> usize {
+            if raw.is_null() || out_buf.is_null() || max_len == 0 || ud.is_null() {
+                return 0;
+            }
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                let b = &mut *(ud as *mut CompletionMenuBox);
+                let count = (*raw).item_count.max(0) as usize;
+                let mut items = Vec::with_capacity(count);
+                if !(*raw).items.is_null() {
+                    for i in 0..count {
+                        let it = &*(*raw).items.add(i);
+                        items.push(CompletionMenuItem {
+                            text: cstr_to_string(it.text),
+                            desc: cstr_to_string(it.desc),
+                            is_dir: it.is_dir != 0,
+                            is_exec: it.is_exec != 0,
+                        });
+                    }
+                }
+                let mc = CompletionMenuContext {
+                    cols: (*raw).cols.max(1) as usize,
+                    rows: (*raw).rows.max(1) as usize,
+                    max_lines: (*raw).max_lines.max(1) as usize,
+                    items,
+                    selected: (*raw).selected.max(0) as usize,
+                    scroll_offset: (*raw).scroll_offset.max(0) as usize,
+                    filter: cstr_to_string((*raw).filter),
+                    word: cstr_to_string((*raw).word),
+                    is_command: (*raw).is_command != 0,
+                    has_descs: (*raw).has_descs != 0,
+                    grid_cols: (*raw).grid_cols.max(1) as usize,
+                };
+                let s = (b.f)(&mc);
+                if s.is_empty() {
+                    return 0;
+                }
+                let bytes = s.as_bytes();
+                let n = bytes.len().min(max_len - 1);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, n);
+                *out_buf.add(n) = 0;
+                if !out_line_count.is_null() {
+                    let mut lines = bytes[..n].iter().filter(|&&c| c == b'\n').count() as c_int;
+                    if n > 0 && bytes[n - 1] != b'\n' {
+                        lines += 1;
+                    }
+                    *out_line_count = lines;
+                }
+                n
+            }));
+            res.unwrap_or(0)
+        }
+        let mut bx = Box::new(CompletionMenuBox { f: Box::new(f) });
+        let ud = &mut *bx as *mut CompletionMenuBox as *mut c_void;
+        self.completion_menu_boxes.push(bx);
+        if host_has_v15(self.host) {
+            if let Some(rf) = unsafe { (*self.host).set_completion_menu_renderer } {
                 rf(Some(tramp), ud);
             }
         }

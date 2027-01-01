@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define ARK_PLUGIN_ABI_VERSION 1u
-#define ARK_PLUGIN_ABI_MINOR   4u
+#define ARK_PLUGIN_ABI_MINOR   5u
 
 #if defined(_WIN32)
   #define ARK_PLUGIN_EXPORT __declspec(dllexport)
@@ -94,6 +94,52 @@ typedef struct ArkScrollBarContext {
 
 /* Scroll-bar renderer callback: write ANSI line into out_buf (up to max_len-1), return bytes written (>0 overrides default "▼ N below"). */
 typedef size_t (*ArkScrollBarRenderFn)(const ArkScrollBarContext* sb, char* out_buf, size_t max_len, void* userdata);
+
+/* Transient failed-command prompt context (ABI v1.5+). */
+typedef struct ArkFailedPromptContext {
+    int exit_code;
+    int cols;
+    long duration_ms;
+    const char* command;
+    const char* offer_name;
+    const char* cwd;
+    const char* clock;
+} ArkFailedPromptContext;
+
+/* Failed-prompt renderer callback: write ANSI prompt prefix (single- or multi-line,
+ * separated by '\n') into out_buf (up to max_len-1), return bytes written (>0 enables
+ * transient failed-command prompt replacement for that command's own prompt lines). */
+typedef size_t (*ArkFailedPromptRenderFn)(const ArkFailedPromptContext* fp, char* out_buf, size_t max_len, void* userdata);
+
+/* One candidate item passed to custom Tab-completion menu renderers (ABI v1.5+). */
+typedef struct ArkCompletionMenuItem {
+    const char* text;
+    const char* desc;
+    int is_dir;
+    int is_exec;
+} ArkCompletionMenuItem;
+
+/* Interactive Tab-completion menu context (ABI v1.5+). */
+typedef struct ArkCompletionMenuContext {
+    int cols;
+    int rows;
+    int max_lines;
+    int item_count;
+    const ArkCompletionMenuItem* items;
+    int selected;
+    int scroll_offset;
+    const char* filter;
+    const char* word;
+    int is_command;
+    int has_descs;
+    int grid_cols;
+} ArkCompletionMenuContext;
+
+/* Completion-menu renderer callback: write ANSI lines (separated by '\n', ending with
+ * a single '\n' or no trailing newline) into out_buf (up to max_len-1) and optionally
+ * store the exact rendered row count in *out_line_count. Return bytes written (>0
+ * overrides Ark's built-in interactive Tab-completion menu). */
+typedef size_t (*ArkCompletionMenuRenderFn)(const ArkCompletionMenuContext* menu, char* out_buf, size_t max_len, int* out_line_count, void* userdata);
 
 typedef struct ArkPluginInfo {
     uint32_t abi_version;      /* Must equal ARK_PLUGIN_ABI_VERSION */
@@ -183,6 +229,10 @@ typedef struct ArkHostApi {
 
     /* ── ABI v1.4+ custom scroll-mode indicator bar ──────────────────────── */
     int         (*set_scroll_bar_renderer)(ArkScrollBarRenderFn fn, void* userdata);
+
+    /* ── ABI v1.5+ transient failed-prompt & custom completion menu ──────── */
+    int         (*set_failed_prompt_renderer)(ArkFailedPromptRenderFn fn, void* userdata);
+    int         (*set_completion_menu_renderer)(ArkCompletionMenuRenderFn fn, void* userdata);
 } ArkHostApi;
 
 typedef int (*ArkPluginInitFn)(const ArkHostApi* host, ArkPluginInfo* info);

@@ -38,4 +38,25 @@ int runForeignBridge(const std::string& shellKind, const std::string& snippet,
 int b_ark_plugin(const std::vector<std::string>& argv, ShellState& state);
 int b_ark_bridge(const std::vector<std::string>& argv, ShellState& state);
 
+// ABI v1.5+ transient failed-command prompt renderer hook
+bool hasFailedPromptRenderer();
+std::string renderFailedPrompt(int exitCode, int cols, long durationMs,
+                               const std::string& command, const std::string& offerName,
+                               const std::string& cwd, const std::string& clock);
+
+// ABI v1.5+ interactive Tab-completion menu renderer hook
+struct CompletionMenuEntry {
+    std::string text;
+    std::string desc;
+    bool isDir = false;
+    bool isExec = false;
+};
+bool hasCompletionMenuRenderer();
+std::string renderCompletionMenu(int cols, int rows, int maxLines,
+                                 const std::vector<CompletionMenuEntry>& items,
+                                 int selected, int scrollOffset,
+                                 const std::string& filter, const std::string& word,
+                                 bool isCommand, bool hasDescs, int gridCols,
+                                 int& outLineCount);
+
 } // namespace arkplugins

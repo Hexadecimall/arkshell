@@ -244,6 +244,37 @@ struct ScrollBarContext {
     bool hasSelection = false;
 };
 
+struct FailedPromptContext {
+    int exitCode = 1;
+    int cols = 80;
+    long durationMs = 0;
+    std::string command;
+    std::string offerName;
+    std::string cwd;
+    std::string clock;
+};
+
+struct CompletionMenuItem {
+    std::string text;
+    std::string desc;
+    bool isDir = false;
+    bool isExec = false;
+};
+
+struct CompletionMenuContext {
+    int cols = 80;
+    int rows = 24;
+    int maxLines = 10;
+    std::vector<CompletionMenuItem> items;
+    int selected = 0;
+    int scrollOffset = 0;
+    std::string filter;
+    std::string word;
+    bool isCommand = false;
+    bool hasDescs = false;
+    int gridCols = 1;
+};
+
 class Plugin {
 public:
     using CommandHandler   = std::function<int(Context&, const std::vector<std::string>&)>;
@@ -252,25 +283,31 @@ public:
     using KeybindHandler   = std::function<int(Context&, const std::string&)>;
     using BarHandler       = std::function<std::string(const BarContext&)>;
     using BannerHandler    = std::function<bool(int, int)>;
-    using ScrollBarHandler = std::function<std::string(const ScrollBarContext&)>;
+    using ScrollBarHandler      = std::function<std::string(const ScrollBarContext&)>;
+    using FailedPromptHandler   = std::function<std::string(const FailedPromptContext&)>;
+    using CompletionMenuHandler = std::function<std::string(const CompletionMenuContext&)>;
 
 private:
-    struct CmdBox       { const ArkHostApi* host; CommandHandler fn; };
-    struct HookBox      { const ArkHostApi* host; HookHandler fn; };
-    struct CompBox      { const ArkHostApi* host; CompleteHandler fn; };
-    struct KeyBox       { const ArkHostApi* host; KeybindHandler fn; };
-    struct BarBox       { BarHandler fn; };
-    struct BannerBox    { BannerHandler fn; };
-    struct ScrollBarBox { ScrollBarHandler fn; };
+    struct CmdBox            { const ArkHostApi* host; CommandHandler fn; };
+    struct HookBox           { const ArkHostApi* host; HookHandler fn; };
+    struct CompBox           { const ArkHostApi* host; CompleteHandler fn; };
+    struct KeyBox            { const ArkHostApi* host; KeybindHandler fn; };
+    struct BarBox            { BarHandler fn; };
+    struct BannerBox         { BannerHandler fn; };
+    struct ScrollBarBox      { ScrollBarHandler fn; };
+    struct FailedPromptBox   { FailedPromptHandler fn; };
+    struct CompletionMenuBox { CompletionMenuHandler fn; };
 
     const ArkHostApi* host_;
-    std::vector<std::unique_ptr<CmdBox>>       cmdBoxes_;
-    std::vector<std::unique_ptr<HookBox>>      hookBoxes_;
-    std::vector<std::unique_ptr<CompBox>>      compBoxes_;
-    std::vector<std::unique_ptr<KeyBox>>       keyBoxes_;
-    std::vector<std::unique_ptr<BarBox>>       barBoxes_;
-    std::vector<std::unique_ptr<BannerBox>>    bannerBoxes_;
-    std::vector<std::unique_ptr<ScrollBarBox>> scrollBarBoxes_;
+    std::vector<std::unique_ptr<CmdBox>>            cmdBoxes_;
+    std::vector<std::unique_ptr<HookBox>>           hookBoxes_;
+    std::vector<std::unique_ptr<CompBox>>           compBoxes_;
+    std::vector<std::unique_ptr<KeyBox>>            keyBoxes_;
+    std::vector<std::unique_ptr<BarBox>>            barBoxes_;
+    std::vector<std::unique_ptr<BannerBox>>         bannerBoxes_;
+    std::vector<std::unique_ptr<ScrollBarBox>>      scrollBarBoxes_;
+    std::vector<std::unique_ptr<FailedPromptBox>>   failedPromptBoxes_;
+    std::vector<std::unique_ptr<CompletionMenuBox>> completionMenuBoxes_;
 
     static size_t barTrampoline(const ArkBarContext* raw, char* out, size_t maxLen, void* ud) {
         if (!raw || !out || maxLen == 0 || !ud) return 0;
@@ -314,6 +351,64 @@ private:
         size_t n = s.size() < maxLen - 1 ? s.size() : maxLen - 1;
         std::memcpy(out, s.data(), n);
         out[n] = '\0';
+        return n;
+    }
+
+    static size_t failedPromptTrampoline(const ArkFailedPromptContext* raw, char* out, size_t maxLen, void* ud) {
+        if (!raw || !out || maxLen == 0 || !ud) return 0;
+        auto* b = static_cast<FailedPromptBox*>(ud);
+        FailedPromptContext fp;
+        fp.exitCode = raw->exit_code;
+        fp.cols = raw->cols;
+        fp.durationMs = raw->duration_ms;
+        fp.command = raw->command ? raw->command : "";
+        fp.offerName = raw->offer_name ? raw->offer_name : "";
+        fp.cwd = raw->cwd ? raw->cwd : "";
+        fp.clock = raw->clock ? raw->clock : "";
+        std::string s = b->fn(fp);
+        if (s.empty()) return 0;
+        size_t n = s.size() < maxLen - 1 ? s.size() : maxLen - 1;
+        std::memcpy(out, s.data(), n);
+        out[n] = '\0';
+        return n;
+    }
+
+    static size_t completionMenuTrampoline(const ArkCompletionMenuContext* raw, char* out, size_t maxLen, int* outLines, void* ud) {
+        if (!raw || !out || maxLen == 0 || !ud) return 0;
+        auto* b = static_cast<CompletionMenuBox*>(ud);
+        CompletionMenuContext mc;
+        mc.cols = raw->cols;
+        mc.rows = raw->rows;
+        mc.maxLines = raw->max_lines;
+        mc.selected = raw->selected;
+        mc.scrollOffset = raw->scroll_offset;
+        mc.filter = raw->filter ? raw->filter : "";
+        mc.word = raw->word ? raw->word : "";
+        mc.isCommand = raw->is_command != 0;
+        mc.hasDescs = raw->has_descs != 0;
+        mc.gridCols = raw->grid_cols > 0 ? raw->grid_cols : 1;
+        if (raw->items && raw->item_count > 0) {
+            mc.items.reserve((size_t)raw->item_count);
+            for (int i = 0; i < raw->item_count; i++) {
+                mc.items.push_back(CompletionMenuItem{
+                    raw->items[i].text ? raw->items[i].text : "",
+                    raw->items[i].desc ? raw->items[i].desc : "",
+                    raw->items[i].is_dir != 0,
+                    raw->items[i].is_exec != 0,
+                });
+            }
+        }
+        std::string s = b->fn(mc);
+        if (s.empty()) return 0;
+        size_t n = s.size() < maxLen - 1 ? s.size() : maxLen - 1;
+        std::memcpy(out, s.data(), n);
+        out[n] = '\0';
+        if (outLines) {
+            int cnt = 0;
+            for (size_t i = 0; i < n; i++) if (out[i] == '\n') cnt++;
+            if (n > 0 && out[n - 1] != '\n') cnt++;
+            *outLines = cnt;
+        }
         return n;
     }
 
@@ -441,6 +536,24 @@ public:
         scrollBarBoxes_.push_back(std::move(box));
         if (ARK_HOST_HAS(host_, set_scroll_bar_renderer))
             host_->set_scroll_bar_renderer(&scrollBarTrampoline, ud);
+        return *this;
+    }
+
+    Plugin& failedPromptRenderer(FailedPromptHandler fn) {
+        auto box = std::make_unique<FailedPromptBox>(FailedPromptBox{std::move(fn)});
+        void* ud = box.get();
+        failedPromptBoxes_.push_back(std::move(box));
+        if (ARK_HOST_HAS(host_, set_failed_prompt_renderer))
+            host_->set_failed_prompt_renderer(&failedPromptTrampoline, ud);
+        return *this;
+    }
+
+    Plugin& completionMenuRenderer(CompletionMenuHandler fn) {
+        auto box = std::make_unique<CompletionMenuBox>(CompletionMenuBox{std::move(fn)});
+        void* ud = box.get();
+        completionMenuBoxes_.push_back(std::move(box));
+        if (ARK_HOST_HAS(host_, set_completion_menu_renderer))
+            host_->set_completion_menu_renderer(&completionMenuTrampoline, ud);
         return *this;
     }
 };

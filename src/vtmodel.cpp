@@ -130,8 +130,10 @@ VtEvent VtModel::feed(const char* data, size_t n) {
             } else if (i < n) {
                 esc += data[i];
             }
-            // Handle CSI K (Erase in Line) so in-place progress bars (`cargo`,
-            // `npm`, `brew`) erase old characters instead of leaving ghost tails.
+            // Handle CSI K (Erase in Line), C/D/G (horizontal cursor movement),
+            // and X/P (erase/delete characters) so in-place progress bars and
+            // Windows ConPTY indented/padded output (`cargo`, `npm`, `brew`)
+            // preserve exact column spacing without ghost tails or smashed words.
             if (isCsi && finalByte == 'K') {
                 int mode = csiParams.empty() ? 0 : std::atoi(csiParams.c_str());
                 if (mode == 0) {
@@ -141,6 +143,49 @@ VtEvent VtModel::feed(const char* data, size_t n) {
                     for (int k = 0; k < lim; k++) { cells_[k].set = false; cells_[k].glyph = ' '; }
                 } else if (mode == 2) {
                     cells_.clear();
+                }
+                continue;
+            }
+            if (isCsi && finalByte == 'C') {
+                int step = csiParams.empty() ? 1 : std::atoi(csiParams.c_str());
+                if (step < 1) step = 1;
+                if (step > 4096) step = 4096;
+                col_ += step;
+                if ((int)cells_.size() < col_) cells_.resize((size_t)col_);
+                continue;
+            }
+            if (isCsi && finalByte == 'D') {
+                int step = csiParams.empty() ? 1 : std::atoi(csiParams.c_str());
+                if (step < 1) step = 1;
+                col_ = (col_ > step) ? (col_ - step) : 0;
+                continue;
+            }
+            if (isCsi && finalByte == 'G') {
+                int target = csiParams.empty() ? 1 : std::atoi(csiParams.c_str());
+                col_ = (target > 1) ? (target - 1) : 0;
+                if (col_ > 4096) col_ = 4096;
+                if ((int)cells_.size() < col_) cells_.resize((size_t)col_);
+                continue;
+            }
+            if (isCsi && finalByte == 'X') {
+                int cnt = csiParams.empty() ? 1 : std::atoi(csiParams.c_str());
+                if (cnt < 1) cnt = 1;
+                int lim = col_ + cnt;
+                if (lim > (int)cells_.size()) lim = (int)cells_.size();
+                for (int k = col_; k < lim; k++) {
+                    cells_[k].set = false;
+                    cells_[k].glyph = ' ';
+                    cells_[k].sgr.clear();
+                }
+                continue;
+            }
+            if (isCsi && finalByte == 'P') {
+                int cnt = csiParams.empty() ? 1 : std::atoi(csiParams.c_str());
+                if (cnt < 1) cnt = 1;
+                if (col_ < (int)cells_.size()) {
+                    size_t del = (size_t)cnt;
+                    if ((size_t)col_ + del > cells_.size()) del = cells_.size() - (size_t)col_;
+                    cells_.erase(cells_.begin() + col_, cells_.begin() + col_ + (std::ptrdiff_t)del);
                 }
                 continue;
             }

@@ -2189,6 +2189,23 @@ static int runCommand(Node* cmd, ShellState& state) {
         if (b.size() > 4 && b.compare(b.size() - 4, 4, ".exe") == 0) b.resize(b.size() - 4);
 #endif
         if (b == "ping") return false;
+        if (b == "cmd") {
+            for (size_t i = 1; i < argv.size(); i++) {
+                std::string lo = argv[i];
+                for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+                if (lo == "/c") return false;
+            }
+            return true;
+        }
+        if (b == "powershell" || b == "pwsh") {
+            for (size_t i = 1; i < argv.size(); i++) {
+                std::string lo = argv[i];
+                for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+                if (lo == "-c" || lo == "-command" || lo == "-f" || lo == "-file" || lo == "-encodedcommand")
+                    return false;
+            }
+            return true;
+        }
         if (b == "python" || b == "python3" || b == "node" || b == "deno" || b == "bun" ||
             b == "bash" || b == "sh" || b == "zsh" || b == "fish") {
             for (size_t i = 1; i < argv.size(); i++) {

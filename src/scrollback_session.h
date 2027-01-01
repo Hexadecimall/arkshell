@@ -84,7 +84,7 @@ void snapToLive();
 int pageRows();
 
 // Tell the scrollback renderer how many rows the active prompt occupies (e.g.
-// 2 for a two-line prompt like Kali/kalix) so paintLiveTail() and scroll guards
+// 2 for a two-line prompt) so paintLiveTail() and scroll guards
 // reserve enough space for the full prompt instead of clipping its top line.
 void setPromptLines(int n);
 

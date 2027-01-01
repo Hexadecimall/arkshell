@@ -10,6 +10,7 @@
 #include "exec.h"
 #include "highlight.h"
 #include "input.h"
+#include "plugins.h"
 #include "pwsh_compat.h"
 #include "win_compat.h"
 #include <regex>
@@ -52,10 +53,14 @@ RawMode::~RawMode() { platform::leaveRawMode(saved); }
 static std::atomic<bool> g_tick{false};
 static std::atomic<bool> g_winch{false};
 static bool g_readLineCancelled = false;
+static bool g_readLineCancelledByCtrlC = false;
 static std::string g_readLineCancelledText;
+static std::string g_readLineLastPrompt;
 
 bool readLineWasCancelled() { return g_readLineCancelled; }
+bool readLineCancelledByCtrlC() { return g_readLineCancelledByCtrlC; }
 std::string readLineCancelledText() { return g_readLineCancelledText; }
+std::string readLineLastPrompt() { return g_readLineLastPrompt; }
 
 static void installResizeHandlerOnce() {
 #ifndef _WIN32
@@ -175,7 +180,9 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                                      const std::string& rightPromptInit,
                                      const std::function<std::pair<std::string, std::string>()>& rebuildPrompt) {
     g_readLineCancelled = false;
+    g_readLineCancelledByCtrlC = false;
     g_readLineCancelledText.clear();
+    g_readLineLastPrompt = prompt;
     RawMode raw;
     struct BracketedPasteGuard {
         bool active = false;
@@ -685,7 +692,13 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
     };
 
     auto doClearScreen = [&]() {
-        std::cout << "\x1b[H\x1b[2J" << promptLead << std::flush;
+        scrollback::clearRing();
+        std::cout << "\x1b[r\x1b[2J\x1b[1;1H" << std::flush;
+        if (onIdleTick) {
+            chromeRequestForceReseed();
+            onIdleTick();
+        }
+        if (!promptLead.empty()) std::cout << promptLead << std::flush;
         lastRows = 1;
         lastCurRow = 0;
         lastHadGhost = false;
@@ -1007,6 +1020,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 }
                 promptLead = std::move(newLead);
                 promptTail = std::move(newTail);
+                g_readLineLastPrompt = newP;
                 rightPrompt = std::move(newRP);
                 plen = dispWidth(promptTail);
                 rplen = dispWidth(rightPrompt);
@@ -1056,6 +1070,7 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                 scrollback::clearSelection(buildLivePromptRows());
             }
             g_readLineCancelled = true;
+            g_readLineCancelledByCtrlC = true;
             g_readLineCancelledText = buf;
             snapLiveIfScrolled();
             // Ctrl-C at the prompt: leave the typed text on screen, show "^C",
@@ -1730,47 +1745,425 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
             if (changed) {
                 redraw();
             } else if (candidates.size() > 1) {
-                // Guard against dumping a wall of completions: past a threshold
-                // the first Tab just asks; a second consecutive Tab lists them.
-                const char* thrEnv = getenv("ARK_TAB_LIST_THRESHOLD");
-                size_t threshold = 15;
-                if (thrEnv) { int t = atoi(thrEnv); if (t > 0) threshold = (size_t)t; }
-                if (candidates.size() > threshold && !tabListArmed) {
-                    tabListArmed = true;
-                    // Inline hint after the buffer (drawn like the dim ghost), so
-                    // typing anything wipes it and restores the full prompt.
-                    tabHint = "  " + std::to_string(candidates.size()) +
-                              " completions -- Tab again to list";
-                    redraw();
-                    continue;
-                }
-                tabListArmed = false;
-                tabHint.clear();
-                if (lastHadGhost) redraw(/*suppressGhost=*/true);
-                gotoEndOfInput();
-                std::cout << "\x1b[K\n";
-                if (!descMap.empty()) {
-                    size_t maxW = 0;
-                    for (const auto& cand : candidates) maxW = std::max(maxW, cand.size());
-                    for (const auto& cand : candidates) {
-                        std::cout << "  \x1b[38;2;122;162;247m" << cand << "\x1b[0m";
-                        auto dit = descMap.find(cand);
-                        if (dit != descMap.end() && !dit->second.empty()) {
-                            std::cout << std::string(maxW - cand.size() + 3, ' ')
-                                      << "\x1b[38;2;86;95;137m" << dit->second << "\x1b[0m";
+                const char* menuOff = getenv("ARK_TAB_MENU");
+                bool useMenu = !(menuOff && std::string(menuOff) == "0") &&
+                               isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+                if (!useMenu) {
+                    const char* thrEnv = getenv("ARK_TAB_LIST_THRESHOLD");
+                    size_t threshold = 15;
+                    if (thrEnv) { int t = atoi(thrEnv); if (t > 0) threshold = (size_t)t; }
+                    if (candidates.size() > threshold && !tabListArmed) {
+                        tabListArmed = true;
+                        tabHint = "  " + std::to_string(candidates.size()) +
+                                  " completions -- Tab again to list";
+                        redraw();
+                        continue;
+                    }
+                    tabListArmed = false;
+                    tabHint.clear();
+                    if (lastHadGhost) redraw(/*suppressGhost=*/true);
+                    gotoEndOfInput();
+                    std::cout << "\x1b[K\n";
+                    if (!descMap.empty()) {
+                        size_t maxW = 0;
+                        for (const auto& cand : candidates) maxW = std::max(maxW, cand.size());
+                        for (const auto& cand : candidates) {
+                            std::cout << "  \x1b[38;2;122;162;247m" << cand << "\x1b[0m";
+                            auto dit = descMap.find(cand);
+                            if (dit != descMap.end() && !dit->second.empty()) {
+                                std::cout << std::string(maxW - cand.size() + 3, ' ')
+                                          << "\x1b[38;2;86;95;137m" << dit->second << "\x1b[0m";
+                            }
+                            std::cout << "\n";
+                        }
+                    } else {
+                        for (size_t i = 0; i < candidates.size(); i++) {
+                            std::cout << candidates[i];
+                            if (i + 1 < candidates.size()) std::cout << "  ";
                         }
                         std::cout << "\n";
                     }
-                } else {
-                    for (size_t i = 0; i < candidates.size(); i++) {
-                        std::cout << candidates[i];
-                        if (i + 1 < candidates.size()) std::cout << "  ";
-                    }
-                    std::cout << "\n";
+                    redrawFullPrompt();
+                    continue;
                 }
-                lastRows = 1;
-                lastCurRow = 0;
-                lastHadGhost = false;
+
+                // ── Interactive inline Tab-completion menu (ABI v1.5 customizable) ──
+                tabListArmed = false;
+                tabHint.clear();
+                std::vector<arkplugins::CompletionMenuEntry> allEntries;
+                allEntries.reserve(candidates.size());
+                bool hasDescs = !descMap.empty();
+                for (const auto& cand : candidates) {
+                    arkplugins::CompletionMenuEntry e;
+                    e.text = cand;
+                    if (auto dit = descMap.find(cand); dit != descMap.end()) e.desc = dit->second;
+                    e.isDir = asPath && isDirectory(cand);
+                    e.isExec = cmdPos && !e.isDir;
+                    allEntries.push_back(std::move(e));
+                }
+
+                std::string menuFilter;
+                std::vector<arkplugins::CompletionMenuEntry> curItems = allEntries;
+                int sel = 0;
+                int scrollRow = 0;
+                int drawnLines = 0;
+                int curGridCols = 1;
+                int curVisRows = 6;
+
+                auto computeLayout = [&](int& tRows, int& tCols, int& maxMenuLines, int& visRows, int& gridCols) {
+                    tRows = 24; tCols = 80;
+                    platform::terminalSize(tRows, tCols);
+                    maxMenuLines = std::max(5, std::min(12, tRows - 6));
+                    visRows = std::max(2, maxMenuLines - 2);
+                    if (hasDescs) {
+                        gridCols = 1;
+                    } else {
+                        int maxItemW = 10;
+                        for (const auto& it : curItems) {
+                            int w = dispWidth(it.text) + (it.isDir ? 1 : 0);
+                            if (w > maxItemW) maxItemW = w;
+                        }
+                        maxItemW = std::min(maxItemW, 34);
+                        int innerW = std::max(20, std::min(tCols - 2, 116) - 4);
+                        gridCols = std::max(1, std::min(5, innerW / (maxItemW + 5)));
+                    }
+                    curGridCols = gridCols;
+                    curVisRows = visRows;
+                };
+
+                auto clampScroll = [&]() {
+                    int n = (int)curItems.size();
+                    if (n == 0) { sel = 0; scrollRow = 0; return; }
+                    if (sel < 0) sel = 0;
+                    if (sel >= n) sel = n - 1;
+                    int selRow = sel / std::max(1, curGridCols);
+                    if (selRow < scrollRow) scrollRow = selRow;
+                    if (selRow >= scrollRow + curVisRows) scrollRow = selRow - curVisRows + 1;
+                    int totalRows = (n + std::max(1, curGridCols) - 1) / std::max(1, curGridCols);
+                    int maxScroll = std::max(0, totalRows - curVisRows);
+                    if (scrollRow > maxScroll) scrollRow = maxScroll;
+                    if (scrollRow < 0) scrollRow = 0;
+                };
+
+                auto refilterMenu = [&]() {
+                    curItems.clear();
+                    if (menuFilter.empty()) {
+                        curItems = allEntries;
+                    } else {
+                        std::string lowQ = menuFilter;
+                        for (char& ch : lowQ) ch = (char)std::tolower((unsigned char)ch);
+                        std::vector<arkplugins::CompletionMenuEntry> pfxHits, subHits;
+                        for (const auto& it : allEntries) {
+                            std::string lowT = it.text;
+                            for (char& ch : lowT) ch = (char)std::tolower((unsigned char)ch);
+                            std::string lowD = it.desc;
+                            for (char& ch : lowD) ch = (char)std::tolower((unsigned char)ch);
+                            if (lowT.rfind(lowQ, 0) == 0) pfxHits.push_back(it);
+                            else if (lowT.find(lowQ) != std::string::npos || lowD.find(lowQ) != std::string::npos)
+                                subHits.push_back(it);
+                        }
+                        curItems.reserve(pfxHits.size() + subHits.size());
+                        for (auto& x : pfxHits) curItems.push_back(std::move(x));
+                        for (auto& x : subHits) curItems.push_back(std::move(x));
+                    }
+                    sel = 0;
+                    scrollRow = 0;
+                };
+
+                auto repeatStrM = [](const char* s, int n) {
+                    std::string r;
+                    if (n > 0) { r.reserve((size_t)n * std::strlen(s)); for (int i = 0; i < n; i++) r += s; }
+                    return r;
+                };
+
+                auto truncDisp = [&](const std::string& s, int maxW) -> std::string {
+                    if (maxW <= 0) return "";
+                    if (dispWidth(s) <= maxW) return s;
+                    std::string out;
+                    int w = 0;
+                    for (size_t i = 0; i < s.size(); ) {
+                        size_t nx = utf8Next(s, i);
+                        std::string ch = s.substr(i, nx - i);
+                        int cw = std::max(1, dispWidth(ch));
+                        if (w + cw > maxW - 1) break;
+                        out += ch; w += cw; i = nx;
+                    }
+                    if (maxW >= 1) out += "\xe2\x80\xa6";
+                    return out;
+                };
+
+                auto eraseMenu = [&]() {
+                    if (drawnLines > 0) {
+                        std::cout << "\x1b[" << drawnLines << "A\r\x1b[J";
+                        drawnLines = 0;
+                    }
+                    std::cout << "\x1b[1A\x1b[?25h" << std::flush;
+                };
+
+                if (lastHadGhost) redraw(/*suppressGhost=*/true);
+                gotoEndOfInput();
+                std::cout << "\r\n\x1b[?25l" << std::flush;
+
+                auto drawMenu = [&]() {
+                    int tRows = 24, tCols = 80, maxMenuLines = 10, visRows = 8, gridCols = 1;
+                    computeLayout(tRows, tCols, maxMenuLines, visRows, gridCols);
+                    clampScroll();
+
+                    std::string frame = "\x1b[?2026h";
+                    if (drawnLines > 0) frame += "\x1b[" + std::to_string(drawnLines) + "A\r\x1b[J";
+
+                    int renderedLines = 0;
+                    std::string pluginBody;
+                    if (arkplugins::hasCompletionMenuRenderer()) {
+                        pluginBody = arkplugins::renderCompletionMenu(
+                            tCols, tRows, maxMenuLines, curItems, sel, scrollRow,
+                            menuFilter, lookup, cmdPos, hasDescs, gridCols, renderedLines);
+                    }
+                    if (!pluginBody.empty() && renderedLines > 0) {
+                        // Normalize bare '\n' to '\r\n' for raw-mode terminal output
+                        std::string norm;
+                        norm.reserve(pluginBody.size() + 32);
+                        for (size_t k = 0; k < pluginBody.size(); k++) {
+                            if (pluginBody[k] == '\n' && (k == 0 || pluginBody[k - 1] != '\r')) norm += "\r\n";
+                            else norm += pluginBody[k];
+                        }
+                        if (norm.size() < 2 || norm.substr(norm.size() - 2) != "\r\n") norm += "\r\n";
+                        frame += norm;
+                        drawnLines = renderedLines;
+                    } else {
+                        // Built-in rounded TokyoNight interactive completion menu
+                        int boxW = std::max(36, std::min(tCols - 2, 116));
+                        int innerW = boxW - 4;
+                        int totalRows = curItems.empty() ? 1 : ((int)curItems.size() + gridCols - 1) / gridCols;
+                        int showRows = std::min(visRows, std::max(1, totalRows));
+
+                        static constexpr const char* kDim   = "\x1b[38;2;86;95;137m";
+                        static constexpr const char* kCyan  = "\x1b[1;38;2;125;207;255m";
+                        static constexpr const char* kBlue  = "\x1b[38;2;122;162;247m";
+                        static constexpr const char* kGreen = "\x1b[38;2;158;206;106m";
+                        static constexpr const char* kYel   = "\x1b[38;2;224;175;104m";
+                        static constexpr const char* kText  = "\x1b[38;2;192;202;245m";
+                        static constexpr const char* kBgSel = "\x1b[48;2;36;40;59m\x1b[1;38;2;255;255;255m";
+                        static constexpr const char* kR     = "\x1b[0m";
+
+                        std::string title = "Completions";
+                        if (!curItems.empty()) {
+                            title += " (" + std::to_string(sel + 1) + "/" + std::to_string(curItems.size()) + ")";
+                        } else {
+                            title += " (0)";
+                        }
+                        if (!menuFilter.empty()) title += " · filter: " + menuFilter;
+                        title = truncDisp(title, std::max(10, innerW - 2));
+                        int hdrDash = std::max(1, boxW - 5 - dispWidth(title));
+                        frame += std::string(kDim) + "╭─ " + kCyan + title + kR + kDim + " "
+                               + repeatStrM("─", hdrDash) + "╮" + kR + "\r\n";
+
+                        if (curItems.empty()) {
+                            std::string msg = "No matches for '" + menuFilter + "' (Backspace to widen)";
+                            msg = truncDisp(msg, innerW);
+                            int pad = std::max(0, innerW - dispWidth(msg));
+                            frame += std::string(kDim) + "│ " + msg + std::string((size_t)pad, ' ') + " │" + kR + "\r\n";
+                        } else if (hasDescs || gridCols <= 1) {
+                            int maxNameW = 8;
+                            for (const auto& it : curItems) {
+                                int w = dispWidth(it.text) + (it.isDir ? 1 : 0);
+                                if (w > maxNameW) maxNameW = w;
+                            }
+                            int nameColW = std::min(maxNameW + 2, std::max(14, innerW / 2));
+                            int descColW = std::max(0, innerW - nameColW - 4);
+                            for (int r = 0; r < showRows; r++) {
+                                int idx = scrollRow + r;
+                                if (idx < (int)curItems.size()) {
+                                    const auto& it = curItems[(size_t)idx];
+                                    bool isSel = (idx == sel);
+                                    std::string nm = it.text + (it.isDir ? "/" : "");
+                                    nm = truncDisp(nm, nameColW);
+                                    int nmPad = std::max(0, nameColW - dispWidth(nm));
+                                    std::string ds = (descColW > 2) ? truncDisp(it.desc, descColW) : "";
+                                    int dsPad = std::max(0, descColW - dispWidth(ds));
+                                    const char* itemCol = it.isDir ? kBlue
+                                                        : (!it.text.empty() && it.text[0] == '-') ? kYel
+                                                        : it.isExec ? kGreen : kText;
+                                    frame += std::string(kDim) + "│ " + kR;
+                                    if (isSel) {
+                                        frame += std::string(kBgSel) + "▶ " + nm + std::string((size_t)nmPad, ' ');
+                                        if (descColW > 0) frame += "  " + ds + std::string((size_t)dsPad, ' ');
+                                        frame += kR;
+                                    } else {
+                                        frame += std::string("  ") + itemCol + nm + kR + std::string((size_t)nmPad, ' ');
+                                        if (descColW > 0) frame += std::string("  ") + kDim + ds + kR + std::string((size_t)dsPad, ' ');
+                                    }
+                                    frame += std::string(" ") + kDim + "│" + kR + "\r\n";
+                                }
+                            }
+                        } else {
+                            int cellW = std::max(10, innerW / gridCols);
+                            for (int r = 0; r < showRows; r++) {
+                                int rowIdx = scrollRow + r;
+                                frame += std::string(kDim) + "│ " + kR;
+                                int usedW = 0;
+                                for (int cc = 0; cc < gridCols; cc++) {
+                                    int idx = rowIdx * gridCols + cc;
+                                    if (idx < (int)curItems.size()) {
+                                        const auto& it = curItems[(size_t)idx];
+                                        bool isSel = (idx == sel);
+                                        std::string nm = it.text + (it.isDir ? "/" : "");
+                                        nm = truncDisp(nm, std::max(4, cellW - 3));
+                                        int pad = std::max(0, cellW - 2 - dispWidth(nm));
+                                        const char* itemCol = it.isDir ? kBlue
+                                                            : (!it.text.empty() && it.text[0] == '-') ? kYel
+                                                            : it.isExec ? kGreen : kText;
+                                        if (isSel) {
+                                            frame += std::string(kBgSel) + "▶ " + nm + std::string((size_t)pad, ' ') + kR;
+                                        } else {
+                                            frame += std::string("  ") + itemCol + nm + kR + std::string((size_t)pad, ' ');
+                                        }
+                                        usedW += cellW;
+                                    } else {
+                                        frame += std::string((size_t)cellW, ' ');
+                                        usedW += cellW;
+                                    }
+                                }
+                                if (usedW < innerW) frame += std::string((size_t)(innerW - usedW), ' ');
+                                frame += std::string(" ") + kDim + "│" + kR + "\r\n";
+                            }
+                        }
+
+                        std::string ftr = "Tab/↑↓ move · type filter · Enter accept · Esc close";
+                        if (dispWidth(ftr) > innerW - 2) ftr = "Tab/↑↓ · Enter · Esc";
+                        int ftrDash = std::max(1, boxW - 5 - dispWidth(ftr));
+                        frame += std::string(kDim) + "╰─ " + ftr + " " + repeatStrM("─", ftrDash) + "╯" + kR + "\r\n";
+                        drawnLines = showRows + 2;
+                    }
+                    frame += "\x1b[?2026l";
+                    std::cout << frame << std::flush;
+                };
+
+                drawMenu();
+
+                bool acceptedMenu = false;
+                std::string chosenItem;
+                bool chosenIsDir = false;
+
+                for (;;) {
+                    char mc;
+                    ssize_t mn = (ssize_t)arkinput::readByte(mc, /*retryEINTR=*/true);
+                    if (mn < 0 && errno == EINTR) continue;
+                    if (mn <= 0) break;
+
+                    if (mc == 3 || mc == 7) break; // Ctrl-C / Ctrl-G: cancel
+                    if (mc == '\r' || mc == '\n') {
+                        if (!curItems.empty()) {
+                            chosenItem = curItems[(size_t)sel].text;
+                            chosenIsDir = curItems[(size_t)sel].isDir;
+                            acceptedMenu = true;
+                        }
+                        break;
+                    }
+                    if (mc == '\t' || mc == 14) { // Tab / Ctrl-N: next
+                        if (!curItems.empty()) sel = (sel + 1) % (int)curItems.size();
+                        drawMenu();
+                        continue;
+                    }
+                    if (mc == 16) { // Ctrl-P: previous
+                        if (!curItems.empty()) sel = (sel + (int)curItems.size() - 1) % (int)curItems.size();
+                        drawMenu();
+                        continue;
+                    }
+                    if (mc == ' ' && menuFilter.empty() && !curItems.empty()) {
+                        chosenItem = curItems[(size_t)sel].text;
+                        chosenIsDir = curItems[(size_t)sel].isDir;
+                        acceptedMenu = true;
+                        break;
+                    }
+                    if (mc == 127 || mc == 8) { // Backspace
+                        if (menuFilter.empty()) break;
+                        size_t pr = utf8Prev(menuFilter, menuFilter.size());
+                        menuFilter.erase(pr);
+                        refilterMenu();
+                        drawMenu();
+                        continue;
+                    }
+                    if (mc == '\x1b') {
+                        if (!byteAvailableSoon(35)) break; // standalone Esc: cancel
+                        char f1 = 0;
+                        if (readByte(f1) <= 0) break;
+                        if (f1 == '[' || f1 == 'O') {
+                            std::string mp;
+                            char mf = 0;
+                            if (f1 == 'O') {
+                                if (readByte(mf) <= 0) continue;
+                            } else {
+                                while (readByte(mf) > 0) {
+                                    if (mf >= 0x40 && mf <= 0x7E) break;
+                                    mp += mf;
+                                }
+                            }
+                            int n = (int)curItems.size();
+                            if (n > 0) {
+                                if (mf == 'Z') { // Shift-Tab
+                                    sel = (sel + n - 1) % n;
+                                } else if (mf == 'B') { // Down
+                                    sel = (sel + curGridCols < n) ? (sel + curGridCols) : (sel % std::max(1, curGridCols));
+                                } else if (mf == 'A') { // Up
+                                    if (sel >= curGridCols) sel -= curGridCols;
+                                    else {
+                                        int col = sel % std::max(1, curGridCols);
+                                        int lastRow = (n - 1) / std::max(1, curGridCols);
+                                        int candIdx = lastRow * curGridCols + col;
+                                        sel = (candIdx < n) ? candIdx : (n - 1);
+                                    }
+                                } else if (mf == 'C') { // Right
+                                    if (curGridCols > 1) sel = (sel + 1) % n;
+                                    else {
+                                        chosenItem = curItems[(size_t)sel].text;
+                                        chosenIsDir = curItems[(size_t)sel].isDir;
+                                        acceptedMenu = true;
+                                        break;
+                                    }
+                                } else if (mf == 'D') { // Left
+                                    if (curGridCols > 1) sel = (sel + n - 1) % n;
+                                } else if (mf == '~' && mp == "5") { // PgUp
+                                    sel = std::max(0, sel - curVisRows * std::max(1, curGridCols));
+                                } else if (mf == '~' && mp == "6") { // PgDn
+                                    sel = std::min(n - 1, sel + curVisRows * std::max(1, curGridCols));
+                                }
+                                drawMenu();
+                            }
+                        }
+                        continue;
+                    }
+                    if ((unsigned char)mc >= 32) {
+                        menuFilter += mc;
+                        refilterMenu();
+                        drawMenu();
+                        continue;
+                    }
+                }
+
+                eraseMenu();
+                if (acceptedMenu && !chosenItem.empty()) {
+                    std::string ins = !asPath ? chosenItem
+                                      : openQ ? quoteCompletionAs(chosenItem, openQ)
+                                              : quoteCompletion(chosenItem);
+                    buf.replace(wordStart, word.size(), ins);
+                    size_t afterIns = wordStart + ins.size();
+                    bool quoted = ins.size() >= 2 && (ins.back() == '\'' || ins.back() == '"');
+                    if (quoted && afterIns < buf.size() && buf[afterIns] == ins.back())
+                        buf.erase(afterIns, 1);
+                    cursor = afterIns;
+                    if (!chosenItem.empty() && chosenItem.back() != '/' && chosenItem.back() != '\\') {
+                        char sep = chosenIsDir
+                                       ? (chosenItem.find('\\') != std::string::npos ? '\\' : '/')
+                                       : ' ';
+                        size_t at = cursor;
+                        if ((sep == '/' || sep == '\\') && at > 0 && (buf[at - 1] == '\'' || buf[at - 1] == '"')) at--;
+                        if (at >= buf.size() || buf[at] != sep) {
+                            buf.insert(at, 1, sep);
+                            cursor++;
+                        }
+                    }
+                }
                 redraw();
             }
             continue;
@@ -1786,8 +2179,10 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
                         continue;
                     }
                 }
-                // Standalone Escape: cancel the line cleanly.
+                // Standalone Escape: cancel the line cleanly (no ^C printed).
                 g_readLineCancelled = true;
+                g_readLineCancelledByCtrlC = false;
+                g_readLineCancelledText = buf;
                 if (lastHadGhost) redraw(/*suppressGhost=*/true);
                 gotoEndOfInput();
                 std::cout << "\x1b[K\n" << std::flush;

@@ -188,3 +188,11 @@ bool chromeConsumeResizeRepaint();
 // in-place (preserving visible output without a full screen clear) so readLine()
 // can redraw the active prompt/buffer for the new width without jumping to row 2.
 bool chromeConsumeResizeInPlace();
+
+// Request that the next reassertChrome() unconditionally park the cursor at
+// chromeHomeRow() (ForceReseed) instead of relying on DECSC/DECRC or DSR.
+// Used by `clear` / `cls` / Ctrl-L so the prompt always returns to the top
+// of the viewport on macOS, Linux, and Windows ConPTY/Sodium.
+void chromeRequestForceReseed();
+bool chromeConsumeForceReseed();
+int chromeHomeRowPublic();

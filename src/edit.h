@@ -56,4 +56,6 @@ std::optional<std::string> readLine(const std::string& prompt, History& history,
 // (as opposed to submitting an empty line with Enter). Used by the REPL loop to
 // abort multi-line continuations cleanly.
 bool readLineWasCancelled();
+bool readLineCancelledByCtrlC();
 std::string readLineCancelledText();
+std::string readLineLastPrompt();

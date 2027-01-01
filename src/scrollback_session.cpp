@@ -70,6 +70,7 @@ struct MouseSel {
     std::chrono::steady_clock::time_point lastClickTime{};
     int lastClickRow = -1, lastClickCol = -1;
     int clickCount = 0;
+    int liveAnchorCurRow = 0; // true terminal cursor row captured via DSR at live mouse-down
 };
 MouseSel g_sel;
 
@@ -321,6 +322,27 @@ std::vector<std::string> snapshotBandRows(const std::vector<std::string>& livePr
     int reserve = std::max(1, g_promptLines);
     int maxContent = g_height > reserve ? g_height - reserve : 1;
     int phys = g_ring->physicalRows();
+    if (g_sel.liveAnchorCurRow >= g_top && g_sel.liveAnchorCurRow <= g_bottom) {
+        int pLines = (int)livePromptRows.size();
+        int promptTop = std::max(g_top, g_sel.liveAnchorCurRow - std::max(0, pLines - 1));
+        int aboveSlots = promptTop - g_top;
+        int take = std::min(phys, aboveSlots);
+        if (take > 0) {
+            g_ring->setViewport(g_cols, take);
+            auto tail = g_ring->visibleRows();
+            g_ring->setViewport(g_cols, g_height);
+            int dstBase = aboveSlots - take;
+            for (int i = 0; i < take && i < (int)tail.size() && dstBase + i < g_height; i++) {
+                band[(size_t)(dstBase + i)] = tail[(size_t)i];
+            }
+        }
+        int pBase = promptTop - g_top;
+        for (size_t k = 0; k < livePromptRows.size() && pBase + (int)k < g_height; k++) {
+            band[(size_t)(pBase + (int)k)] = livePromptRows[k];
+        }
+        outSelectableBottom = g_bottom;
+        return band;
+    }
     int contentRows = std::min(phys, maxContent);
     if (contentRows > 0) {
         g_ring->setViewport(g_cols, contentRows);
@@ -606,23 +628,17 @@ void recolorLine(long seq, const std::string& text, int execRow, int execCol, bo
 
     // Find the failed line's TRUE current screen row. Two cases:
     int screenRow;
-    if (firstRow < phys - 1) {
-        // (a) OUTPUT FOLLOWED this line INTO THE RING -- a captured external
-        // command, or an ark-printed error like command-not-found (std::cerr is
-        // teed into the ring). execRow (the cursor's real post-command row, from
-        // DSR) maps to the ring's live BOTTOM, and the failed line sits a fixed
-        // number of physical rows above it:
+    if (!g_liveUncaptured || firstRow < phys - 1) {
+        // (a) Everything up to this point is captured in the ring (including a
+        // silent failure like `false` where `firstRow == phys - 1` and 0 lines
+        // followed!), OR output followed this line into the ring. execRow (the
+        // cursor's real post-command row, from DSR) maps to the ring's live
+        // BOTTOM, so:
         //     screenRow = execRow - physicalRows() + firstRowOfSeq
         // The right-hand terms are absolute ring indices, so lines scrolled off
         // the top cancel -- correct at ANY scroll position, including the bottom.
         if (!execRowOk) return;
         screenRow = execRow - phys + firstRow;
-        // execRow anchors on the cursor being one row BELOW the last output (the
-        // normal case: output ended with a newline). When the command's last byte
-        // was NOT a newline (e.g. `std::cerr << "Error"` with no '\n'), the cursor
-        // sits ON the last output row instead -- one higher -- so the ring is one
-        // shorter relative to the cursor and screenRow must shift down by one.
-        // execCol > 1 means the cursor is mid-line => no trailing newline.
         if (execCol > 1) screenRow += 1;
     } else {
         // (b) This line is the ring's LAST line -- the command's output went
@@ -658,6 +674,8 @@ void recolorLine(long seq, const std::string& text, int execRow, int execCol, bo
 // keeps scrolling after the fingers stop.
 bool scrollByNoPaint(int delta) {
     if (!enabled() || !g_ring) return false;
+    // Never overwrite uncaptured live output on screen with a stale ring snapshot!
+    if (g_liveUncaptured && g_ring->atLive()) return false;
     // Inert only when EVERYTHING fits in the live tail (which reserves the bottom
     // row for the prompt, so it shows g_height-1 ring rows). As soon as content
     // exceeds that -- even by one line, e.g. a couple of short commands -- the
@@ -816,10 +834,23 @@ bool handleMouse(int btn, int col, int row, bool release,
             g_sel.anchorCol = c;
             g_sel.curRow = r;
             g_sel.curCol = c;
+            if (g_ring->atLive()) {
+                int qr = 0, qc = 0;
+                g_sel.liveAnchorCurRow = queryCursorPos(qr, qc) ? qr : 0;
+            } else {
+                g_sel.liveAnchorCurRow = 0;
+            }
             return true;
         }
 
         // Double-click = word, triple-click = full row
+        if (g_ring->atLive()) {
+            if (g_sel.liveAnchorCurRow == 0) {
+                int qr = 0, qc = 0;
+                g_sel.liveAnchorCurRow = queryCursorPos(qr, qc) ? qr : 0;
+            }
+            if (g_sel.liveAnchorCurRow == 0) return true;
+        }
         int dummyBot = selBot;
         auto band = snapshotBandRows(livePromptRows, dummyBot);
         int idx = r - g_top;
@@ -859,6 +890,7 @@ bool handleMouse(int btn, int col, int row, bool release,
 
     // Left drag
     if (!release && isMotion && baseBtn == 0 && g_sel.dragging) {
+        if (g_ring->atLive() && g_sel.liveAnchorCurRow == 0) return true;
         if (row < g_top && scrollByNoPaint(+1)) {
             paintCurrent();
             g_sel.paintedTop = 0; g_sel.paintedBot = 0;
@@ -1266,6 +1298,7 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
         g_ring->push(scrollback::LogicalLine{tail});
         if (sawCtrlC || status == 130) (void)!write(STDOUT_FILENO, "\r\n", 2);
     }
+    if (!alt) g_liveUncaptured = false;
     tcsetattr(STDIN_FILENO, TCSANOW, &orig);
     // The child no longer owns the terminal; ark may reassert its own mouse again
     // (the next prompt's init() does so).
@@ -1303,8 +1336,12 @@ int relay(pid_t pid, int master, JobTable& jobs, int jobId, const std::string& c
 // \x1b[row d) NEVER jumps onto Ark's pinned Row 1 (top bar) or Row N (bottom bar),
 // AND so VtModel sees genuine \r\n line breaks for every line in scrollback.
 static std::string normalizeWinConptyStream(const char* data, size_t len, bool inAlt,
-                                            int& conptyRow, int maxRows, bool& sawFirstText) {
-    std::string raw(data, len);
+                                            int& conptyRow, int& conptyCol, bool& pendingWrap,
+                                            int maxRows, int cols,
+                                            bool& sawFirstText, std::string& carry) {
+    std::string raw;
+    if (!carry.empty()) { raw.swap(carry); }
+    raw.append(data, len);
     auto eraseAll = [&](const char* seq) {
         size_t slen = std::strlen(seq);
         size_t pos = 0;
@@ -1316,13 +1353,21 @@ static std::string normalizeWinConptyStream(const char* data, size_t len, bool i
     eraseAll("\x1b[?1004l");
     if (inAlt) return raw;
 
+    if (cols < 1) cols = 80;
     std::string out;
     out.reserve(raw.size() + 64);
     for (size_t i = 0; i < raw.size(); ) {
-        if (raw[i] == '\x1b' && i + 1 < raw.size() && raw[i + 1] == '[') {
-            size_t j = i + 2;
-            while (j < raw.size() && ((unsigned char)raw[j] < 0x40 || (unsigned char)raw[j] > 0x7E)) j++;
-            if (j < raw.size()) {
+        if (raw[i] == '\x1b') {
+            if (i + 1 >= raw.size()) { carry.assign(raw, i, raw.size() - i); break; }
+            char nx = raw[i + 1];
+            if (nx == '[') {
+                size_t j = i + 2;
+                while (j < raw.size() && ((unsigned char)raw[j] < 0x40 || (unsigned char)raw[j] > 0x7E)) j++;
+                if (j >= raw.size()) {
+                    // Partial CSI split across ReadFile chunks: hold for next chunk.
+                    carry.assign(raw, i, raw.size() - i);
+                    break;
+                }
                 char fin = raw[j];
                 std::string params = raw.substr(i + 2, j - (i + 2));
                 if (fin == 'J' && (params == "2" || params == "3")) {
@@ -1344,6 +1389,8 @@ static std::string normalizeWinConptyStream(const char* data, size_t len, bool i
                     if (!sawFirstText && row == 1) {
                         // ConPTY initial startup home ESC[H / ESC[1;1H -> stay at prompt line
                         conptyRow = 1;
+                        conptyCol = col;
+                        pendingWrap = false;
                         if (col > 1) out += "\x1b[" + std::to_string(col) + "G";
                         else out += '\r';
                     } else if (row > conptyRow) {
@@ -1351,18 +1398,35 @@ static std::string normalizeWinConptyStream(const char* data, size_t len, bool i
                         for (int k = 0; k < nlCount; k++) out += "\r\n";
                         if (col > 1) out += "\x1b[" + std::to_string(col) + "G";
                         conptyRow = row;
+                        conptyCol = col;
+                        pendingWrap = false;
                     } else if (row == conptyRow) {
                         if (col > 1) out += "\x1b[" + std::to_string(col) + "G";
                         else out += '\r';
+                        conptyCol = col;
+                        pendingWrap = false;
                     } else {
-                        // Upward jump inside ConPTY (e.g. progress rewrite): keep inside band
                         int up = conptyRow - row;
                         if (up <= 4) {
+                            // Local progress-bar rewrite (e.g. cargo/npm status line)
                             out += "\x1b[" + std::to_string(up) + "A";
                             conptyRow = row;
+                            conptyCol = col;
+                            pendingWrap = false;
+                            if (col > 1) out += "\x1b[" + std::to_string(col) + "G";
+                            else out += '\r';
+                        } else {
+                            // ConPTY resynced back toward top of its virtual viewport during
+                            // long scrolling output (e.g. cargo compiling hundreds of crates).
+                            // Flush the current logical line with \r\n AND update conptyRow
+                            // so subsequent rows emit \r\n and feed VtModel instead of
+                            // collapsing every line onto a single overwritten row!
+                            if (sawFirstText) out += "\r\n";
+                            conptyRow = row;
+                            conptyCol = col;
+                            pendingWrap = false;
+                            if (col > 1) out += "\x1b[" + std::to_string(col) + "G";
                         }
-                        if (col > 1) out += "\x1b[" + std::to_string(col) + "G";
-                        else out += '\r';
                     }
                     i = j + 1;
                     continue;
@@ -1373,25 +1437,86 @@ static std::string normalizeWinConptyStream(const char* data, size_t len, bool i
                         int nlCount = std::min(row - conptyRow, std::max(1, maxRows));
                         for (int k = 0; k < nlCount; k++) out += "\r\n";
                         conptyRow = row;
-                    } else if (row < conptyRow && conptyRow - row <= 4) {
-                        out += "\x1b[" + std::to_string(conptyRow - row) + "A";
+                    } else if (row < conptyRow) {
+                        int up = conptyRow - row;
+                        if (up <= 4) {
+                            out += "\x1b[" + std::to_string(up) + "A";
+                        } else if (sawFirstText) {
+                            out += "\r\n";
+                        }
                         conptyRow = row;
                     }
                     i = j + 1;
                     continue;
                 }
+                if (fin == 'S') {
+                    int cnt = params.empty() ? 1 : std::max(1, std::min(maxRows, std::atoi(params.c_str())));
+                    for (int k = 0; k < cnt; k++) out += "\r\n";
+                    conptyCol = 1;
+                    i = j + 1;
+                    continue;
+                }
+                if (fin == 'C') {
+                    int step = params.empty() ? 1 : std::max(1, std::atoi(params.c_str()));
+                    conptyCol = std::min(cols, conptyCol + step);
+                    pendingWrap = false;
+                } else if (fin == 'D') {
+                    int step = params.empty() ? 1 : std::max(1, std::atoi(params.c_str()));
+                    conptyCol = std::max(1, conptyCol - step);
+                    pendingWrap = false;
+                } else if (fin == 'G') {
+                    int cpos = params.empty() ? 1 : std::max(1, std::atoi(params.c_str()));
+                    conptyCol = std::min(cols, cpos);
+                    pendingWrap = false;
+                }
                 out.append(raw, i, j - i + 1);
                 i = j + 1;
                 continue;
             }
+            if (nx == ']' || nx == 'P' || nx == 'X' || nx == '^' || nx == '_') {
+                size_t j = i + 2;
+                bool closed = false;
+                while (j < raw.size()) {
+                    if (raw[j] == '\x07') { j++; closed = true; break; }
+                    if (raw[j] == '\x1b' && j + 1 < raw.size() && raw[j + 1] == '\\') { j += 2; closed = true; break; }
+                    j++;
+                }
+                if (!closed) {
+                    if (raw.size() - i < 4096) { carry.assign(raw, i, raw.size() - i); break; }
+                }
+                out.append(raw, i, j - i);
+                i = j;
+                continue;
+            }
+            out.append(raw, i, 2);
+            i += 2;
+            continue;
         }
-        char ch = raw[i++];
+        unsigned char ch = (unsigned char)raw[i++];
         if (ch == '\n') {
             if (conptyRow < maxRows) conptyRow++;
-        } else if ((unsigned char)ch >= 0x20) {
+            conptyCol = 1;
+            pendingWrap = false;
+        } else if (ch == '\r') {
+            conptyCol = 1;
+            pendingWrap = false;
+        } else if (ch == '\b') {
+            if (conptyCol > 1) conptyCol--;
+            pendingWrap = false;
+        } else if (ch >= 0x20 && !(ch >= 0x80 && ch <= 0xBF)) {
             sawFirstText = true;
+            if (pendingWrap) {
+                conptyCol = 1;
+                if (conptyRow < maxRows) conptyRow++;
+                pendingWrap = false;
+            }
+            if (conptyCol >= cols) {
+                pendingWrap = true;
+            } else {
+                conptyCol++;
+            }
         }
-        out += ch;
+        out += (char)ch;
     }
     return out;
 }
@@ -1426,7 +1551,10 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
     auto firstCtrlCTime = std::chrono::steady_clock::now();
     bool killedByCtrlC = false;
     int conptyRow = 1;
+    int conptyCol = 1;
+    bool pendingWrap = false;
     bool sawFirstText = false;
+    std::string winEscCarry;
 
     auto processChunk = [&](const char* data, size_t len) {
         if (chunkEnablesMouse(data, len)) childMouse = true;
@@ -1463,7 +1591,7 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
                 platform::ptyResize(pty, fullR, fullC);
             }
         }
-        std::string clean = normalizeWinConptyStream(data, len, alt, conptyRow, lastR, sawFirstText);
+        std::string clean = normalizeWinConptyStream(data, len, alt, conptyRow, conptyCol, pendingWrap, lastR, lastC, sawFirstText, winEscCarry);
         scrollback::VtEvent ev = vt.feed(clean.data(), clean.size());
         if (alt) {
             if (!clean.empty()) (void)!write(STDOUT_FILENO, clean.data(), clean.size());
@@ -1475,7 +1603,10 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
         if (ev == scrollback::VtEvent::LeaveAltScreen && alt) {
             alt = false;
             conptyRow = 1;
+            conptyCol = 1;
+            pendingWrap = false;
             sawFirstText = false;
+            winEscCarry.clear();
             std::string re = "\0337\x1b[" + std::to_string(g_top) + ";" +
                              std::to_string(g_bottom) + "r\0338";
             (void)!write(STDOUT_FILENO, re.data(), re.size());
@@ -1571,6 +1702,7 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
         }
     }
 
+    if (!alt && !winEscCarry.empty()) (void)!write(STDOUT_FILENO, winEscCarry.data(), winEscCarry.size());
     if (!alt && !escCarry.empty()) (void)!write(STDOUT_FILENO, escCarry.data(), escCarry.size());
     std::string tail = vt.partial();
     if (!alt && !tail.empty()) {
@@ -1580,6 +1712,7 @@ int runForeground(const std::vector<std::string>& argv, JobTable& /*jobs*/) {
         g_ring->push(scrollback::LogicalLine{"^C"});
         (void)!write(STDOUT_FILENO, "^C\r\n", 4);
     }
+    if (!alt) g_liveUncaptured = false;
     platform::leaveRawMode(savedRaw);
     platform::restoreTerminal();
     g_captureActive.store(false, std::memory_order_relaxed);

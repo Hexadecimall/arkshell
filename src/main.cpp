@@ -90,16 +90,6 @@ static std::string chromePrompt(const std::string& clock, const char* arrowColor
     s += " ";
     return s;
 }
-// Visible width of the above (escapes occupy no columns): clock + space
-// [+ offer + space] + "x" + digits + space + arrow + space.
-static int chromePromptWidth(const std::string& clock, int code, const std::string& offerName) {
-    int w = (int)clock.size() + 1 + 2; // clock, space, arrow + trailing space
-    if (code >= 0) {
-        w += 1 + (int)std::to_string(code).size() + 1; // "x" + digits + space
-        if (!offerName.empty()) w += (int)offerName.size() + 1;
-    }
-    return w;
-}
 // True when the interactive prompt is the chrome ❯ prompt (not the plain
 // user@host:cwd$ or bare $/# prompts) -- the only mode the transient recolor
 // applies to.
@@ -1389,17 +1379,16 @@ int main(int argc, char** argv) {
         emitCwdOsc7(state);   // tell IntelliJ/JediTerm where we are, every prompt
         // Transient failed-command prompt: remember WHERE this prompt was drawn
         // and the clock it showed, so that if the command fails we can go back
-        // and repaint that exact line with a red arrow + its exit code. Only
-        // meaningful for the arrow prompt on a real, non-continuation line.
+        // and repaint that exact prompt with a red indicator + its exit code.
+        // Active for Ark's built-in arrow prompt AND any native plugin that
+        // registers a failed_prompt_renderer (ABI v1.5+).
         int promptRow = 0, promptCol = 0;
-        long promptSeq = -1;   // scrollback ring seq of this prompt+command line
+        std::vector<long> promptSeqs; // scrollback ring seqs of every line in this prompt+command
         std::string promptClock;
-        if (!continuing && arrowPromptMode(&state) && isatty(STDOUT_FILENO) && !arkinput::hasBuffered()) {
+        bool wantFailedPrompt = !continuing &&
+                                (arrowPromptMode(&state) || arkplugins::hasFailedPromptRenderer());
+        if (wantFailedPrompt && isatty(STDOUT_FILENO) && !arkinput::hasBuffered()) {
             promptClock = currentClock();
-            // RawMode is REQUIRED around queryCursorPos: it reads the terminal's
-            // reply byte-by-byte, but in cooked mode the line discipline holds
-            // those bytes until a newline, so the query always times out and
-            // reports failure. Every other call site wraps it for this reason.
             RawMode guard;
             if (!queryCursorPos(promptRow, promptCol)) promptRow = 0;
         }
@@ -1426,7 +1415,11 @@ int main(int argc, char** argv) {
                 const char* hlOff = getenv("ARK_SYNTAX_HIGHLIGHT");
                 std::string cShown = cancelled.empty() ? ""
                     : ((hlOff && std::string(hlOff) == "0") ? cancelled : highlightLine(cancelled));
-                std::string fullLine = prompt + cShown + (append ? "^C" : "\n^C");
+                std::string actualPrompt = readLineLastPrompt();
+                std::string fullLine = actualPrompt + cShown;
+                if (readLineCancelledByCtrlC()) {
+                    fullLine += (append ? "^C" : "\n^C");
+                }
                 size_t ls = 0;
                 while (ls <= fullLine.size()) {
                     size_t nl = fullLine.find('\n', ls);
@@ -1442,6 +1435,9 @@ int main(int argc, char** argv) {
             state.lastStatus = 130;
             continue;
         }
+        std::string actualPrompt = readLineLastPrompt();
+        int promptLeadLines = 0;
+        for (char ch : actualPrompt) if (ch == '\n') promptLeadLines++;
         // Session mux (ARK_SCROLLBACK=1): record every completed prompt+command
         // line (including empty Enter lines!) into the scrollback ring so the
         // ring stays 1-to-1 aligned with the visible screen for wheel scroll
@@ -1451,13 +1447,13 @@ int main(int argc, char** argv) {
             const char* hlOff = getenv("ARK_SYNTAX_HIGHLIGHT");
             std::string cmdShown = got->empty() ? ""
                 : ((hlOff && std::string(hlOff) == "0") ? *got : highlightLine(*got));
-            std::string fullLine = prompt + cmdShown;
+            std::string fullLine = actualPrompt + cmdShown;
             size_t ls = 0;
             while (ls <= fullLine.size()) {
                 size_t nl = fullLine.find('\n', ls);
                 std::string seg = (nl == std::string::npos) ? fullLine.substr(ls) : fullLine.substr(ls, nl - ls);
                 if (!seg.empty() && seg.back() == '\r') seg.pop_back();
-                promptSeq = scrollback::record(seg);
+                promptSeqs.push_back(scrollback::record(seg));
                 if (nl == std::string::npos) break;
                 ls = nl + 1;
             }
@@ -1468,6 +1464,94 @@ int main(int argc, char** argv) {
         } else {
             pending += "\n" + *got;
         }
+
+        auto capturePostExecCursor = [&](int& execRow, int& execCol, bool& execRowOk) {
+            execRow = 0; execCol = 0; execRowOk = false;
+            bool need = state.lastStatus != 0 &&
+                        (promptRow > 0 || !promptSeqs.empty()) &&
+                        (arrowPromptMode(&state) || arkplugins::hasFailedPromptRenderer() || scrollback::enabled()) &&
+                        isatty(STDOUT_FILENO) && !arkinput::hasBuffered() &&
+                        pending.find('\n') == std::string::npos;
+            if (need) {
+                RawMode g;
+                execRowOk = queryCursorPos(execRow, execCol);
+            }
+        };
+
+        auto applyTransientFailedPrompt = [&](int execRow, int execCol, bool execRowOk) {
+            if (state.lastStatus == 0 || pending.find('\n') != std::string::npos) return;
+            if (getenv("ARK_EXIT_CODE") && std::string(getenv("ARK_EXIT_CODE")) == "0") return;
+            bool pluginHook = arkplugins::hasFailedPromptRenderer();
+            bool arrowMode = arrowPromptMode(&state);
+            if (!pluginHook && !arrowMode) return;
+            if (!pluginHook && promptRow <= 0) return;
+            if (pluginHook && promptRow <= 0 && promptSeqs.empty()) return;
+
+            int rows = 24, cols = 80;
+            platform::terminalSize(rows, cols);
+            std::string offerName = lastOfferDisplayName();
+            std::string failedPrefix;
+            if (pluginHook) {
+                failedPrefix = arkplugins::renderFailedPrompt(
+                    state.lastStatus, cols, state.lastCmdDurationMs,
+                    pending, offerName, state.cwd, promptClock);
+                if (failedPrefix.empty()) {
+                    if (!arrowMode) return;
+                    failedPrefix = chromePrompt(promptClock, tn::RED, state.lastStatus, offerName);
+                }
+            } else {
+                failedPrefix = chromePrompt(promptClock, tn::RED, state.lastStatus, offerName);
+            }
+
+            const char* hlOff = getenv("ARK_SYNTAX_HIGHLIGHT");
+            std::string shown = (hlOff && std::string(hlOff) == "0")
+                                    ? pending
+                                    : highlightLine(pending);
+
+            std::string fullRepl = failedPrefix + shown;
+            std::vector<std::string> replLines;
+            {
+                size_t ls = 0;
+                while (ls <= fullRepl.size()) {
+                    size_t nl = fullRepl.find('\n', ls);
+                    std::string seg = (nl == std::string::npos) ? fullRepl.substr(ls) : fullRepl.substr(ls, nl - ls);
+                    if (!seg.empty() && seg.back() == '\r') seg.pop_back();
+                    replLines.push_back(std::move(seg));
+                    if (nl == std::string::npos) break;
+                    ls = nl + 1;
+                }
+            }
+            if (replLines.empty()) return;
+
+            if (scrollback::enabled() && !promptSeqs.empty()) {
+                size_t cnt = std::min(replLines.size(), promptSeqs.size());
+                size_t seqBase = promptSeqs.size() - cnt;
+                size_t replBase = replLines.size() - cnt;
+                for (size_t k = 0; k < cnt; k++) {
+                    int rowHint = (promptRow > 0) ? (promptRow + (int)(seqBase + k)) : 0;
+                    scrollback::recolorLine(promptSeqs[seqBase + k], replLines[replBase + k],
+                                            execRow, execCol, execRowOk, rowHint);
+                }
+            } else if (promptRow > 0) {
+                RawMode guard;
+                int totalPromptRows = promptLeadLines + 1;
+                int baseRow = promptRow + (totalPromptRows - (int)replLines.size());
+                if (baseRow < 1) baseRow = 1;
+                bool fits = true;
+                for (const auto& rl : replLines) {
+                    if (chromeDisplayWidth(rl) >= cols) { fits = false; break; }
+                }
+                bool rowStillValid = execRowOk && execRow > (promptRow + promptLeadLines) && execRow < rows - 1;
+                if (fits && rowStillValid) {
+                    int r1 = 0, c1 = 0;
+                    if (!queryCursorPos(r1, c1)) { r1 = execRow; c1 = 1; }
+                    for (size_t k = 0; k < replLines.size(); k++) {
+                        std::cout << "\x1b[" << (baseRow + (int)k) << ";1H\x1b[K" << replLines[k];
+                    }
+                    std::cout << "\x1b[" << r1 << ";" << c1 << "H" << std::flush;
+                }
+            }
+        };
 
         applySyntaxToggles(state);
         bool runAsPwsh = arkpwsh::shouldRunAsPwsh(pending, state);
@@ -1487,7 +1571,10 @@ int main(int argc, char** argv) {
             state.lastCmdDurationMs = (long)cmdMs;
             arkhooks::runPostexec(pending, state.lastStatus, (long)cmdMs, state);
             scrollback::setCapturing(false);
+            int execRow = 0, execCol = 0; bool execRowOk = false;
+            capturePostExecCursor(execRow, execCol, execRowOk);
             doReassertChromeAfterCommand();
+            applyTransientFailedPrompt(execRow, execCol, execRowOk);
             if (!arkPrivateMode()) history.append(histPath, pending, state.cwd);
             pending.clear();
             continuing = false;
@@ -1532,13 +1619,7 @@ int main(int argc, char** argv) {
             // always looked scrolled and the in-place recolor never ran.
             int execRow = 0, execCol = 0;
             bool execRowOk = false;
-            if (state.lastStatus != 0 && promptRow > 0 &&
-                (arrowPromptMode(&state) || scrollback::enabled()) &&
-                isatty(STDOUT_FILENO) && !arkinput::hasBuffered() &&
-                pending.find('\n') == std::string::npos) {
-                RawMode g;
-                execRowOk = queryCursorPos(execRow, execCol);
-            }
+            capturePostExecCursor(execRow, execCol, execRowOk);
             // Detect if this command invoked a nested interactive ark (which
             // clears its own full screen on exit) so outer ark restores its
             // live scrollback view right away.
@@ -1578,71 +1659,7 @@ int main(int argc, char** argv) {
                 }
             }
             doReassertChromeAfterCommand(/*restoreIfCleared=*/cmdWasNestedArk);
-            // TRANSIENT FAILED-COMMAND PROMPT. The exit code belongs to the command
-            // you JUST RAN, not to the next prompt -- so on failure we go back and
-            // repaint THAT command's own prompt line with a red ❯ and the code
-            // tucked in behind it ("12:11 ❯127 cowsay"). The next prompt stays
-            // green. ARK_EXIT_CODE=0 disables.
-            //
-            // The whole line is reprinted rather than just the arrow: inserting the
-            // code widens the prompt, so a targeted arrow-only repaint would shove
-            // (or overwrite) the command text beside it.
-            //
-            // SCROLL SAFETY: promptRow is an ABSOLUTE row captured before readLine,
-            // so it's only still valid if nothing scrolled since. A terminal scrolls
-            // only when something is written AT the bottom row, so re-querying the
-            // cursor and requiring r1 < rows proves no scroll occurred and the saved
-            // row still points at the prompt. Anything taller than the screen, a
-            // multi-line entry, or a prompt that would no longer fit -> skip the
-            // repaint entirely rather than corrupt the scrollback.
-            if (state.lastStatus != 0 && promptRow > 0 && arrowPromptMode(&state) &&
-                pending.find('\n') == std::string::npos &&
-                !(getenv("ARK_EXIT_CODE") && std::string(getenv("ARK_EXIT_CODE")) == "0")) {
-                int rows = 24, cols = 80;
-                platform::terminalSize(rows, cols);
-                // Non-empty only when ark offered to install the missing command,
-                // in which case the manager is named ahead of the status:
-                // "16:02 Homebrew x127 ❯ vcpkg".
-                std::string offerName = lastOfferDisplayName();
-                std::string line = chromePrompt(promptClock, tn::RED, state.lastStatus, offerName);
-                int width = chromePromptWidth(promptClock, state.lastStatus, offerName) +
-                            (int)pending.size();
-                // Repaint the command text SYNTAX-HIGHLIGHTED, exactly as
-                // readLine drew it. Writing raw `pending` here stripped the
-                // colour off every failed command's line -- the recolor visibly
-                // ate the highlighting it was supposed to leave alone.
-                const char* hlOff = getenv("ARK_SYNTAX_HIGHLIGHT");
-                std::string shown = (hlOff && std::string(hlOff) == "0")
-                                        ? pending
-                                        : highlightLine(pending);
-
-                if (scrollback::enabled()) {
-                    // Owned-scrollback path: recolorLine updates the ring AND
-                    // repaints the failed line on screen at its TRUE current row,
-                    // derived from execRow + the ring's physical geometry -- correct
-                    // no matter how far the band scrolled, INCLUDING at the very
-                    // bottom (where the old absolute-promptRow repaint had to give
-                    // up to avoid the stale-row `❯  ❯` doubling). The badge now
-                    // always lands on the failing command's own line.
-                    scrollback::recolorLine(promptSeq, line + shown, execRow, execCol, execRowOk, promptRow);
-                } else {
-                // NON-scrollback path: there's no ring to anchor on, so fall back to
-                // the saved absolute promptRow, repainting only when execRow proves
-                // the command's output did NOT scroll that line away (execRow > the
-                // prompt row, and strictly above the bottom margin). If it scrolled,
-                // draw nothing rather than risk a mispaint -- there's no ring copy
-                // to fall back on here, but a wrong badge is worse than none.
-                RawMode guard; // required for queryCursorPos below
-                bool rowStillValid = execRowOk && execRow > promptRow && execRow < rows - 1;
-                if (width < cols && rowStillValid) {
-                    int r1 = 0, c1 = 0;
-                    if (!queryCursorPos(r1, c1)) { r1 = execRow; c1 = 1; }
-                    std::cout << "\x1b[" << promptRow << ";1H\x1b[K"
-                              << line << shown
-                              << "\x1b[" << r1 << ";" << c1 << "H" << std::flush;
-                }
-                } // end non-scrollback absolute-row repaint
-            }
+            applyTransientFailedPrompt(execRow, execCol, execRowOk);
             // Private Mode: while on, write NOTHING to history/disk. Otherwise
             // record the command tagged with the cwd it ran in (context-aware
             // autosuggestions use that). Multi-line entries stored as one line.

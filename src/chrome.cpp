@@ -1411,6 +1411,7 @@ bool queryCursorPos(int& outRow, int& outCol) {
 // (and cleared) by chromeConsumeResizeRepaint() / chromeConsumeResizeInPlace().
 static bool g_didResizeRepaint = false;
 static bool g_didResizeInPlace = false;
+static bool g_forceReseedNext = false;
 bool chromeConsumeResizeRepaint() {
     bool v = g_didResizeRepaint;
     g_didResizeRepaint = false;
@@ -1421,9 +1422,17 @@ bool chromeConsumeResizeInPlace() {
     g_didResizeInPlace = false;
     return v;
 }
+void chromeRequestForceReseed() { g_forceReseedNext = true; }
+bool chromeConsumeForceReseed() {
+    bool v = g_forceReseedNext;
+    g_forceReseedNext = false;
+    return v;
+}
+int chromeHomeRowPublic() { return chromeHomeRow(); }
 
 void reassertChrome(const std::string& cwd, const std::string& gitBranch,
                      double sessionSeconds, const HwStats& hw, CursorPolicy policy) {
+    if (chromeConsumeForceReseed()) policy = CursorPolicy::ForceReseed;
     // Config toggle: ARK_CHROME=0 (or ARK_FULL_CUSTOM=1) disables all Ark chrome.
     // Only reset DECSTBM if WE actually set a scroll region earlier, and wrap in
     // DECSC/DECRC (\0337 ... \0338) so resetting the region NEVER homes the cursor
