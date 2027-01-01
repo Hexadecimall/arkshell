@@ -1,12 +1,18 @@
 #include "../src/history.h"
+#include "../src/platform.h"
+#include "../src/win_compat.h"
 #include <cassert>
 #include <fstream>
 #include <iostream>
 #include <cstdio>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 int main() {
-    std::string path = "/tmp/ark_history_test.txt";
+    std::string tmp = platform::tempDir();
+    for (char& ch : tmp) if (ch == '\\') ch = '/';
+    std::string path = tmp + "/ark_history_test.txt";
     ::unlink(path.c_str());
 
     History h1;
