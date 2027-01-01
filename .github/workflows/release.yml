@@ -59,13 +59,11 @@ jobs:
         shell: bash
         run: |
           mkdir -p build-win
-          for f in $(ls src/*.cpp | grep -v platform_posix.cpp); do
-            g++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Isrc -Isdk/cpp -c "$f" -o "build-win/$(basename "$f" .cpp).o"
-          done
+          ls src/*.cpp | grep -v platform_posix.cpp | xargs -P4 -I{} bash -c 'f="$1"; g++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Isrc -Isdk/cpp -c "$f" -o "build-win/$(basename "$f" .cpp).o"' _ {}
           g++ -std=c++20 -O2 -DNDEBUG -s build-win/*.o -o ark.exe -lws2_32 -ladvapi32
           UNIT_OBJS=$(ls build-win/*.o | grep -v '/main\.o$')
           for t in nvim_mode_test plugin_registry_test lexer_test parser_test; do
-            g++ -std=c++20 -O2 -DNDEBUG -Isrc -Isdk/cpp "tests/${t}.cpp" $UNIT_OBJS -o "build-win/${t}.exe" -lws2_32 -ladvapi32
+            g++ -std=c++20 -O2 -Isrc -Isdk/cpp "tests/${t}.cpp" $UNIT_OBJS -o "build-win/${t}.exe" -lws2_32 -ladvapi32
             "./build-win/${t}.exe"
           done
           ./ark.exe --version

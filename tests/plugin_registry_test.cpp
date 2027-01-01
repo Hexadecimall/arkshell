@@ -107,7 +107,8 @@ static void test_parse_and_rank() {
 
     std::vector<arkregistry::RegistryPlugin> list;
     std::string err;
-    assert(arkregistry::parseRegistryJson(sample, "test", list, err));
+    bool parsedSample = arkregistry::parseRegistryJson(sample, "test", list, err);
+    assert(parsedSample);
     // Unsafe name and unsafe subdir entries must be rejected silently
     assert(list.size() == 1);
     const auto& p = list[0];
@@ -135,8 +136,10 @@ static void test_parse_and_rank() {
 
     // Malformed JSON must return false
     std::vector<arkregistry::RegistryPlugin> bad;
-    assert(!arkregistry::parseRegistryJson("{not json", "bad", bad, err));
-    assert(!arkregistry::parseRegistryJson("{\"schema_version\":1}", "bad", bad, err));
+    bool parsedBad1 = arkregistry::parseRegistryJson("{not json", "bad", bad, err);
+    assert(!parsedBad1);
+    bool parsedBad2 = arkregistry::parseRegistryJson("{\"schema_version\":1}", "bad", bad, err);
+    assert(!parsedBad2);
 }
 
 static void test_official_registry_json_is_valid() {
@@ -146,7 +149,8 @@ static void test_official_registry_json_is_valid() {
     ss << in.rdbuf();
     std::vector<arkregistry::RegistryPlugin> list;
     std::string err;
-    assert(arkregistry::parseRegistryJson(ss.str(), "official", list, err));
+    bool parsedOff = arkregistry::parseRegistryJson(ss.str(), "official", list, err);
+    assert(parsedOff);
     assert(list.size() >= 4);
 
     auto has = [&](const std::string& nm) {
@@ -184,7 +188,8 @@ static void test_prebuilt_binaries_parsing() {
     })";
     std::vector<arkregistry::RegistryPlugin> list;
     std::string err;
-    assert(arkregistry::parseRegistryJson(json, "test", list, err));
+    bool parsedBin = arkregistry::parseRegistryJson(json, "test", list, err);
+    assert(parsedBin);
     assert(list.size() == 1);
     assert(list[0].artifacts.size() == 2);
     assert(list[0].artifacts[0].first == "macos-arm64");

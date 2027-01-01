@@ -20,6 +20,8 @@
 
 #include "ark_plugin_abi.h"
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
