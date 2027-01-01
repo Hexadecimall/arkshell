@@ -1,6 +1,8 @@
 // Unit tests for Ark's plugin registry engine: SHA-256, semver, URL safety,
 // JSON parsing, search ranking, and validation of the repo's registry/plugins.json.
 #include "plugin_registry.h"
+#include "platform.h"
+#include "win_compat.h"
 
 #include <cassert>
 #include <cstdlib>
@@ -8,7 +10,9 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <vector>
 
 static void test_sha256_nist_vectors() {
@@ -23,7 +27,9 @@ static void test_sha256_nist_vectors() {
            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
 
     // File hashing
-    std::string p = "/tmp/ark_sha_test_" + std::to_string((long)getpid()) + ".txt";
+    std::string tmp = platform::tempDir();
+    for (char& ch : tmp) if (ch == '\\') ch = '/';
+    std::string p = tmp + "/ark_sha_test_" + std::to_string((long)getpid()) + ".txt";
     {
         std::ofstream out(p, std::ios::binary | std::ios::trunc);
         out << "abc";
@@ -48,7 +54,7 @@ static void test_semver_comparison() {
 }
 
 static void test_url_policy() {
-    ::unsetenv("ARK_PLUGIN_ALLOW_INSECURE_HTTP");
+    unsetenv("ARK_PLUGIN_ALLOW_INSECURE_HTTP");
     assert(arkregistry::isAllowedRegistryUrl("https://raw.githubusercontent.com/Hexadecimall/arkshell/main/registry/plugins.json"));
     assert(arkregistry::isAllowedRegistryUrl("file:///tmp/plugins.json"));
     assert(arkregistry::isAllowedRegistryUrl("http://localhost:8080/plugins.json"));
@@ -58,9 +64,9 @@ static void test_url_policy() {
     assert(!arkregistry::isAllowedRegistryUrl("ftp://example.com/plugins.json"));
     assert(!arkregistry::isAllowedRegistryUrl(""));
 
-    ::setenv("ARK_PLUGIN_ALLOW_INSECURE_HTTP", "1", 1);
+    setenv("ARK_PLUGIN_ALLOW_INSECURE_HTTP", "1", 1);
     assert(arkregistry::isAllowedRegistryUrl("http://example.com/plugins.json"));
-    ::unsetenv("ARK_PLUGIN_ALLOW_INSECURE_HTTP");
+    unsetenv("ARK_PLUGIN_ALLOW_INSECURE_HTTP");
 }
 
 static void test_parse_and_rank() {

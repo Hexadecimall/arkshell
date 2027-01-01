@@ -1,10 +1,16 @@
 #include "../src/complete.h"
 #include "../src/arkfeatures.h"
+#include "../src/platform.h"
+#include "../src/win_compat.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 static void test_word_under_cursor_simple() {
     auto [start, word] = wordUnderCursor("echo hi", 7);
@@ -54,27 +60,31 @@ static void test_longest_common_prefix() {
 }
 
 static void test_complete_path_in_temp_dir() {
-    system("rm -rf /tmp/ark_complete_test_dir");
-    system("mkdir -p /tmp/ark_complete_test_dir/sub");
-    std::ofstream(("/tmp/ark_complete_test_dir/foo.txt")).close();
-    std::ofstream(("/tmp/ark_complete_test_dir/foobar.txt")).close();
-    std::ofstream(("/tmp/ark_complete_test_dir/.hidden")).close();
+    namespace fs = std::filesystem;
+    std::string base = platform::tempDir() + "/ark_complete_test_dir";
+    for (char& ch : base) if (ch == '\\') ch = '/';
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base + "/sub", ec);
+    std::ofstream(base + "/foo.txt").close();
+    std::ofstream(base + "/foobar.txt").close();
+    std::ofstream(base + "/.hidden").close();
 
-    auto results = completePath("/tmp/ark_complete_test_dir/fo");
+    auto results = completePath(base + "/fo");
     std::sort(results.begin(), results.end());
     assert(results.size() == 2);
-    assert(results[0] == "/tmp/ark_complete_test_dir/foo.txt");
-    assert(results[1] == "/tmp/ark_complete_test_dir/foobar.txt");
+    assert(results[0] == base + "/foo.txt");
+    assert(results[1] == base + "/foobar.txt");
 
-    auto hidden = completePath("/tmp/ark_complete_test_dir/.hid");
+    auto hidden = completePath(base + "/.hid");
     assert(hidden.size() == 1);
-    assert(hidden[0] == "/tmp/ark_complete_test_dir/.hidden");
+    assert(hidden[0] == base + "/.hidden");
 
-    auto notHidden = completePath("/tmp/ark_complete_test_dir/");
+    auto notHidden = completePath(base + "/");
     assert(std::find(notHidden.begin(), notHidden.end(),
-                      "/tmp/ark_complete_test_dir/.hidden") == notHidden.end());
+                      base + "/.hidden") == notHidden.end());
 
-    system("rm -rf /tmp/ark_complete_test_dir");
+    fs::remove_all(base, ec);
 }
 
 static void test_complete_command_finds_builtins() {
@@ -83,28 +93,50 @@ static void test_complete_command_finds_builtins() {
 }
 
 static void test_is_directory() {
-    system("mkdir -p /tmp/ark_complete_isdir_test");
-    assert(isDirectory("/tmp/ark_complete_isdir_test") == true);
-    assert(isDirectory("/tmp/ark_complete_isdir_test_nonexistent") == false);
-    system("rm -rf /tmp/ark_complete_isdir_test");
+    namespace fs = std::filesystem;
+    std::string dir = platform::tempDir() + "/ark_complete_isdir_test";
+    for (char& ch : dir) if (ch == '\\') ch = '/';
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    assert(isDirectory(dir) == true);
+    assert(isDirectory(dir + "_nonexistent") == false);
+    fs::remove_all(dir, ec);
 }
 
 static void test_complete_in_search_dirs() {
-    system("rm -rf /tmp/ark_sd_a /tmp/ark_sd_b");
-    system("mkdir -p /tmp/ark_sd_a /tmp/ark_sd_b");
-    system("printf '#!/bin/sh\\n' > /tmp/ark_sd_a/programfrombin; chmod +x /tmp/ark_sd_a/programfrombin");
-    std::ofstream("/tmp/ark_sd_b/notes.txt").close();
-    setenv("ARK_SEARCH_DIRS", "/tmp/ark_sd_a:/tmp/ark_sd_b", 1);
+    namespace fs = std::filesystem;
+    std::string tmp = platform::tempDir();
+    for (char& ch : tmp) if (ch == '\\') ch = '/';
+    std::string dirA = tmp + "/ark_sd_a";
+    std::string dirB = tmp + "/ark_sd_b";
+    std::error_code ec;
+    fs::remove_all(dirA, ec);
+    fs::remove_all(dirB, ec);
+    fs::create_directories(dirA, ec);
+    fs::create_directories(dirB, ec);
+#ifdef _WIN32
+    std::string progPath = dirA + "/programfrombin.cmd";
+    { std::ofstream out(progPath); out << "@echo off\r\n"; }
+    std::string sep = ";";
+#else
+    std::string progPath = dirA + "/programfrombin";
+    { std::ofstream out(progPath); out << "#!/bin/sh\n"; }
+    ::chmod(progPath.c_str(), 0755);
+    std::string sep = ":";
+#endif
+    std::ofstream(dirB + "/notes.txt").close();
+    std::string spec = dirA + sep + dirB;
+    setenv("ARK_SEARCH_DIRS", spec.c_str(), 1);
 
     // Executable match (execOnly) -> found by its command prefix, full path.
     auto execHits = completeInSearchDirs("programfro", true);
-    assert(execHits.size() == 1 && execHits[0] == "/tmp/ark_sd_a/programfrombin");
+    assert(execHits.size() == 1 && execHits[0] == progPath);
 
     // Non-exec file is excluded when execOnly is set...
     assert(completeInSearchDirs("notes", true).empty());
     // ...but included when execOnly is false (path-arg completion).
     auto fileHits = completeInSearchDirs("notes", false);
-    assert(fileHits.size() == 1 && fileHits[0] == "/tmp/ark_sd_b/notes.txt");
+    assert(fileHits.size() == 1 && fileHits[0] == dirB + "/notes.txt");
 
     // Empty prefix never dumps whole directories.
     assert(completeInSearchDirs("", false).empty());
@@ -112,7 +144,8 @@ static void test_complete_in_search_dirs() {
     unsetenv("ARK_SEARCH_DIRS");
     // With no ARK_SEARCH_DIRS set, cross-dir search is a no-op.
     assert(completeInSearchDirs("programfro", true).empty());
-    system("rm -rf /tmp/ark_sd_a /tmp/ark_sd_b");
+    fs::remove_all(dirA, ec);
+    fs::remove_all(dirB, ec);
 }
 
 
@@ -179,13 +212,18 @@ static void test_manpage_and_help_flag_completion() {
     auto gciFlags = manPageFlagsWithDesc("Get-ChildItem", "-rec");
     assert(gciFlags.size() == 1 && gciFlags[0].flag == "-Recurse" && !gciFlags[0].desc.empty());
 
-    // Man-page scraping for `ls` must find real flags and NOT BSD synopsis clusters
+    // Man-page / --help scraping for `ls` must find real flags and NOT BSD synopsis clusters
     auto lsFlags = manPageFlagsWithDesc("ls", "-");
     assert(!lsFlags.empty());
     bool hasL = false;
     for (const auto& f : lsFlags) {
         if (f.flag == "-l") hasL = true;
-        assert(f.flag.size() < 28); // never leak `-ABCFGHILOPRSTUW...`
+        // GNU long flags like `--dereference-command-line-symlink-to-dir` are valid,
+        // while single-dash BSD synopsis clusters `-ABCFGHILOPRSTUW...` must never leak.
+        if (f.flag.size() >= 2 && f.flag[0] == '-' && f.flag[1] != '-') {
+            assert(f.flag.size() < 12);
+        }
+        assert(f.flag.size() < 64);
     }
     assert(hasL);
 

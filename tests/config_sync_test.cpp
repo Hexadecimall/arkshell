@@ -2,6 +2,8 @@
 // need something the user already has, must respect a deleted suggestion, and
 // must only warn about settings the user ACTIVELY sets.
 #include "config_sync.h"
+#include "platform.h"
+#include "win_compat.h"
 
 #include <cassert>
 #include <cstdio>
@@ -9,7 +11,9 @@
 #include <iostream>
 #include <string>
 #include <sys/stat.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <vector>
 
 static bool has(const std::vector<std::string>& v, const std::string& s) {
@@ -97,7 +101,9 @@ static void test_deprecated_compat_settings_warn() {
 }
 
 static void test_backups_move_to_backups_subdir() {
-    std::string dir = "/tmp/ark_cfg_bak_test_" + std::to_string((long)getpid());
+    std::string tmp = platform::tempDir();
+    for (char& ch : tmp) if (ch == '\\') ch = '/';
+    std::string dir = tmp + "/ark_cfg_bak_test_" + std::to_string((long)getpid());
     mkdir(dir.c_str(), 0755);
     std::string cfg = dir + "/ark.config";
     std::string legacy = dir + "/ark.config.bak-20260101-000000";
